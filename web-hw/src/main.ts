@@ -133,13 +133,21 @@ function setupEnvironmentAndPWA(): void {
   });
 }
 
+const forceFallbackAudio =
+  new URLSearchParams(window.location.search).get("forceFallbackAudio") === "1";
+
 function initGpuPreview(): void {
   const canvas = $<HTMLCanvasElement>("preview-canvas");
   try {
     state.gpu = new WebGL2ColorProcessor(canvas);
     state.gpu.resize(640, 360);
-    $("gpu-badge").textContent =
-      typeof VideoEncoder !== "undefined" ? "WebGL2 + WebCodecs OK" : "WebGL2 OK (Thiếu WebCodecs)";
+    if (typeof VideoEncoder === "undefined") {
+      $("gpu-badge").textContent = "WebGL2 OK (Thiếu WebCodecs)";
+    } else {
+      $("gpu-badge").textContent = forceFallbackAudio
+        ? "WebGL2 + WebCodecs (AAC-WASM Test)"
+        : "WebGL2 + WebCodecs OK";
+    }
   } catch (err) {
     $("gpu-badge").textContent = "Lỗi WebGL2";
     showToast((err as Error).message, true);
@@ -294,9 +302,21 @@ async function handleVideoFile(file: File): Promise<void> {
     drawCutMap();
 
     setProgress(15, "Đang giải mã track âm thanh game...");
-    state.gameAudio = track.hasAudio ? await decodeAudioFromFile(file) : null;
+    if (track.hasAudio) {
+      try {
+        state.gameAudio = await decodeAudioFromFile(file);
+      } catch (audErr) {
+        state.gameAudio = null;
+        showToast(
+          `Không giải mã được tiếng game: ${(audErr as Error).message}. Kiểm tra định dạng AAC/MP4.`,
+          true
+        );
+      }
+    } else {
+      state.gameAudio = null;
+    }
     if (track.hasAudio && !state.gameAudio) {
-      showToast("Không giải mã được tiếng game từ file này (thử chuyển sang MP4 H.264/AAC chuẩn).", true);
+      showToast("Track tiếng game trống hoặc không hỗ trợ giải mã trên trình duyệt.", true);
     }
     setProgress(100, `Đã sẵn sàng ${file.name}`);
   } catch (err) {
@@ -571,6 +591,7 @@ function wireEvents(): void {
         musicVolume: Number($<HTMLInputElement>("vol-music").value) / 100,
         gameAudioOffsetMs: Number($<HTMLInputElement>("game-offset-ms").value || 0),
         loopShortMusic: $<HTMLInputElement>("loop-short-music").checked,
+        forceFallbackAudio,
         aspectMode: $<HTMLSelectElement>("aspect-mode").value as AspectMode,
         quality: $<HTMLSelectElement>("quality-preset").value as QualityPreset,
         colorFilter: filterSel.value as ColorFilterId,

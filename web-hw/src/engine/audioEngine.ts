@@ -464,26 +464,39 @@ export function audioBufferToMono(buf: AudioBuffer): Float32Array {
 
 /** Decode audio from audio OR video (MP4/MOV) file via Web Audio API. */
 export async function decodeAudioFromFile(file: File): Promise<AudioBuffer | null> {
-  const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+  const OfflineCtx =
+    window.OfflineAudioContext ||
+    (window as unknown as { webkitOfflineAudioContext: typeof OfflineAudioContext }).webkitOfflineAudioContext;
+  const AudioCtx =
+    window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+
+  const rawBuf = await file.arrayBuffer();
+  const freshCopy = rawBuf.slice(0);
+
+  const decodeWithCtx = (ctx: BaseAudioContext): Promise<AudioBuffer> =>
+    new Promise<AudioBuffer>((resolve, reject) => {
+      const p = ctx.decodeAudioData(
+        freshCopy.slice(0),
+        (decoded) => resolve(decoded),
+        (err) => reject(err || new Error("Không giải mã được track âm thanh."))
+      );
+      if (p && typeof p.then === "function") {
+        p.then(resolve, reject);
+      }
+    });
+
+  if (OfflineCtx) {
+    try {
+      const off = new OfflineCtx(2, 48000, 48000);
+      return await decodeWithCtx(off);
+    } catch {
+      // Fallback to AudioContext if OfflineAudioContext decode rejects
+    }
+  }
   if (!AudioCtx) throw new Error("Trình duyệt không hỗ trợ Web Audio API.");
   const ctx = new AudioCtx();
   try {
-    const rawBuf = await file.arrayBuffer();
-    const freshCopy = rawBuf.slice(0);
-    try {
-      return await new Promise<AudioBuffer>((resolve, reject) => {
-        const res = ctx.decodeAudioData(
-          freshCopy,
-          (decoded) => resolve(decoded),
-          (err) => reject(err || new Error("decodeAudioData failed"))
-        );
-        if (res && typeof res.then === "function") {
-          res.then(resolve, reject);
-        }
-      });
-    } catch {
-      return null;
-    }
+    return await decodeWithCtx(ctx);
   } finally {
     await ctx.close().catch(() => {});
   }

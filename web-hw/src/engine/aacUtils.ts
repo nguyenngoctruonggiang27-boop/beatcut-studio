@@ -147,10 +147,13 @@ async function tryNativeWebCodecsAac(
         const arr = toUint8Array(meta.decoderConfig.description);
         if (arr.byteLength >= 2) description = arr;
       }
+      const idx = packets.length;
+      const tsUs = Math.round(((idx * 1024) / sr) * 1_000_000);
+      const nextTsUs = Math.round((((idx + 1) * 1024) / sr) * 1_000_000);
       packets.push({
         data: cleanData,
-        timestampUs: Math.max(0, chunk.timestamp),
-        durationUs: Math.max(1000, chunk.duration || Math.round((1024 / sr) * 1_000_000)),
+        timestampUs: tsUs,
+        durationUs: Math.max(1000, nextTsUs - tsUs),
       });
     },
     error(err) {
@@ -214,19 +217,23 @@ async function tryNativeWebCodecsAac(
   }
 }
 
+let wasmAacRegistered = false;
+
 async function encodeWithWasmAacFallback(
   pcm: MixedAudioPCM,
   signal?: AbortSignal
 ): Promise<AacEncodeOutput> {
   const mb = await import("mediabunny");
-  const { registerAacEncoder } = await import("@mediabunny/aac-encoder");
-  registerAacEncoder();
+  if (!wasmAacRegistered) {
+    const { registerAacEncoder } = await import("@mediabunny/aac-encoder");
+    registerAacEncoder();
+    wasmAacRegistered = true;
+  }
 
   const sr = pcm.sampleRate === 44100 || pcm.sampleRate === 48000 ? pcm.sampleRate : 48000;
   const ready = resampleStereoPcm(pcm, sr);
   const packets: EncodedAacPacket[] = [];
   let description: Uint8Array | null = null;
-  let lastTsUs = -1;
 
   const audioSource = new mb.AudioSampleSource({
     codec: "aac",
@@ -237,10 +244,14 @@ async function encodeWithWasmAacFallback(
         const arr = toUint8Array(meta.decoderConfig.description);
         if (arr.byteLength >= 2) description = arr;
       }
-      const tsUs = Math.max(lastTsUs + 1, Math.round(Math.max(0, pkt.timestamp) * 1_000_000));
-      lastTsUs = tsUs;
-      const durUs = Math.max(1000, Math.round(Math.max(0.001, pkt.duration) * 1_000_000));
-      packets.push({ data: cleanData, timestampUs: tsUs, durationUs: durUs });
+      const idx = packets.length;
+      const tsUs = Math.round(((idx * 1024) / sr) * 1_000_000);
+      const nextTsUs = Math.round((((idx + 1) * 1024) / sr) * 1_000_000);
+      packets.push({
+        data: cleanData,
+        timestampUs: tsUs,
+        durationUs: Math.max(1000, nextTsUs - tsUs),
+      });
     },
   });
 
@@ -305,8 +316,12 @@ async function encodeWithWasmAacFallback(
  */
 export async function encodePcmToAacLC(
   pcm: MixedAudioPCM,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  options?: { forceFallbackAudio?: boolean }
 ): Promise<AacEncodeOutput> {
+  if (options?.forceFallbackAudio) {
+    return encodeWithWasmAacFallback(pcm, signal);
+  }
   let tier1Reason = "";
   try {
     return await tryNativeWebCodecsAac(pcm, signal);

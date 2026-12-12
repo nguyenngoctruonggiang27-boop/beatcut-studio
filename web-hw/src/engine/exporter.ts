@@ -110,7 +110,9 @@ export async function exportHardwareMp4(opts: ExportOptions): Promise<ExportResu
     if (signal?.aborted) throw new Error("Đã hủy xuất video.");
     if (mixedPcm && mixedPcm.left.length > 0) {
       onProgress?.({ percent: 4, speedX: 0, message: "Đang nén âm thanh AAC-LC (Safari/Android/PC)..." });
-      aacOut = await encodePcmToAacLC(mixedPcm, signal);
+      aacOut = await encodePcmToAacLC(mixedPcm, signal, {
+        forceFallbackAudio: opts.forceFallbackAudio,
+      });
     }
   }
 

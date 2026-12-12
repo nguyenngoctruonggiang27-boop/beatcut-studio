@@ -87,6 +87,7 @@ export interface ExportOptions {
   musicVolume: number;
   gameAudioOffsetMs: number;
   loopShortMusic?: boolean;
+  forceFallbackAudio?: boolean;
   aspectMode: AspectMode;
   quality: QualityPreset;
   colorFilter: ColorFilterId;
