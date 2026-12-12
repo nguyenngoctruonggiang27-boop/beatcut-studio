@@ -30,6 +30,8 @@ uniform vec2 u_topSize;
 uniform vec2 u_botSize;
 uniform vec3 u_topXform; // panX, panY, zoom
 uniform vec3 u_botXform; // panX, panY, zoom
+uniform float u_breathZoom;
+uniform vec2 u_swayOffset;
 out vec4 fragColor;
 
 vec2 computeSlotUv(vec2 slotLocalUv, vec2 imgSize, vec2 slotRes, vec3 xform) {
@@ -39,28 +41,46 @@ vec2 computeSlotUv(vec2 slotLocalUv, vec2 imgSize, vec2 slotRes, vec3 xform) {
     ? vec2(slotAspect / imgAspect, 1.0)
     : vec2(1.0, imgAspect / slotAspect);
 
-  // Overscan margin (1.06x) ensures no black borders under downstream blur/zoom/RGB split
-  float z = max(1.0, xform.z) * 1.06;
-  vec2 uv = 0.5 + (slotLocalUv - 0.5) * (coverScale / z) - vec2(xform.x, xform.y);
+  // Overscan (1.09x) + continuous breathing zoom + beat sway guarantees zero black borders
+  float z = max(1.0, xform.z) * 1.09 * max(1.0, u_breathZoom);
+  vec2 uv = 0.5 + (slotLocalUv - 0.5) * (coverScale / z) - vec2(xform.x, xform.y) - u_swayOffset;
   return clamp(uv, 0.002, 0.998);
 }
 
 void main() {
   vec2 slotRes = vec2(u_resolution.x, u_resolution.y * 0.5);
-
-  // Screen Y=1.0 is top of canvas; image texcoord Y=0.0 is top of image
   vec2 topLocal = vec2(v_uv.x, 1.0 - (v_uv.y - 0.5) * 2.0);
   vec2 botLocal = vec2(v_uv.x, 1.0 - v_uv.y * 2.0);
 
   vec3 topCol = texture(u_texTop, computeSlotUv(topLocal, u_topSize, slotRes, u_topXform)).rgb;
   vec3 botCol = texture(u_texBottom, computeSlotUv(botLocal, u_botSize, slotRes, u_botXform)).rgb;
 
-  // Soft ~6px feathered horizontal seam at vertical center (v_uv.y == 0.5)
-  float seamHalf = 3.0 / max(1.0, u_resolution.y);
+  // Soft wide feathered center seam (~20px at 1280px height)
+  float seamHalf = 10.0 / max(1.0, u_resolution.y);
   float wTop = smoothstep(0.5 - seamHalf, 0.5 + seamHalf, v_uv.y);
   vec3 merged = mix(botCol, topCol, wTop);
 
   fragColor = vec4(merged, 1.0);
+}`;
+
+// Separable 13-tap Gaussian Blur for genuinely silky CapCut-style bokeh without grid artifacts
+const SPLIT_BLUR_FRAG = `#version 300 es
+precision highp float;
+
+in vec2 v_uv;
+uniform sampler2D u_tex;
+uniform vec2 u_stepUv;
+out vec4 fragColor;
+
+void main() {
+  vec3 acc = texture(u_tex, v_uv).rgb * 0.19648255;
+  acc += texture(u_tex, clamp(v_uv + u_stepUv * 1.41176, 0.0, 1.0)).rgb * 0.29690696;
+  acc += texture(u_tex, clamp(v_uv - u_stepUv * 1.41176, 0.0, 1.0)).rgb * 0.29690696;
+  acc += texture(u_tex, clamp(v_uv + u_stepUv * 3.29412, 0.0, 1.0)).rgb * 0.09447039;
+  acc += texture(u_tex, clamp(v_uv - u_stepUv * 3.29412, 0.0, 1.0)).rgb * 0.09447039;
+  acc += texture(u_tex, clamp(v_uv + u_stepUv * 5.17647, 0.0, 1.0)).rgb * 0.01038136;
+  acc += texture(u_tex, clamp(v_uv - u_stepUv * 5.17647, 0.0, 1.0)).rgb * 0.01038136;
+  fragColor = vec4(acc, 1.0);
 }`;
 
 const SPLIT_FX_FRAG = `#version 300 es
@@ -69,6 +89,7 @@ precision highp sampler3D;
 
 in vec2 v_uv;
 uniform sampler2D u_sceneTex;
+uniform sampler2D u_blurTex;
 uniform sampler3D u_lut;
 uniform vec2 u_resolution;
 uniform int u_mode;
@@ -76,134 +97,131 @@ uniform float u_intensity;
 uniform float u_lutSize;
 uniform float u_time;
 uniform float u_fadeDark;
-uniform float u_fadeBlur;
-uniform float u_pulseAmount;
+uniform float u_blurMix;
+uniform float u_beatGlow;
 uniform float u_preDropDip;
 uniform float u_dropAmount;
+uniform float u_dropFlash;
 uniform float u_lightLeakBoost;
 out vec4 fragColor;
 
 ${GLSL_COLOR_GRADE_HELPERS}
 
 float hash21(vec2 p) {
-  p = fract(p * vec2(123.34, 456.21));
-  p += dot(p, p + 45.32);
+  p = fract(p * vec2(127.1, 311.7));
+  p += dot(p, p + 34.23);
   return fract(p.x * p.y);
 }
 
-float filmDustLayer(vec2 uv, float t) {
-  vec2 aspectUv = uv * vec2(u_resolution.x / max(1.0, u_resolution.y), 1.0);
-  vec2 driftA = aspectUv * 26.0 + vec2(t * 0.42, -t * 0.75);
-  vec2 idA = floor(driftA);
-  vec2 fA = fract(driftA) - 0.5;
-  float hA = hash21(idA);
-  float speckA = step(0.986, hA) * smoothstep(0.14, 0.03, length(fA));
+// Pin-point 1-2px crisp analog dust specks applied AFTER blur (matching 0890e4c8)
+float filmDustPinpoints(vec2 uv, float t) {
+  float aspect = u_resolution.x / max(1.0, u_resolution.y);
+  vec2 pxSpace = uv * u_resolution;
+  vec2 cellA = floor((pxSpace + vec2(t * 22.0, -t * 36.0)) / 72.0);
+  vec2 localA = fract((pxSpace + vec2(t * 22.0, -t * 36.0)) / 72.0);
+  float hA = hash21(cellA);
+  float dA = length((localA - vec2(fract(hA * 19.7), fract(hA * 47.3))) * 72.0);
+  float speckA = step(0.92, hA) * smoothstep(1.8, 0.4, dA);
 
-  vec2 driftB = aspectUv * 42.0 + vec2(-t * 0.35, t * 0.55);
-  vec2 idB = floor(driftB);
-  vec2 fB = fract(driftB) - 0.5;
-  float hB = hash21(idB + 17.3);
-  float speckB = step(0.990, hB) * smoothstep(0.11, 0.02, length(fB));
+  vec2 cellB = floor((pxSpace + vec2(-t * 15.0, t * 28.0)) / 108.0);
+  vec2 localB = fract((pxSpace + vec2(-t * 15.0, t * 28.0)) / 108.0);
+  float hB = hash21(cellB + 11.4);
+  float dB = length((localB - vec2(fract(hB * 23.1), fract(hB * 59.9))) * 108.0);
+  float speckB = step(0.94, hB) * smoothstep(1.4, 0.3, dB);
+  float edgeMask = aspect > 0.0 ? 1.0 : 1.0;
 
-  return clamp(speckA * 0.42 + speckB * 0.35, 0.0, 0.45);
+  return clamp((speckA * 0.28 + speckB * 0.22) * edgeMask, 0.0, 0.32);
 }
 
-vec3 sampleIsoBlur(vec2 uv, float radiusPx) {
-  if (radiusPx <= 0.2) return texture(u_sceneTex, uv).rgb;
-  vec2 stepUv = radiusPx / max(vec2(1.0), u_resolution);
-  vec3 acc = texture(u_sceneTex, uv).rgb * 0.24;
-  acc += texture(u_sceneTex, clamp(uv + vec2(stepUv.x, 0.0), 0.0, 1.0)).rgb * 0.11;
-  acc += texture(u_sceneTex, clamp(uv - vec2(stepUv.x, 0.0), 0.0, 1.0)).rgb * 0.11;
-  acc += texture(u_sceneTex, clamp(uv + vec2(0.0, stepUv.y), 0.0, 1.0)).rgb * 0.11;
-  acc += texture(u_sceneTex, clamp(uv - vec2(0.0, stepUv.y), 0.0, 1.0)).rgb * 0.11;
-  acc += texture(u_sceneTex, clamp(uv + stepUv * 0.85, 0.0, 1.0)).rgb * 0.08;
-  acc += texture(u_sceneTex, clamp(uv - stepUv * 0.85, 0.0, 1.0)).rgb * 0.08;
-  acc += texture(u_sceneTex, clamp(uv + vec2(stepUv.x, -stepUv.y) * 0.85, 0.0, 1.0)).rgb * 0.08;
-  acc += texture(u_sceneTex, clamp(uv + vec2(-stepUv.x, stepUv.y) * 0.85, 0.0, 1.0)).rgb * 0.08;
-  return acc;
-}
+// Radial zoom + diagonal motion sweep on Drop (matching 0890e4c8 drop_013.png)
+vec3 sampleDropRadialStreak(vec2 uv, float dropAmt) {
+  vec2 toEdge = uv - vec2(0.5);
+  float radialDist = length(toEdge);
+  vec2 radialDir = radialDist > 1e-4 ? toEdge / radialDist : vec2(0.7, 0.6);
+  vec2 diagBias = normalize(mix(vec2(0.55, 0.83), radialDir, 0.68));
+  float strength = dropAmt * (0.012 + 0.055 * radialDist);
+  vec2 rgbShift = diagBias * (dropAmt * (3.5 + 4.5 * radialDist)) / max(vec2(1.0), u_resolution);
 
-vec3 sampleDropDirectionalRgbSplit(vec2 uv, float dropAmt, float isoPx) {
-  vec2 dir = normalize(vec2(0.75, 0.65));
-  vec2 blurStep = (dir * (dropAmt * 18.0)) / max(vec2(1.0), u_resolution);
-  vec2 rgbSplit = (dir * (dropAmt * 9.0)) / max(vec2(1.0), u_resolution);
-
-  // 7-tap directional smear per RGB channel with subtle chromatic aberration
-  vec3 sum = vec3(0.0);
-  for (int i = -3; i <= 3; i++) {
-    float k = float(i) / 3.0;
-    vec2 baseUv = uv + blurStep * k;
-    float r = texture(u_sceneTex, clamp(baseUv + rgbSplit, 0.0, 1.0)).r;
-    float g = texture(u_sceneTex, clamp(baseUv, 0.0, 1.0)).g;
-    float b = texture(u_sceneTex, clamp(baseUv - rgbSplit, 0.0, 1.0)).b;
-    sum += vec3(r, g, b);
+  vec3 acc = vec3(0.0);
+  for (int i = -5; i <= 5; i++) {
+    float k = float(i) / 5.0;
+    vec2 su = clamp(uv - diagBias * strength * k, 0.002, 0.998);
+    float r = texture(u_sceneTex, clamp(su + rgbShift, 0.002, 0.998)).r;
+    float g = texture(u_sceneTex, su).g;
+    float b = texture(u_sceneTex, clamp(su - rgbShift, 0.002, 0.998)).b;
+    acc += vec3(r, g, b);
   }
-  vec3 dirCol = sum / 7.0;
-  if (isoPx > 0.3) {
-    return mix(dirCol, sampleIsoBlur(uv, isoPx), 0.25);
-  }
-  return dirCol;
+  return mix(acc / 11.0, texture(u_blurTex, uv).rgb, 0.22 * dropAmt);
 }
 
 void main() {
-  // Layer 4 + 5 elastic zoom on Beat Blur-Pulse (1.00 -> 1.045) & gentle drop punch
-  float elasticZoom = 1.0 + 0.045 * clamp(u_pulseAmount, 0.0, 1.0) + 0.025 * clamp(u_dropAmount, 0.0, 1.0);
-  vec2 uv = clamp((v_uv - 0.5) / elasticZoom + 0.5, 0.0, 1.0);
+  vec3 sharp = texture(u_sceneTex, v_uv).rgb;
+  vec3 blurry = texture(u_blurTex, v_uv).rgb;
+  vec3 col = mix(sharp, blurry, clamp(u_blurMix, 0.0, 1.0));
 
-  // Compute blur radius in pixels (reference 1080px height scaled)
-  float pxScale = max(0.5, u_resolution.y / 1280.0);
-  float isoPx = (u_fadeBlur * 11.0 + u_pulseAmount * 4.5) * pxScale;
+  if (u_dropAmount > 0.01) {
+    vec3 dropCol = sampleDropRadialStreak(v_uv, clamp(u_dropAmount, 0.0, 1.0));
+    col = mix(col, dropCol, clamp(u_dropAmount * 1.15, 0.0, 1.0));
+  }
 
-  vec3 col = u_dropAmount > 0.01
-    ? sampleDropDirectionalRgbSplit(uv, clamp(u_dropAmount, 0.0, 1.0), isoPx)
-    : sampleIsoBlur(uv, isoPx);
-
-  // Color preset pass
+  // Smooth film color grading (zero oversharpen, creamy highlight roll-off)
   col = applyColorPreset(col, u_mode, u_intensity, u_lut, u_lutSize);
 
-  // Layer 3a: Warm Light Leak at top-left (in GL screen space, top-left is (~0.08, 0.92))
-  float aspect = u_resolution.x / max(1.0, u_resolution.y);
-  vec2 leakDist = (v_uv - vec2(0.06, 0.94)) * vec2(aspect, 1.0);
-  float leakCore = exp(-dot(leakDist, leakDist) * 4.8);
-  vec2 leakTrail = (v_uv - vec2(0.24, 0.80)) * vec2(aspect, 1.0);
-  float leakHalo = exp(-dot(leakTrail, leakTrail) * 2.6);
-  vec3 leakRgb = (vec3(1.0, 0.54, 0.16) * leakCore + vec3(0.95, 0.34, 0.12) * leakHalo * 0.55)
-    * (0.14 + 0.24 * clamp(u_lightLeakBoost, 0.0, 1.0));
-  col = 1.0 - (1.0 - col) * (1.0 - clamp(leakRgb, 0.0, 0.65));
+  // Beat exposure glow wave (luma pops smoothly on kick and breathes down)
+  col *= (1.0 + clamp(u_beatGlow, 0.0, 0.22));
 
-  // Layer 3b: Subtle Film Dust specs
-  float dust = filmDustLayer(v_uv, u_time);
-  col = mix(col, vec3(0.96, 0.94, 0.90), dust);
+  // Pre-drop rapid dip & warm drop bloom flash
+  col *= (1.0 - 0.68 * clamp(u_preDropDip, 0.0, 1.0));
+  col = mix(col, vec3(1.0, 0.93, 0.85), 0.24 * clamp(u_dropFlash, 0.0, 1.0));
 
-  // Layer 5 pre-drop rapid dark dip & drop flash
-  col *= (1.0 - 0.62 * clamp(u_preDropDip, 0.0, 1.0));
-  col = mix(col, vec3(1.0, 0.95, 0.92), 0.22 * clamp(u_dropAmount, 0.0, 1.0));
-
-  // Layer 2: Film intro/outro fade-to-dark
+  // Intro / outro film fade-to-dark
   col *= (1.0 - 0.92 * clamp(u_fadeDark, 0.0, 1.0));
 
-  // Layer 3c: Gentle 4-corner Vignette
+  // Subtle top-left Warm Light Leak calibrated to ov_004.png (gentle amber glow)
+  float aspect = u_resolution.x / max(1.0, u_resolution.y);
+  vec2 leakVec = (v_uv - vec2(0.05, 0.94)) * vec2(aspect, 1.0);
+  float leakCore = exp(-dot(leakVec, leakVec) * 3.8);
+  vec2 trailVec = (v_uv - vec2(0.26, 0.80)) * vec2(aspect, 1.0);
+  float leakTrail = exp(-dot(trailVec, trailVec) * 2.1);
+  float leakGain = 0.05 + 0.24 * clamp(u_lightLeakBoost, 0.0, 1.0);
+  vec3 leakCol = (vec3(0.98, 0.48, 0.14) * leakCore + vec3(0.88, 0.30, 0.10) * leakTrail * 0.5) * leakGain;
+  col = 1.0 - (1.0 - col) * (1.0 - clamp(leakCol, 0.0, 0.35));
+
+  // Soft 4-corner & subtle vertical edge vignette
   vec2 centered = (v_uv - 0.5) * vec2(aspect, 1.0);
   float vigD = length(centered) / max(0.01, length(vec2(0.5 * aspect, 0.5)));
-  float vig = 1.0 - 0.26 * pow(clamp(vigD, 0.0, 1.0), 1.9);
+  float vig = 1.0 - 0.24 * pow(clamp(vigD, 0.0, 1.0), 1.9);
   col *= vig;
+
+  // Crisp 1-2px floating dust pin-points composited AFTER blur (zero blur smudge)
+  float dust = filmDustPinpoints(v_uv, u_time);
+  col = mix(col, vec3(0.95, 0.93, 0.90), dust);
 
   fragColor = vec4(clamp(col, 0.0, 1.0), 1.0);
 }`;
+
+interface FboTarget {
+  fbo: WebGLFramebuffer;
+  tex: WebGLTexture;
+  w: number;
+  h: number;
+}
 
 export class SplitBlurProcessor {
   readonly canvas: HTMLCanvasElement | OffscreenCanvas;
   readonly gl: WebGL2RenderingContext;
 
   private splitProg: WebGLProgram;
+  private blurProg: WebGLProgram;
   private fxProg: WebGLProgram;
   private vao: WebGLVertexArrayObject;
   private vbo: WebGLBuffer;
   private texTop: WebGLTexture;
   private texBottom: WebGLTexture;
   private lutTex: WebGLTexture;
-  private sceneFbo: WebGLFramebuffer;
-  private sceneTex: WebGLTexture;
+  private sceneTarget: FboTarget | null = null;
+  private blurA: FboTarget | null = null;
+  private blurB: FboTarget | null = null;
 
   private lutSize = 2;
   private hasCustomLut = false;
@@ -230,6 +248,7 @@ export class SplitBlurProcessor {
     this.gl = gl;
 
     this.splitProg = linkProgram(gl, SPLIT_VERT_SRC, SPLIT_COMPOSITE_FRAG);
+    this.blurProg = linkProgram(gl, SPLIT_VERT_SRC, SPLIT_BLUR_FRAG);
     this.fxProg = linkProgram(gl, SPLIT_VERT_SRC, SPLIT_FX_FRAG);
 
     const vao = gl.createVertexArray();
@@ -247,8 +266,6 @@ export class SplitBlurProcessor {
 
     this.texTop = this.create2DTexture(gl);
     this.texBottom = this.create2DTexture(gl);
-    this.sceneTex = this.create2DTexture(gl);
-    this.sceneFbo = gl.createFramebuffer()!;
     this.lutTex = gl.createTexture()!;
     this.initIdentityLut();
   }
@@ -260,9 +277,30 @@ export class SplitBlurProcessor {
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-    // 1x1 dark placeholder until images upload
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([16, 18, 24, 255]));
     return tex;
+  }
+
+  private createTarget(w: number, h: number): FboTarget {
+    const gl = this.gl;
+    const tex = gl.createTexture()!;
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+    const fbo = gl.createFramebuffer()!;
+    gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    return { fbo, tex, w, h };
+  }
+
+  private freeTarget(t: FboTarget | null): void {
+    if (!t) return;
+    this.gl.deleteFramebuffer(t.fbo);
+    this.gl.deleteTexture(t.tex);
   }
 
   private initIdentityLut(): void {
@@ -287,18 +325,7 @@ export class SplitBlurProcessor {
     const gl = this.gl;
     gl.bindTexture(gl.TEXTURE_3D, this.lutTex);
     gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
-    gl.texImage3D(
-      gl.TEXTURE_3D,
-      0,
-      gl.RGBA8,
-      lut.size,
-      lut.size,
-      lut.size,
-      0,
-      gl.RGBA,
-      gl.UNSIGNED_BYTE,
-      lut.data
-    );
+    gl.texImage3D(gl.TEXTURE_3D, 0, gl.RGBA8, lut.size, lut.size, lut.size, 0, gl.RGBA, gl.UNSIGNED_BYTE, lut.data);
     this.lutSize = lut.size;
     this.hasCustomLut = true;
   }
@@ -330,12 +357,15 @@ export class SplitBlurProcessor {
     this.canvas.width = w;
     this.canvas.height = h;
 
-    const gl = this.gl;
-    gl.bindTexture(gl.TEXTURE_2D, this.sceneTex);
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
-    gl.bindFramebuffer(gl.FRAMEBUFFER, this.sceneFbo);
-    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, this.sceneTex, 0);
-    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    this.freeTarget(this.sceneTarget);
+    this.freeTarget(this.blurA);
+    this.freeTarget(this.blurB);
+
+    const bw = Math.max(32, (Math.floor(w / 2) >> 1) << 1);
+    const bh = Math.max(32, (Math.floor(h / 2) >> 1) << 1);
+    this.sceneTarget = this.createTarget(w, h);
+    this.blurA = this.createTarget(bw, bh);
+    this.blurB = this.createTarget(bw, bh);
   }
 
   renderFrame(opts: SplitBlurRenderOptions): void {
@@ -347,12 +377,15 @@ export class SplitBlurProcessor {
     const mode = opts.bypassColor ? 0 : rawMode;
     const intensity = opts.bypassColor ? 0 : Math.max(0, Math.min(1, opts.intensity));
     const st = opts.frameState;
+    const scene = this.sceneTarget!;
+    const ba = this.blurA!;
+    const bb = this.blurB!;
 
     gl.bindVertexArray(this.vao);
 
-    // Pass 1: 50/50 split with overscan + pan/zoom + ~6px feathered center seam -> sceneFbo
-    gl.bindFramebuffer(gl.FRAMEBUFFER, this.sceneFbo);
-    gl.viewport(0, 0, this.width, this.height);
+    // Pass 1: 50/50 split + feathered 20px seam + living breathing zoom & micro-sway -> sceneTarget
+    gl.bindFramebuffer(gl.FRAMEBUFFER, scene.fbo);
+    gl.viewport(0, 0, scene.w, scene.h);
     gl.useProgram(this.splitProg);
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, this.texTop);
@@ -375,28 +408,57 @@ export class SplitBlurProcessor {
       opts.bottomTransform.panY,
       opts.bottomTransform.zoom
     );
+    gl.uniform1f(gl.getUniformLocation(this.splitProg, "u_breathZoom"), st.breathZoom);
+    gl.uniform2f(gl.getUniformLocation(this.splitProg, "u_swayOffset"), st.swayX, st.swayY);
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
 
-    // Pass 2: Intro/Outro Blur Fade + Beat Blur-Pulse + Drop Directional/RGB + Light Leak + Dust + Color Grade
+    // Pass 2: Silky separable 13-tap Gaussian blur only when needed (beat pulse / intro-outro / drop)
+    const blurAmt = Math.min(1.45, st.fadeBlur * 1.15 + st.pulseAmount * 0.90 + st.dropAmount * 0.50);
+    const blurMix = blurAmt > 0.01 ? Math.min(1.0, blurAmt) : 0.0;
+    if (blurMix > 0.01) {
+      const stepScale = 0.8 + blurAmt * 2.2;
+      gl.useProgram(this.blurProg);
+      gl.uniform1i(gl.getUniformLocation(this.blurProg, "u_tex"), 0);
+
+      gl.bindFramebuffer(gl.FRAMEBUFFER, ba.fbo);
+      gl.viewport(0, 0, ba.w, ba.h);
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, scene.tex);
+      gl.uniform2f(gl.getUniformLocation(this.blurProg, "u_stepUv"), stepScale / ba.w, 0.0);
+      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+
+      gl.bindFramebuffer(gl.FRAMEBUFFER, bb.fbo);
+      gl.viewport(0, 0, bb.w, bb.h);
+      gl.bindTexture(gl.TEXTURE_2D, ba.tex);
+      gl.uniform2f(gl.getUniformLocation(this.blurProg, "u_stepUv"), 0.0, stepScale / bb.h);
+      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+    }
+
+    // Pass 3: Composite silky blur, Drop radial streak+RGB, filmic grade, beat glow, light leak, vignette & crisp pin-point dust
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
     gl.viewport(0, 0, this.width, this.height);
     gl.useProgram(this.fxProg);
     gl.activeTexture(gl.TEXTURE0);
-    gl.bindTexture(gl.TEXTURE_2D, this.sceneTex);
+    gl.bindTexture(gl.TEXTURE_2D, scene.tex);
     gl.uniform1i(gl.getUniformLocation(this.fxProg, "u_sceneTex"), 0);
     gl.activeTexture(gl.TEXTURE1);
+    gl.bindTexture(gl.TEXTURE_2D, bb.tex);
+    gl.uniform1i(gl.getUniformLocation(this.fxProg, "u_blurTex"), 1);
+    gl.activeTexture(gl.TEXTURE2);
     gl.bindTexture(gl.TEXTURE_3D, this.lutTex);
-    gl.uniform1i(gl.getUniformLocation(this.fxProg, "u_lut"), 1);
+    gl.uniform1i(gl.getUniformLocation(this.fxProg, "u_lut"), 2);
+
     gl.uniform2f(gl.getUniformLocation(this.fxProg, "u_resolution"), this.width, this.height);
     gl.uniform1i(gl.getUniformLocation(this.fxProg, "u_mode"), mode);
     gl.uniform1f(gl.getUniformLocation(this.fxProg, "u_intensity"), intensity);
     gl.uniform1f(gl.getUniformLocation(this.fxProg, "u_lutSize"), this.lutSize);
     gl.uniform1f(gl.getUniformLocation(this.fxProg, "u_time"), st.timeSec);
     gl.uniform1f(gl.getUniformLocation(this.fxProg, "u_fadeDark"), st.fadeDark);
-    gl.uniform1f(gl.getUniformLocation(this.fxProg, "u_fadeBlur"), st.fadeBlur);
-    gl.uniform1f(gl.getUniformLocation(this.fxProg, "u_pulseAmount"), st.pulseAmount);
+    gl.uniform1f(gl.getUniformLocation(this.fxProg, "u_blurMix"), blurMix);
+    gl.uniform1f(gl.getUniformLocation(this.fxProg, "u_beatGlow"), st.beatGlow);
     gl.uniform1f(gl.getUniformLocation(this.fxProg, "u_preDropDip"), st.preDropDip);
     gl.uniform1f(gl.getUniformLocation(this.fxProg, "u_dropAmount"), st.dropAmount);
+    gl.uniform1f(gl.getUniformLocation(this.fxProg, "u_dropFlash"), st.dropFlash);
     gl.uniform1f(gl.getUniformLocation(this.fxProg, "u_lightLeakBoost"), st.lightLeakBoost);
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
 
@@ -405,14 +467,16 @@ export class SplitBlurProcessor {
 
   dispose(): void {
     const gl = this.gl;
-    gl.deleteFramebuffer(this.sceneFbo);
-    gl.deleteTexture(this.sceneTex);
+    this.freeTarget(this.sceneTarget);
+    this.freeTarget(this.blurA);
+    this.freeTarget(this.blurB);
     gl.deleteTexture(this.texTop);
     gl.deleteTexture(this.texBottom);
     gl.deleteTexture(this.lutTex);
     gl.deleteBuffer(this.vbo);
     gl.deleteVertexArray(this.vao);
     gl.deleteProgram(this.splitProg);
+    gl.deleteProgram(this.blurProg);
     gl.deleteProgram(this.fxProg);
   }
 }

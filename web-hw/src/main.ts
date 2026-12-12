@@ -40,6 +40,7 @@ import type {
   ImpactMode,
   MusicScanResult,
   PhotoTransform,
+  PulseStrength,
   QualityPreset,
   TimeInterval,
 } from "./engine/types";
@@ -316,7 +317,8 @@ function renderDualPreviewFrame(tSec?: number): void {
     t,
     state.dualDurationSec,
     state.dualBeatTimes,
-    state.dualDropTime
+    state.dualDropTime,
+    $<HTMLSelectElement>("dual-pulse-strength").value as PulseStrength
   );
   state.splitGpu.renderFrame({
     topTransform: state.topTransform,
@@ -821,6 +823,7 @@ function applyPersistedSettings(): void {
   $("dual-color-intensity-val").textContent = `${s.dualColorIntensity}%`;
   $<HTMLSelectElement>("dual-duration").value = s.dualDurationMode;
   $<HTMLSelectElement>("dual-quality").value = s.dualQuality;
+  $<HTMLSelectElement>("dual-pulse-strength").value = s.dualPulseStrength;
   updateSafeZoneVisibility();
 }
 
@@ -838,6 +841,7 @@ function persistCurrentSettings(): void {
     dualColorIntensity: Number($<HTMLInputElement>("dual-color-intensity").value),
     dualDurationMode: $<HTMLSelectElement>("dual-duration").value as DualPhotoDurationMode,
     dualQuality: $<HTMLSelectElement>("dual-quality").value as DualPhotoQuality,
+    dualPulseStrength: $<HTMLSelectElement>("dual-pulse-strength").value as PulseStrength,
   });
 }
 
@@ -1030,6 +1034,10 @@ function wireEvents(): void {
     recomputeDualDurationAndBeats();
   });
   $("dual-quality").addEventListener("change", persistCurrentSettings);
+  $("dual-pulse-strength").addEventListener("change", () => {
+    persistCurrentSettings();
+    renderDualPreviewFrame();
+  });
   $("dual-drop-time").addEventListener("input", () => {
     state.dualDropTime = Number($<HTMLInputElement>("dual-drop-time").value);
     $("dual-drop-val").textContent = `${state.dualDropTime.toFixed(1)}s`;
@@ -1399,6 +1407,7 @@ function wireEvents(): void {
         durationSec: state.dualDurationSec,
         beatTimes: state.dualBeatTimes,
         dropTime: state.dualDropTime,
+        pulseStrength: $<HTMLSelectElement>("dual-pulse-strength").value as PulseStrength,
         quality: $<HTMLSelectElement>("dual-quality").value as DualPhotoQuality,
         colorFilter: dualFilterSel.value as ColorFilterId,
         colorIntensity: Number($<HTMLInputElement>("dual-color-intensity").value) / 100,

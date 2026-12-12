@@ -9,7 +9,7 @@ export interface ColorPresetMeta {
 
 export const COLOR_PRESETS: ColorPresetMeta[] = [
   { id: "ig_plum_rose_matte", label: "IG Hồng Mận Mờ (Chuẩn mẫu)", defaultIntensity: 85 },
-  { id: "film_vintage_sharp", label: "Film Vintage Sắc Nét (Chuẩn mẫu)", defaultIntensity: 85 },
+  { id: "film_vintage_sharp", label: "Film Mịn Cổ Điển (Chuẩn mẫu)", defaultIntensity: 85 },
   { id: "none", label: "Gốc (Không lọc)", defaultIntensity: 100 },
   { id: "ig_mist_pink", label: "IG Hồng Sương (TikTok Trend)", defaultIntensity: 75 },
   { id: "ig_dark_ff", label: "IG Hồng Tối Đậm (Free Fire CC)", defaultIntensity: 75 },
@@ -156,19 +156,18 @@ vec3 gradeVintageFilm(vec3 rgb) {
   );
 }
 
-// Film Vintage Sắc Nét (Flash ấm cổ điển, tương phản sắc nét, da tự nhiên)
+// Film Mịn Cổ Điển (calibrated from reference 0890e4c8: velvety midtones, zero oversharpen, warm highlight roll-off)
 vec3 gradeFilmVintageSharp(vec3 rgb) {
   float luma = dot(rgb, vec3(0.2126, 0.7152, 0.0722));
-  vec3 crisp = mix(vec3(luma), rgb, 1.06);
-  // Crisp S-curve contrast without clipping blacks
-  crisp = clamp((crisp - 0.5) * 1.18 + 0.505, 0.0, 1.0);
-  // Subtle warm film flash tint in mid/highlights & clean deep shadow
-  vec3 outC = vec3(
-    quadCurve(crisp.r, 0.030, 0.525, 0.985),
-    quadCurve(crisp.g, 0.022, 0.502, 0.962),
-    quadCurve(crisp.b, 0.028, 0.468, 0.915)
+  // Subtle natural film desaturation (0.90) & soft velvety contrast (1.03)
+  vec3 soft = mix(vec3(luma), rgb, 0.90);
+  soft = clamp((soft - 0.5) * 1.03 + 0.495, 0.0, 1.0);
+  // Cool deep shadow floor (0.018, 0.020, 0.036), warm balanced midtones, creamy warm highlight roll-off (< 0.93)
+  return vec3(
+    quadCurve(soft.r, 0.018, 0.508, 0.925),
+    quadCurve(soft.g, 0.020, 0.492, 0.875),
+    quadCurve(soft.b, 0.036, 0.478, 0.805)
   );
-  return outC;
 }
 
 vec3 applyColorPreset(vec3 orig, int mode, float intensity, sampler3D lut, float lutSize) {

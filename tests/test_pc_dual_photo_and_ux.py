@@ -13,7 +13,11 @@ from fastapi.testclient import TestClient
 from PIL import Image
 
 from assembler.color_filters import build_color_filter_chain
-from assembler.dual_photo_renderer import compute_blur_pulse_state, render_dual_photo_mp4
+from assembler.dual_photo_renderer import (
+    analyze_beats_and_drop_audio,
+    compute_blur_pulse_state,
+    render_dual_photo_mp4,
+)
 from assembler.linear_renderer import build_instant_ffmpeg_command
 from bootstrap.ffmpeg_utils import find_ffmpeg, probe_media
 from bootstrap.safe_fs import safe_delete_temp
@@ -42,12 +46,44 @@ def test_blur_pulse_state_and_film_vintage_sharp_filter():
     st_pre = compute_blur_pulse_state(4.95, 10.0, [2.0], 5.0)
     assert st_pre["preDropDip"] > 0.5
 
-    st_drop = compute_blur_pulse_state(5.03, 10.0, [2.0], 5.0)
+    st_drop = compute_blur_pulse_state(5.05, 10.0, [2.0], 5.0)
     assert st_drop["dropAmount"] > 0.7
+    assert st_drop["dropFlash"] > 0.1
+
+    st_light = compute_blur_pulse_state(2.03, 10.0, [2.0], 5.0, pulse_strength="light")
+    st_med = compute_blur_pulse_state(2.03, 10.0, [2.0], 5.0, pulse_strength="medium")
+    st_strong = compute_blur_pulse_state(2.03, 10.0, [2.0], 5.0, pulse_strength="strong")
+    assert st_light["pulseAmount"] < st_med["pulseAmount"] < st_strong["pulseAmount"]
+    assert st_med["beatGlow"] > 0.1
 
     chain = build_color_filter_chain("film_vintage_sharp", 0.85)
     assert "curves=" in chain
     assert "eq=" in chain
+
+
+def test_pc_bass_kick_analyzer_detects_kicks_and_drop(tmp_path: Path):
+    sr = 16000
+    dur = 8.0
+    sig = np.zeros(int(sr * dur), dtype=np.float32)
+    for sec in (1.0, 2.0, 3.0):
+        i0 = int(sec * sr)
+        k = np.arange(int(0.14 * sr))
+        sig[i0 : i0 + len(k)] = 0.25 * np.sin(2 * np.pi * 80 * k / sr) * np.exp(-k / 1200.0)
+    for sec in (4.0, 4.6, 5.2, 5.8):
+        i0 = int(sec * sr)
+        k = np.arange(int(0.22 * sr))
+        sig[i0 : i0 + len(k)] = 0.90 * np.sin(2 * np.pi * 65 * k / sr) * np.exp(-k / 2000.0)
+    pcm = (np.clip(sig, -0.95, 0.95) * 32767).astype(np.int16)
+    wav_path = tmp_path / "kicks.wav"
+    with wave.open(str(wav_path), "wb") as wf:
+        wf.setnchannels(2)
+        wf.setsampwidth(2)
+        wf.setframerate(sr)
+        wf.writeframes(np.column_stack([pcm, pcm]).tobytes())
+
+    beats, drop = analyze_beats_and_drop_audio(wav_path, dur)
+    assert len(beats) >= 4
+    assert 2.0 <= drop <= 5.8
 
 
 def test_instant_linear_impact_and_blur_bg():
@@ -136,6 +172,7 @@ def test_api_dual_photo_export_endpoint(tmp_path: Path):
                         "duration_sec": "1.5",
                         "beat_times": "[0.6, 1.1]",
                         "drop_time": "0.8",
+                        "pulse_strength": "strong",
                         "quality": "720p30",
                         "color_filter": "ig_plum_rose_matte",
                         "color_intensity": "0.85",

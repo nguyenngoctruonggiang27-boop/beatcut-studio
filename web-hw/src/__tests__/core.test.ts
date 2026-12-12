@@ -306,11 +306,26 @@ describe("BeatCut Hardware Edition Core Engine", () => {
     const stPreDrop = computeBlurPulseState(5.95, 12, res.beatTimes, 6.0);
     expect(stPreDrop.preDropDip).toBeGreaterThan(0.5);
 
-    const stDrop = computeBlurPulseState(6.03, 12, res.beatTimes, 6.0);
+    const stDrop = computeBlurPulseState(6.05, 12, res.beatTimes, 6.0);
     expect(stDrop.dropAmount).toBeGreaterThan(0.7);
 
     const stBeat = computeBlurPulseState(2.03, 12, [2.0], 6.0);
     expect(stBeat.pulseAmount).toBeGreaterThan(0.7);
+    expect(stBeat.beatGlow).toBeGreaterThan(0.1);
+    expect(stBeat.breathZoom).not.toBe(1.0);
+
+    const stLight = computeBlurPulseState(2.03, 12, [2.0], 6.0, "light");
+    const stStrong = computeBlurPulseState(2.03, 12, [2.0], 6.0, "strong");
+    expect(stLight.pulseAmount).toBeLessThan(stBeat.pulseAmount);
+    expect(stStrong.pulseAmount).toBeGreaterThan(stBeat.pulseAmount);
+
+    // Ambient steady vocal tone without bass kicks should not spam false beat pulses
+    const ambient = new Float32Array(sr * 6);
+    for (let i = 0; i < ambient.length; i++) {
+      ambient[i] = 0.25 * Math.sin((2 * Math.PI * 520 * i) / sr);
+    }
+    const resAmb = analyzeBeatsAndDrop(ambient, sr, 6);
+    expect(resAmb.beatTimes.length).toBeLessThanOrEqual(1);
   });
 
   it("toggles Keep/Cut segments, nudges edges safely, and computes cut transition timestamps", () => {
@@ -351,14 +366,16 @@ describe("BeatCut Hardware Edition Core Engine", () => {
     const init = loadUserSettings(fakeStore);
     expect(init.colorFilter).toBe(DEFAULT_USER_SETTINGS.colorFilter);
     expect(init.dualColorFilter).toBe("film_vintage_sharp");
+    expect(init.dualPulseStrength).toBe("medium");
 
     const updated = saveUserSettings(
-      { colorFilter: "ig_mist_pink", impactMode: "zoom_punch", colorIntensity: 120 },
+      { colorFilter: "ig_mist_pink", impactMode: "zoom_punch", colorIntensity: 120, dualPulseStrength: "strong" },
       fakeStore
     );
     expect(updated.colorFilter).toBe("ig_mist_pink");
     expect(updated.impactMode).toBe("zoom_punch");
     expect(updated.colorIntensity).toBe(100);
     expect(loadUserSettings(fakeStore).impactMode).toBe("zoom_punch");
+    expect(loadUserSettings(fakeStore).dualPulseStrength).toBe("strong");
   });
 });

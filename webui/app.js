@@ -126,6 +126,7 @@
         dualEngine: $("dual-export-engine").value,
         dualColorFilter: $("dual-color-filter").value,
         dualColorIntensity: $("dual-color-intensity").value,
+        dualPulseStrength: $("dual-pulse-strength").value,
       };
       localStorage.setItem(PC_SETTINGS_KEY, JSON.stringify(payload));
     } catch (_) {}
@@ -161,6 +162,7 @@
       setIfOpt("dual-export-engine", s.dualEngine);
       setIfOpt("dual-color-filter", s.dualColorFilter);
       setIfOpt("dual-color-intensity", s.dualColorIntensity);
+      setIfOpt("dual-pulse-strength", s.dualPulseStrength);
 
       $("pan-x-val").textContent = `${$("pan-x").value}%`;
       $("color-intensity-val").textContent = `${$("color-intensity").value}%`;
@@ -411,7 +413,8 @@
       t,
       appState.dualDurationSec,
       appState.dualBeatTimes,
-      appState.dualDropTime
+      appState.dualDropTime,
+      $("dual-pulse-strength")?.value || "medium"
     );
     appState.splitGpu.renderFrame({
       topTransform: appState.topTransform,
@@ -940,6 +943,7 @@
     const pcFilter = $("dual-color-filter").value;
     const gpuFilter = toGpuPreset(pcFilter);
     const intensity = Number($("dual-color-intensity").value) / 100;
+    const pulseStrength = $("dual-pulse-strength")?.value || "medium";
     const musicVol = Number($("dual-vol-music").value) / 100;
     const engineChoice = $("dual-export-engine").value;
     const forceFfmpeg = new URLSearchParams(location.search).get("forceFfmpegDual") === "1";
@@ -965,6 +969,7 @@
             durationSec: appState.dualDurationSec,
             beatTimes: appState.dualBeatTimes,
             dropTime: appState.dualDropTime,
+            pulseStrength,
             quality,
             colorFilter: gpuFilter,
             colorIntensity: intensity,
@@ -1017,6 +1022,7 @@
         fd.append("duration_sec", String(appState.dualDurationSec));
         fd.append("beat_times", JSON.stringify(appState.dualBeatTimes));
         fd.append("drop_time", String(appState.dualDropTime));
+        fd.append("pulse_strength", pulseStrength);
         fd.append("quality", quality);
         fd.append("color_filter", pcFilter);
         fd.append("color_intensity", String(intensity));
@@ -1389,6 +1395,7 @@
 
     $("dual-duration").addEventListener("change", () => { savePcSettings(); recomputeDualBeats(); });
     $("dual-quality").addEventListener("change", savePcSettings);
+    $("dual-pulse-strength").addEventListener("change", () => { savePcSettings(); renderDualPreviewFrame(); });
     $("dual-export-engine").addEventListener("change", savePcSettings);
     $("dual-drop-time").addEventListener("input", () => {
       appState.dualDropTime = Number($("dual-drop-time").value);

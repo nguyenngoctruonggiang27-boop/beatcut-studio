@@ -6,6 +6,7 @@ import type {
   FavoriteTrackMeta,
   FavoriteTrackRecord,
   ImpactMode,
+  PulseStrength,
   QualityPreset,
   UserSettings,
 } from "./types";
@@ -29,6 +30,7 @@ export const DEFAULT_USER_SETTINGS: UserSettings = {
   dualColorIntensity: 85,
   dualDurationMode: "15",
   dualQuality: "1080p60",
+  dualPulseStrength: "medium",
 };
 
 const VALID_FILTERS = new Set<ColorFilterId>([
@@ -45,6 +47,7 @@ const VALID_QUALITIES = new Set<QualityPreset>(["720p_fast", "1080p_original"]);
 const VALID_IMPACTS = new Set<ImpactMode>(["none", "zoom_punch", "soft_flash"]);
 const VALID_DUAL_DURS = new Set<DualPhotoDurationMode>(["15", "20", "full"]);
 const VALID_DUAL_QUALS = new Set<DualPhotoQuality>(["1080p60", "720p30"]);
+const VALID_PULSE_STRENGTHS = new Set<PulseStrength>(["light", "medium", "strong"]);
 
 function clampNum(v: unknown, min: number, max: number, fallback: number): number {
   const n = typeof v === "number" ? v : Number(v);
@@ -79,6 +82,9 @@ export function sanitizeUserSettings(raw: Partial<UserSettings> | null | undefin
     dualQuality: VALID_DUAL_QUALS.has(raw.dualQuality as DualPhotoQuality)
       ? (raw.dualQuality as DualPhotoQuality)
       : d.dualQuality,
+    dualPulseStrength: VALID_PULSE_STRENGTHS.has(raw.dualPulseStrength as PulseStrength)
+      ? (raw.dualPulseStrength as PulseStrength)
+      : d.dualPulseStrength,
   };
 }
 

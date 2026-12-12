@@ -36,6 +36,8 @@ export type DualPhotoDurationMode = "15" | "20" | "full";
 
 export type DualPhotoQuality = "1080p60" | "720p30";
 
+export type PulseStrength = "light" | "medium" | "strong";
+
 export interface UserSettings {
   colorFilter: ColorFilterId;
   colorIntensity: number;
@@ -49,6 +51,7 @@ export interface UserSettings {
   dualColorIntensity: number;
   dualDurationMode: DualPhotoDurationMode;
   dualQuality: DualPhotoQuality;
+  dualPulseStrength: PulseStrength;
 }
 
 export interface FavoriteTrackMeta {
@@ -73,8 +76,13 @@ export interface BlurPulseFrameState {
   fadeDark: number;
   fadeBlur: number;
   pulseAmount: number;
+  beatGlow: number;
+  breathZoom: number;
+  swayX: number;
+  swayY: number;
   preDropDip: number;
   dropAmount: number;
+  dropFlash: number;
   lightLeakBoost: number;
   timeSec: number;
 }
@@ -176,6 +184,7 @@ export interface DualPhotoExportOptions {
   durationSec: number;
   beatTimes: number[];
   dropTime: number;
+  pulseStrength?: PulseStrength;
   quality: DualPhotoQuality;
   colorFilter: ColorFilterId;
   colorIntensity: number;

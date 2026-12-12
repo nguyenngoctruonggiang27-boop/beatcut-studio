@@ -480,7 +480,13 @@ export async function exportDualPhotoVideo(opts: DualPhotoExportOptions): Promis
       }
 
       const tSec = f / targetFps;
-      const frameState = computeBlurPulseState(tSec, durationSec, opts.beatTimes, opts.dropTime);
+      const frameState = computeBlurPulseState(
+        tSec,
+        durationSec,
+        opts.beatTimes,
+        opts.dropTime,
+        opts.pulseStrength ?? "medium"
+      );
       gpu.renderFrame({
         topTransform: opts.topTransform,
         bottomTransform: opts.bottomTransform,

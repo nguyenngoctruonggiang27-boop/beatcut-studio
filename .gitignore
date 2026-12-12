@@ -8,6 +8,8 @@ __pycache__/
 temp_work/
 exports/
 drop_zone/
+reference/
+tmp_ref/
 .beatcut_trash/
 bin/
 .agent-task.md

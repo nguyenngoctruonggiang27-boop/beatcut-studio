@@ -28,6 +28,7 @@ import type {
   ExportProgress,
   ExportResult,
   PhotoTransform,
+  PulseStrength,
 } from "./engine/types";
 import { COLOR_PRESETS } from "./gpu/colorShader";
 import { SplitBlurProcessor } from "./gpu/splitBlurShader";
@@ -48,6 +49,7 @@ export interface PcDualExportRequest {
   durationSec: number;
   beatTimes: number[];
   dropTime: number;
+  pulseStrength?: PulseStrength;
   quality: DualPhotoQuality;
   colorFilter: ColorFilterId;
   colorIntensity: number;
@@ -190,7 +192,13 @@ async function exportDualPhotoWebCodecs(opts: PcDualExportRequest): Promise<Expo
         await sleep(5);
       }
       const tSec = f / targetFps;
-      const frameState = computeBlurPulseState(tSec, durationSec, opts.beatTimes, opts.dropTime);
+      const frameState = computeBlurPulseState(
+        tSec,
+        durationSec,
+        opts.beatTimes,
+        opts.dropTime,
+        opts.pulseStrength ?? "medium"
+      );
       gpu.renderFrame({
         topTransform: opts.topTransform,
         bottomTransform: opts.bottomTransform,

@@ -32,7 +32,7 @@ from assembler.capcut_injector import (
     open_capcut_pc,
 )
 from assembler.color_filters import build_color_filter_chain
-from assembler.dual_photo_renderer import DualQuality, render_dual_photo_mp4
+from assembler.dual_photo_renderer import DualQuality, PulseStrength, render_dual_photo_mp4
 from assembler.lut_generator import ensure_builtin_luts
 from assembler.preview_renderer import render_preview_mp4
 from assembler.styles import STYLE_PRESETS
@@ -1460,6 +1460,7 @@ async def api_dual_photo_export(
     duration_sec: float = Form(15.0),
     beat_times: str = Form("[]"),
     drop_time: float = Form(6.0),
+    pulse_strength: PulseStrength = Form("medium"),
     quality: DualQuality = Form("720p30"),
     color_filter: ColorFilterId = Form("film_vintage_sharp"),
     color_intensity: float = Form(0.85),
@@ -1515,6 +1516,7 @@ async def api_dual_photo_export(
                 duration_sec=float(duration_sec),
                 beat_times=beats,
                 drop_time=float(drop_time),
+                pulse_strength=pulse_strength,
                 quality=quality,
                 color_filter=color_filter,
                 color_intensity=float(color_intensity),
