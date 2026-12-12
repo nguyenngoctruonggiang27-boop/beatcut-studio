@@ -1,0 +1,15 @@
+fastapi
+uvicorn[standard]
+websockets
+python-multipart
+pydantic>=2.0
+numpy
+scipy
+opencv-python-headless
+librosa
+soundfile
+psutil
+pillow
+pytest
+httpx
+segno

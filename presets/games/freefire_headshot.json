@@ -1,0 +1,17 @@
+{
+  "name": "freefire_headshot",
+  "display_name": "Free Fire — Headshot / Killfeed Đỏ",
+  "game": "Free Fire",
+  "roi_norm": {
+    "x": 0.42,
+    "y": 0.68,
+    "w": 0.16,
+    "h": 0.14
+  },
+  "template_path": "",
+  "match_threshold": 0.58,
+  "hsv_ranges": [
+    { "lower": [0, 140, 140], "upper": [12, 255, 255] },
+    { "lower": [168, 140, 140], "upper": [180, 255, 255] }
+  ]
+}

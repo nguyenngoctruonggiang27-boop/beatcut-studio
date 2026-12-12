@@ -1,0 +1,158 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://beatcut.local/schemas/timeline_spec.json",
+  "title": "BeatCut Studio TimelineSpec",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "fps",
+    "style_preset",
+    "video",
+    "audio",
+    "total_duration_sec",
+    "total_duration_us",
+    "segments",
+    "beats",
+    "highlights"
+  ],
+  "properties": {
+    "schema_version": { "type": "string", "const": "1.0.0" },
+    "project_name": { "type": "string", "minLength": 1 },
+    "fps": { "type": "integer", "enum": [60] },
+    "style_preset": {
+      "type": "string",
+      "enum": [
+        "instant_clean_cut",
+        "clean_beat_sync",
+        "drill_velocity_pro",
+        "hard_bass_shake",
+        "tiktok_9_16_autofocus"
+      ]
+    },
+    "audio_offset_sec": { "type": "number", "minimum": 0 },
+    "total_duration_sec": { "type": "number", "minimum": 0 },
+    "total_duration_us": { "type": "integer", "minimum": 0 },
+    "video": { "$ref": "#/$defs/MediaInfo" },
+    "audio": { "$ref": "#/$defs/MediaInfo" },
+    "segments": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/TimelineSegment" }
+    },
+    "beats": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/BeatEvent" }
+    },
+    "highlights": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/HighlightEvent" }
+    }
+  },
+  "$defs": {
+    "MediaInfo": {
+      "type": "object",
+      "required": ["path", "duration_sec", "width", "height", "fps", "has_audio"],
+      "properties": {
+        "path": { "type": "string" },
+        "duration_sec": { "type": "number", "minimum": 0 },
+        "width": { "type": "integer", "minimum": 0 },
+        "height": { "type": "integer", "minimum": 0 },
+        "fps": { "type": "number", "minimum": 0 },
+        "is_vfr": { "type": "boolean" },
+        "has_audio": { "type": "boolean" },
+        "sample_rate": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "BeatEvent": {
+      "type": "object",
+      "required": ["timestamp_sec", "timestamp_us", "strength", "kind"],
+      "properties": {
+        "timestamp_sec": { "type": "number", "minimum": 0 },
+        "timestamp_us": { "type": "integer", "minimum": 0 },
+        "strength": { "type": "number", "minimum": 0, "maximum": 1 },
+        "kind": { "type": "string", "enum": ["MEGA_DROP", "MAIN_BEAT", "SUB_BEAT"] }
+      }
+    },
+    "HighlightEvent": {
+      "type": "object",
+      "required": ["id", "t_impact_sec", "t_impact_us", "score", "source_kind", "enabled"],
+      "properties": {
+        "id": { "type": "string" },
+        "t_impact_sec": { "type": "number", "minimum": 0 },
+        "t_impact_us": { "type": "integer", "minimum": 0 },
+        "score": { "type": "number", "minimum": 0, "maximum": 1 },
+        "source_kind": {
+          "type": "string",
+          "enum": ["roi", "audio", "fusion", "action_spike", "manual"]
+        },
+        "enabled": { "type": "boolean" }
+      }
+    },
+    "VelocityPoint": {
+      "type": "object",
+      "required": ["x", "y"],
+      "properties": {
+        "x": { "type": "number", "minimum": 0, "maximum": 1 },
+        "y": { "type": "number", "minimum": 0.1, "maximum": 10.0 }
+      }
+    },
+    "SegmentEffects": {
+      "type": "object",
+      "required": ["flash", "zoom_punch", "shake", "crop_9_16"],
+      "properties": {
+        "flash": { "type": "boolean" },
+        "zoom_punch": { "type": "boolean" },
+        "zoom_peak": { "type": "number", "minimum": 1.0, "maximum": 2.0 },
+        "shake": { "type": "boolean" },
+        "shake_px": { "type": "number", "minimum": 0.0, "maximum": 64.0 },
+        "crop_9_16": { "type": "boolean" },
+        "crosshair_x": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+        "crosshair_y": { "type": "number", "minimum": 0.0, "maximum": 1.0 }
+      }
+    },
+    "TimelineSegment": {
+      "type": "object",
+      "required": [
+        "segment_id",
+        "highlight_id",
+        "beat_kind",
+        "source_start_sec",
+        "source_duration_sec",
+        "source_impact_sec",
+        "target_start_sec",
+        "target_duration_sec",
+        "target_impact_sec",
+        "source_start_us",
+        "source_duration_us",
+        "source_impact_us",
+        "target_start_us",
+        "target_duration_us",
+        "target_impact_us",
+        "speed_curve",
+        "effects"
+      ],
+      "properties": {
+        "segment_id": { "type": "string" },
+        "highlight_id": { "type": "string" },
+        "beat_kind": { "type": "string", "enum": ["MEGA_DROP", "MAIN_BEAT", "SUB_BEAT"] },
+        "source_start_sec": { "type": "number", "minimum": 0 },
+        "source_duration_sec": { "type": "number", "exclusiveMinimum": 0 },
+        "source_impact_sec": { "type": "number", "minimum": 0 },
+        "target_start_sec": { "type": "number", "minimum": 0 },
+        "target_duration_sec": { "type": "number", "exclusiveMinimum": 0 },
+        "target_impact_sec": { "type": "number", "minimum": 0 },
+        "source_start_us": { "type": "integer", "minimum": 0 },
+        "source_duration_us": { "type": "integer", "exclusiveMinimum": 0 },
+        "source_impact_us": { "type": "integer", "minimum": 0 },
+        "target_start_us": { "type": "integer", "minimum": 0 },
+        "target_duration_us": { "type": "integer", "exclusiveMinimum": 0 },
+        "target_impact_us": { "type": "integer", "minimum": 0 },
+        "speed_curve": {
+          "type": "array",
+          "minItems": 2,
+          "items": { "$ref": "#/$defs/VelocityPoint" }
+        },
+        "effects": { "$ref": "#/$defs/SegmentEffects" }
+      }
+    }
+  }
+}

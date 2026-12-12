@@ -1,0 +1,17 @@
+[project]
+name = "beatcut-studio"
+version = "1.0.0"
+description = "BeatCut Studio - AI Auto-Clipper, Drill Beat-Sync & CapCut PC Injector"
+requires-python = ">=3.10"
+
+[tool.ruff]
+line-length = 110
+target-version = "py312"
+exclude = [".venv", ".agent-trash", ".beatcut_trash", "bin", "temp_work", "drop_zone"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I"]
+ignore = ["E501"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

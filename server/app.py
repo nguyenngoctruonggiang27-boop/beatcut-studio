@@ -1,0 +1,1338 @@
+"""BeatCut Studio FastAPI backend, HTTP Range media streaming, and WebSocket Heartbeat."""
+
+from __future__ import annotations
+
+import asyncio
+import gc
+import mimetypes
+import os
+import re
+import secrets
+import signal
+import time
+import uuid
+from collections import deque
+from contextlib import asynccontextmanager
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+import psutil
+from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile, WebSocket, WebSocketDisconnect
+from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
+
+from assembler.aligner import build_timeline
+from assembler.capcut_injector import (
+    detect_capcut_draft_root,
+    detect_capcut_exe,
+    inject_capcut_draft,
+    open_capcut_pc,
+)
+from assembler.preview_renderer import render_preview_mp4
+from assembler.styles import STYLE_PRESETS
+from bootstrap.ffmpeg_utils import ProcessRegistry, ProbeResult, probe_media, run_ffmpeg
+from bootstrap.safe_fs import PROJECT_ROOT, ensure_dir, safe_delete_temp
+from bootstrap.shortcut import create_desktop_shortcut
+from beat_engine.analyzer import analyze_beats, extract_audio_to_wav
+from beat_engine.music_scanner import scan_music_smart
+from core.models import (
+    AspectMode,
+    BeatAnalysisResult,
+    ColorFilterId,
+    FusionWeights,
+    HighlightEvent,
+    MediaInfo,
+    MusicScanResult,
+    MusicStartMode,
+    NormalizedROI,
+    StylePresetId,
+    TimeInterval,
+    TimelineSpec,
+)
+from detector.av_sync import auto_estimate_av_offset
+from detector.banner_cutter import (
+    build_instant_clean_timeline,
+    detect_bad_segments,
+    invert_bad_to_keep_segments,
+)
+from detector.fusion import detect_highlights
+from detector.template_grabber import grab_frame_jpeg, list_presets, load_preset, save_roi_preset
+from server.sessions import JobQueue, SessionData, SessionManager
+from server.tunnel import TunnelManager, get_lan_ip, make_qr_svg
+from watcher.folder_watcher import DEFAULT_DROP_ZONE, DropZoneWatcher
+
+WEBUI_DIR = PROJECT_ROOT / "webui"
+UPLOADS_DIR = PROJECT_ROOT / "temp_work" / "uploads"
+WEB_PROXY_DIR = PROJECT_ROOT / "temp_work" / "web_proxies"
+EXPORTS_DIR = PROJECT_ROOT / "exports"
+EXTRACTED_AUDIO_DIR = EXPORTS_DIR / "extracted_audio"
+VIDEO_CONTAINER_EXTS = {".mp4", ".mov", ".mkv", ".webm", ".avi"}
+BROWSER_SAFE_VCODECS = {"h264", "avc1", "vp8", "vp9"}
+BROWSER_SAFE_ACODECS = {"aac", "mp3", "opus", "vorbis", "pcm_s16le"}
+MAX_UPLOAD_BYTES = int(os.environ.get("MAX_UPLOAD_MB", "250")) * 1024 * 1024
+
+
+def _safe_filename(name: str) -> str:
+    stem = re.sub(r"[^\w\-. ]+", "_", Path(name).name, flags=re.UNICODE).strip()
+    return stem or f"media_{uuid.uuid4().hex[:6]}.bin"
+
+
+class AppState:
+    def __init__(self) -> None:
+        self.media_registry: dict[str, Path] = {}
+        self.video_id: str | None = None
+        self.audio_id: str | None = None
+        self.video_info: MediaInfo | None = None
+        self.audio_info: MediaInfo | None = None
+        self.beat_analysis: BeatAnalysisResult | None = None
+        self.music_scan: MusicScanResult | None = None
+        self.highlights: list[HighlightEvent] = []
+        self.timeline_spec: TimelineSpec | None = None
+        self.preview_id: str | None = None
+        self.preview_path: Path | None = None
+        self.progress: dict[str, Any] = {"stage": "idle", "pct": 0.0, "message": "Sẵn sàng"}
+        self.logs: deque[dict[str, str]] = deque(maxlen=150)
+        self.ws_clients: dict[WebSocket, str] = {}
+        self.ever_connected: bool = False
+        self.last_disconnect_time: float | None = None
+        self.autoshutdown_grace_sec: float = float(os.environ.get("BEATCUT_HEARTBEAT_SEC", "4.0"))
+        self.session_manager = SessionManager()
+        self.job_queue = JobQueue()
+        self.tunnel = TunnelManager()
+        self.mobile_share_enabled: bool = False
+        self.pin_enabled: bool = False
+        self.pin_code: str = f"{secrets.randbelow(10000):04d}"
+        self.pin_tokens: set[str] = set()
+        self.watcher = DropZoneWatcher(
+            drop_dir=DEFAULT_DROP_ZONE,
+            on_log=lambda msg: self.add_log(msg),
+            on_draft_created=lambda res: self.add_log(f"Watch Folder đã tạo CapCut Draft: {res['draft_name']}"),
+        )
+
+    def add_log(self, message: str, sid: str = "default") -> None:
+        ts = datetime.now().strftime("%H:%M:%S")
+        self.logs.append({"time": ts, "message": message})
+        sess = self.session_manager.get_or_create(sid)
+        sess.logs.append({"time": ts, "message": message})
+
+    def set_progress(self, stage: str, pct: float, message: str, sid: str = "default") -> None:
+        self.progress = {"stage": stage, "pct": round(float(pct), 1), "message": message}
+        sess = self.session_manager.get_or_create(sid)
+        sess.set_progress(stage, pct, message)
+
+    def register_media(self, path: Path, sid: str = "default") -> str:
+        media_id = uuid.uuid4().hex[:12]
+        self.media_registry[media_id] = path
+        sess = self.session_manager.get_or_create(sid)
+        sess.media_registry[media_id] = path
+        return media_id
+
+    def telemetry_payload(self, sid: str = "default") -> dict[str, Any]:
+        rss_mb = psutil.Process(os.getpid()).memory_info().rss / (1024.0 * 1024.0)
+        sess = self.session_manager.get_or_create(sid)
+        return {
+            "type": "telemetry",
+            "ram_mb": round(rss_mb, 1),
+            "active_ffmpeg": ProcessRegistry.active_count(),
+            "watch_folder_enabled": self.watcher.enabled,
+            "mobile_share": self.mobile_share_enabled or self.tunnel.running,
+            "progress": sess.progress,
+            "logs": list(sess.logs)[-30:],
+        }
+
+
+state = AppState()
+
+
+def _is_cloud_mode() -> bool:
+    return os.environ.get("BEATCUT_MODE", "").strip().lower() == "cloud"
+
+
+def _is_external_request(request: Request) -> bool:
+    if request.headers.get("cf-connecting-ip") or request.headers.get("x-forwarded-for"):
+        return True
+    host = request.client.host if request.client else "127.0.0.1"
+    return host not in ("127.0.0.1", "::1", "localhost", "testclient")
+
+
+def _is_pin_authorized(request: Request) -> bool:
+    if not state.pin_enabled or not _is_external_request(request):
+        return True
+    tok = request.cookies.get("beatcut_pin_token")
+    if tok and tok in state.pin_tokens:
+        return True
+    hdr_pin = request.headers.get("x-beatcut-pin", "").strip()
+    return bool(hdr_pin and secrets.compare_digest(hdr_pin, state.pin_code))
+
+
+def _get_session(request: Request) -> SessionData:
+    sid = state.session_manager.resolve_session_id(request)
+    return state.session_manager.get_or_create(sid)
+
+
+def _trigger_shutdown() -> None:
+    state.tunnel.stop()
+    ProcessRegistry.terminate_all()
+    state.watcher.stop()
+    try:
+        os.kill(os.getpid(), signal.SIGINT)
+    except Exception:
+        os._exit(0)
+
+
+async def _heartbeat_watchdog() -> None:
+    while True:
+        await asyncio.sleep(0.5)
+        if (
+            os.environ.get("BEATCUT_NO_AUTOSHUTDOWN") == "1"
+            or _is_cloud_mode()
+            or state.mobile_share_enabled
+            or state.tunnel.running
+        ):
+            continue
+        if (
+            state.ever_connected
+            and len(state.ws_clients) == 0
+            and not state.watcher.enabled
+            and state.last_disconnect_time is not None
+        ):
+            elapsed = time.monotonic() - state.last_disconnect_time
+            if elapsed >= state.autoshutdown_grace_sec:
+                state.add_log("Không còn kết nối trình duyệt > 4s. Tự động tắt backend để giải phóng RAM...")
+                _trigger_shutdown()
+                return
+
+
+async def _session_gc_loop() -> None:
+    while True:
+        await asyncio.sleep(120)
+        try:
+            state.session_manager.cleanup_expired(max_age_sec=1800.0)
+        except Exception:
+            pass
+
+
+async def _telemetry_broadcaster() -> None:
+    while True:
+        await asyncio.sleep(0.8)
+        if not state.ws_clients:
+            continue
+        dead: list[WebSocket] = []
+        for ws, sid in list(state.ws_clients.items()):
+            try:
+                await ws.send_json(state.telemetry_payload(sid))
+            except Exception:
+                dead.append(ws)
+        for ws in dead:
+            state.ws_clients.pop(ws, None)
+            if len(state.ws_clients) == 0:
+                state.last_disconnect_time = time.monotonic()
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    ensure_dir(UPLOADS_DIR)
+    ensure_dir(EXPORTS_DIR)
+    ensure_dir(DEFAULT_DROP_ZONE)
+    state.add_log("BeatCut Studio Backend đã khởi động sẵn sàng.")
+    hb_task = asyncio.create_task(_heartbeat_watchdog())
+    tel_task = asyncio.create_task(_telemetry_broadcaster())
+    gc_task = asyncio.create_task(_session_gc_loop())
+    try:
+        yield
+    finally:
+        hb_task.cancel()
+        tel_task.cancel()
+        gc_task.cancel()
+        state.tunnel.stop()
+        state.watcher.stop()
+        ProcessRegistry.terminate_all()
+
+
+app = FastAPI(title="BeatCut Studio", version="1.0.0", lifespan=lifespan)
+
+
+@app.middleware("http")
+async def pin_and_session_guard(request: Request, call_next):
+    path = request.url.path
+    if path.startswith("/api/") and path not in ("/api/health", "/api/auth/pin"):
+        if not _is_pin_authorized(request):
+            return JSONResponse(
+                status_code=401,
+                content={"detail": "Yêu cầu nhập mã PIN 4 số để truy cập từ xa."},
+            )
+    return await call_next(request)
+
+static_dir = WEBUI_DIR / "static"
+ensure_dir(static_dir)
+app.mount("/static", StaticFiles(directory=str(WEBUI_DIR)), name="webui")
+
+
+class LocalLoadReq(BaseModel):
+    path: str
+    kind: str = Field(pattern="^(video|audio)$")
+
+
+class AnalyzeBeatsReq(BaseModel):
+    audio_id: str
+
+
+class AnalyzeHighlightsReq(BaseModel):
+    video_id: str
+    preset_name: str = "zero_setup_auto"
+    weights: FusionWeights = Field(default_factory=FusionWeights)
+    cooldown_sec: float = Field(default=1.5, ge=0.3, le=10.0)
+
+
+class TimelineBuildReq(BaseModel):
+    style_preset: StylePresetId = "instant_clean_cut"
+    project_name: str = "BeatCut_Highlight"
+    include_sub_beats: bool = False
+    highlights: list[HighlightEvent] | None = None
+    game_volume: float = Field(default=0.35, ge=0.0, le=2.0)
+    music_volume: float = Field(default=1.0, ge=0.0, le=2.0)
+
+
+class InstantAnalyzeReq(BaseModel):
+    video_id: str
+    audio_id: str | None = None
+    project_name: str = "BeatCut_AnNgay"
+    game_volume: float = Field(default=0.35, ge=0.0, le=2.0)
+    music_volume: float = Field(default=1.0, ge=0.0, le=2.0)
+    aspect_mode: AspectMode = "original"
+    color_filter: ColorFilterId = "none"
+    color_intensity: float = Field(default=0.75, ge=0.0, le=1.0)
+    game_audio_offset_ms: int = Field(default=0, ge=-600, le=600)
+    music_start_mode: MusicStartMode = "hype_drop"
+    music_start_sec: float | None = Field(default=None, ge=0.0)
+
+
+class SyncTestReq(BaseModel):
+    game_audio_offset_ms: int = Field(default=0, ge=-600, le=600)
+    game_volume: float = Field(default=0.35, ge=0.0, le=2.0)
+    music_volume: float = Field(default=1.0, ge=0.0, le=2.0)
+    aspect_mode: AspectMode = "original"
+    color_filter: ColorFilterId = "none"
+    color_intensity: float = Field(default=0.75, ge=0.0, le=1.0)
+
+
+class AutoSyncReq(BaseModel):
+    video_id: str
+    start_sec: float = Field(default=0.0, ge=0.0)
+
+
+class MusicScanReq(BaseModel):
+    audio_id: str
+
+
+class SaveROIReq(BaseModel):
+    video_id: str
+    timestamp_sec: float = Field(ge=0.0)
+    roi_norm: NormalizedROI
+    preset_name: str = Field(min_length=1)
+    display_name: str | None = None
+    game: str = "Custom"
+
+
+class ExportPreviewReq(BaseModel):
+    resolution: str = Field(default="720p_fast", pattern="^(720p_fast|original|720p|1080p)$")
+    game_audio_offset_ms: int | None = Field(default=None, ge=-600, le=600)
+    game_volume: float | None = Field(default=None, ge=0.0, le=2.0)
+    music_volume: float | None = Field(default=None, ge=0.0, le=2.0)
+    aspect_mode: AspectMode | None = None
+    color_filter: ColorFilterId | None = None
+    color_intensity: float | None = Field(default=None, ge=0.0, le=1.0)
+
+
+class ExportCapCutReq(BaseModel):
+    project_name: str | None = None
+
+
+class WatcherToggleReq(BaseModel):
+    enabled: bool
+    style_preset: StylePresetId = "drill_velocity_pro"
+    game_preset: str = "zero_setup_auto"
+
+
+@app.get("/")
+async def index() -> FileResponse:
+    return FileResponse(str(WEBUI_DIR / "index.html"))
+
+
+@app.get("/favicon.ico")
+async def favicon() -> Response:
+    ico = WEBUI_DIR / "static" / "icon.ico"
+    if ico.is_file():
+        return FileResponse(str(ico))
+    return Response(status_code=204)
+
+
+@app.get("/manifest.json")
+async def pwa_manifest() -> FileResponse:
+    return FileResponse(str(WEBUI_DIR / "manifest.json"), media_type="application/manifest+json")
+
+
+@app.get("/sw.js")
+async def pwa_service_worker() -> FileResponse:
+    return FileResponse(
+        str(WEBUI_DIR / "sw.js"),
+        media_type="application/javascript",
+        headers={"Service-Worker-Allowed": "/", "Cache-Control": "no-cache"},
+    )
+
+
+class PinAuthReq(BaseModel):
+    pin: str
+
+
+class TunnelToggleReq(BaseModel):
+    enabled: bool
+
+
+class TunnelPinReq(BaseModel):
+    enabled: bool
+    pin: str | None = None
+
+
+@app.get("/api/health")
+async def health(request: Request) -> dict[str, Any]:
+    capcut_root = detect_capcut_draft_root()
+    capcut_exe = detect_capcut_exe()
+    rss_mb = psutil.Process(os.getpid()).memory_info().rss / (1024.0 * 1024.0)
+    is_ext = _is_external_request(request)
+    return {
+        "status": "ok",
+        "mode": "cloud" if _is_cloud_mode() else "local",
+        "is_external": is_ext,
+        "pin_required": bool(state.pin_enabled and is_ext and not _is_pin_authorized(request)),
+        "pin_authorized": _is_pin_authorized(request),
+        "session_id": state.session_manager.resolve_session_id(request),
+        "max_upload_mb": MAX_UPLOAD_BYTES // (1024 * 1024),
+        "ram_mb": round(rss_mb, 1),
+        "active_ffmpeg": ProcessRegistry.active_count(),
+        "capcut_root": str(capcut_root),
+        "capcut_installed": (not _is_cloud_mode()) and (capcut_root.is_dir() or capcut_exe is not None),
+        "styles": [
+            {"id": cfg.id, "label": cfg.label_vi, "description": cfg.description_vi}
+            for cfg in STYLE_PRESETS.values()
+        ],
+    }
+
+
+@app.post("/api/auth/pin")
+async def auth_pin(req: PinAuthReq, response: Response) -> dict[str, Any]:
+    if not state.pin_enabled:
+        return {"authorized": True}
+    if not secrets.compare_digest(req.pin.strip(), state.pin_code):
+        raise HTTPException(status_code=401, detail="Mã PIN không chính xác.")
+    token = secrets.token_urlsafe(24)
+    state.pin_tokens.add(token)
+    response.set_cookie("beatcut_pin_token", token, httponly=True, samesite="lax", max_age=86400)
+    return {"authorized": True}
+
+
+def _build_tunnel_status_payload() -> dict[str, Any]:
+    port = int(os.environ.get("PORT") or os.environ.get("BEATCUT_PORT", "7860"))
+    lan_ip = get_lan_ip()
+    lan_url = f"http://{lan_ip}:{port}"
+    active_url = state.tunnel.public_url or lan_url
+    return {
+        "running": state.tunnel.running,
+        "public_url": state.tunnel.public_url,
+        "lan_url": lan_url,
+        "qr_svg": make_qr_svg(active_url),
+        "pin_enabled": state.pin_enabled,
+        "pin_code": state.pin_code,
+        "mobile_share": state.mobile_share_enabled or state.tunnel.running,
+    }
+
+
+@app.get("/api/tunnel/status")
+async def api_tunnel_status(request: Request) -> dict[str, Any]:
+    if _is_external_request(request) or _is_cloud_mode():
+        raise HTTPException(status_code=403, detail="Chỉ khả dụng trên PC localhost.")
+    return _build_tunnel_status_payload()
+
+
+@app.post("/api/tunnel/toggle")
+async def api_tunnel_toggle(req: TunnelToggleReq, request: Request) -> dict[str, Any]:
+    if _is_external_request(request) or _is_cloud_mode():
+        raise HTTPException(status_code=403, detail="Chỉ khả dụng trên PC localhost.")
+    port = int(os.environ.get("PORT") or os.environ.get("BEATCUT_PORT", "7860"))
+    if req.enabled:
+        state.mobile_share_enabled = True
+        try:
+            url = await asyncio.to_thread(state.tunnel.start, port)
+            state.add_log(f"Đã mở Cloudflare Tunnel cho điện thoại: {url}")
+        except Exception as exc:
+            state.mobile_share_enabled = False
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+    else:
+        state.tunnel.stop()
+        state.mobile_share_enabled = False
+        state.add_log("Đã tắt Cloudflare Tunnel.")
+    return _build_tunnel_status_payload()
+
+
+@app.post("/api/tunnel/pin")
+async def api_tunnel_pin(req: TunnelPinReq, request: Request) -> dict[str, Any]:
+    if _is_external_request(request) or _is_cloud_mode():
+        raise HTTPException(status_code=403, detail="Chỉ khả dụng trên PC localhost.")
+    state.pin_enabled = bool(req.enabled)
+    if req.pin is not None:
+        cleaned = re.sub(r"\D", "", req.pin.strip())
+        if len(cleaned) != 4:
+            raise HTTPException(status_code=400, detail="Mã PIN phải gồm đúng 4 chữ số.")
+        state.pin_code = cleaned
+        state.pin_tokens.clear()
+    elif req.enabled and len(state.pin_code) != 4:
+        state.pin_code = f"{secrets.randbelow(10000):04d}"
+    state.add_log(f"Khóa PIN truy cập từ xa: {'BẬT (' + state.pin_code + ')' if state.pin_enabled else 'TẮT'}.")
+    return _build_tunnel_status_payload()
+
+
+@app.websocket("/ws/status")
+async def ws_status(websocket: WebSocket) -> None:
+    sid = websocket.query_params.get("sid") or websocket.cookies.get("beatcut_sid") or "default"
+    await websocket.accept()
+    state.ws_clients[websocket] = sid
+    state.ever_connected = True
+    state.last_disconnect_time = None
+    try:
+        await websocket.send_json(state.telemetry_payload(sid))
+        while True:
+            msg = await websocket.receive_json()
+            if isinstance(msg, dict) and msg.get("type") == "ping":
+                await websocket.send_json({"type": "pong"})
+    except WebSocketDisconnect:
+        pass
+    except Exception:
+        pass
+    finally:
+        state.ws_clients.pop(websocket, None)
+        if len(state.ws_clients) == 0:
+            state.last_disconnect_time = time.monotonic()
+
+
+BROWSER_SAFE_CONTAINERS = {".mp4", ".m4v", ".mov", ".webm"}
+
+
+def needs_browser_proxy(probe: ProbeResult) -> bool:
+    vcodec = probe.codec_video.lower()
+    acodec = probe.codec_audio.lower()
+    if vcodec not in BROWSER_SAFE_VCODECS:
+        return True
+    if probe.has_audio and acodec not in BROWSER_SAFE_ACODECS:
+        return True
+    if Path(probe.path).suffix.lower() not in BROWSER_SAFE_CONTAINERS:
+        return True
+    return False
+
+
+def create_browser_preview_proxy(src_path: Path, out_path: Path, has_audio: bool) -> Path:
+    ensure_dir(out_path.parent)
+    args = [
+        "-y",
+        "-threads",
+        "2",
+        "-i",
+        str(src_path),
+        "-vf",
+        "fps=60,scale='min(1280,iw)':-2:flags=fast_bilinear,setsar=1",
+        "-r",
+        "60",
+        "-fps_mode",
+        "cfr",
+        "-c:v",
+        "libx264",
+        "-profile:v",
+        "main",
+        "-level",
+        "4.1",
+        "-preset",
+        "ultrafast",
+        "-crf",
+        "25",
+        "-pix_fmt",
+        "yuv420p",
+    ]
+    if has_audio:
+        args.extend(["-c:a", "aac", "-b:a", "128k", "-ar", "44100", "-ac", "2"])
+    else:
+        args.append("-an")
+    args.extend(["-movflags", "+faststart", str(out_path)])
+    run_ffmpeg(args, timeout=180)
+    return out_path
+
+
+def _prepare_video_response_media(src_path: Path, probe: ProbeResult, sid: str = "default") -> tuple[str, bool]:
+    """Return `(playback_media_id, proxy_generated)` with H.264 CFR proxy if browser compatibility requires it."""
+    if not needs_browser_proxy(probe):
+        return "", False
+    ensure_dir(WEB_PROXY_DIR)
+    proxy_path = WEB_PROXY_DIR / f"{uuid.uuid4().hex[:8]}_{src_path.stem}_web.mp4"
+    create_browser_preview_proxy(src_path, proxy_path, probe.has_audio)
+    proxy_mid = state.register_media(proxy_path, sid=sid)
+    return proxy_mid, True
+
+
+def _prepare_audio_source(
+    src_path: Path,
+    display_name: str,
+    *,
+    cleanup_src_on_extract: bool,
+) -> tuple[Path, MediaInfo, bool]:
+    """Validate audio stream and extract clean 44.1kHz stereo WAV if source is a video container."""
+    probe = probe_media(src_path)
+    if not probe.has_audio:
+        if cleanup_src_on_extract:
+            safe_delete_temp(src_path)
+        raise ValueError("File không có track âm thanh (silent/no audio). Vui lòng chọn file có tiếng!")
+
+    is_video_source = src_path.suffix.lower() in VIDEO_CONTAINER_EXTS or probe.has_video
+    if is_video_source:
+        ensure_dir(EXTRACTED_AUDIO_DIR)
+        wav_name = f"{uuid.uuid4().hex[:8]}_{Path(display_name).stem}_extracted.wav"
+        wav_path = EXTRACTED_AUDIO_DIR / wav_name
+        extract_audio_to_wav(src_path, wav_path)
+        if cleanup_src_on_extract:
+            safe_delete_temp(src_path)
+        wprobe = probe_media(wav_path)
+        info = MediaInfo(
+            path=str(wav_path),
+            duration_sec=wprobe.duration_sec or probe.duration_sec,
+            width=0,
+            height=0,
+            fps=0.0,
+            is_vfr=False,
+            has_audio=True,
+            sample_rate=wprobe.sample_rate or 44100,
+        )
+        return wav_path, info, True
+
+    info = MediaInfo(
+        path=str(src_path),
+        duration_sec=probe.duration_sec,
+        width=0,
+        height=0,
+        fps=0.0,
+        is_vfr=False,
+        has_audio=True,
+        sample_rate=probe.sample_rate or 44100,
+    )
+    return src_path, info, False
+
+
+@app.post("/api/upload")
+async def upload_media(
+    request: Request,
+    kind: str = Form(...),
+    file: UploadFile = File(...),
+) -> dict[str, Any]:
+    if kind not in ("video", "audio"):
+        raise HTTPException(status_code=400, detail="kind phải là 'video' hoặc 'audio'")
+    sess = _get_session(request)
+    sid = sess.session_id
+    ensure_dir(sess.uploads_dir)
+    safe_name = _safe_filename(file.filename or "upload.bin")
+    dest = sess.uploads_dir / f"{uuid.uuid4().hex[:8]}_{safe_name}"
+
+    written = 0
+    try:
+        with open(dest, "wb") as out:
+            while True:
+                chunk = await file.read(1024 * 1024)
+                if not chunk:
+                    break
+                written += len(chunk)
+                if written > MAX_UPLOAD_BYTES:
+                    raise HTTPException(
+                        status_code=413,
+                        detail=f"File vượt quá giới hạn {MAX_UPLOAD_BYTES // (1024 * 1024)}MB.",
+                    )
+                out.write(chunk)
+    except HTTPException:
+        safe_delete_temp(dest)
+        await file.close()
+        raise
+    await file.close()
+
+    if kind == "video":
+        try:
+            probe = await asyncio.to_thread(probe_media, dest)
+        except Exception as exc:
+            safe_delete_temp(dest)
+            raise HTTPException(status_code=400, detail=f"File media không hợp lệ: {exc}") from exc
+
+        info = MediaInfo(
+            path=str(dest),
+            duration_sec=probe.duration_sec,
+            width=probe.width,
+            height=probe.height,
+            fps=probe.fps,
+            is_vfr=probe.is_vfr,
+            has_audio=probe.has_audio,
+            sample_rate=probe.sample_rate,
+        )
+        mid = state.register_media(dest, sid=sid)
+        sess.video_id = mid
+        sess.video_info = info
+        sess.timeline_spec = None
+        sess.highlights = []
+        sess.preview_id = None
+        if sid == "default":
+            state.video_id = mid
+            state.video_info = info
+            state.timeline_spec = None
+            state.highlights = []
+            state.preview_id = None
+        proxy_mid, proxy_generated = await asyncio.to_thread(_prepare_video_response_media, dest, probe, sid)
+        playback_mid = proxy_mid or mid
+        if proxy_generated:
+            state.add_log(
+                f"Đã nạp video: {safe_name} ({info.width}x{info.height} @ {info.fps:.1f}fps) + tạo proxy H.264 xem trước.",
+                sid=sid,
+            )
+        else:
+            state.add_log(
+                f"Đã nạp video: {safe_name} ({info.width}x{info.height} @ {info.fps:.1f}fps, {info.duration_sec:.1f}s)",
+                sid=sid,
+            )
+        return {
+            "media_id": mid,
+            "kind": kind,
+            "filename": safe_name,
+            "media_url": f"/api/media/{playback_mid}",
+            "extracted_from_video": False,
+            "proxy_generated": proxy_generated,
+            "session_id": sid,
+            "info": info.model_dump(),
+        }
+
+    try:
+        audio_path, info, extracted = await asyncio.to_thread(
+            _prepare_audio_source,
+            dest,
+            safe_name,
+            cleanup_src_on_extract=True,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        safe_delete_temp(dest)
+        raise HTTPException(status_code=400, detail=f"Không thể nạp/tách âm thanh từ file: {exc}") from exc
+
+    mid = state.register_media(audio_path, sid=sid)
+    sess.audio_id = mid
+    sess.audio_info = info
+    scan = await asyncio.to_thread(scan_music_smart, audio_path)
+    sess.music_scan = scan
+    if sid == "default":
+        state.audio_id = mid
+        state.audio_info = info
+        state.music_scan = scan
+    if extracted:
+        state.add_log(
+            f"Đã tách nhạc WAV từ '{safe_name}' -> hết im lặng {scan.silence_end_sec:.1f}s, đoạn sung {scan.hype_drop_start_sec:.1f}s.",
+            sid=sid,
+        )
+    else:
+        state.add_log(
+            f"Đã nạp nhạc: {safe_name} -> hết im lặng {scan.silence_end_sec:.1f}s, đoạn sung {scan.hype_drop_start_sec:.1f}s.",
+            sid=sid,
+        )
+    return {
+        "media_id": mid,
+        "kind": kind,
+        "filename": audio_path.name if extracted else safe_name,
+        "media_url": f"/api/media/{mid}",
+        "extracted_from_video": extracted,
+        "session_id": sid,
+        "music_scan": scan.model_dump(),
+        "info": info.model_dump(),
+    }
+
+
+@app.post("/api/load-local")
+async def load_local(req: LocalLoadReq) -> dict[str, Any]:
+    p = Path(req.path)
+    if not p.is_file():
+        raise HTTPException(status_code=404, detail=f"Không tìm thấy file: {req.path}")
+    if req.kind == "video":
+        probe = await asyncio.to_thread(probe_media, p)
+        info = MediaInfo(
+            path=str(p),
+            duration_sec=probe.duration_sec,
+            width=probe.width,
+            height=probe.height,
+            fps=probe.fps,
+            is_vfr=probe.is_vfr,
+            has_audio=probe.has_audio,
+            sample_rate=probe.sample_rate,
+        )
+        mid = state.register_media(p)
+        state.video_id = mid
+        state.video_info = info
+        state.timeline_spec = None
+        state.highlights = []
+        state.preview_id = None
+        proxy_mid, proxy_generated = await asyncio.to_thread(_prepare_video_response_media, p, probe)
+        playback_mid = proxy_mid or mid
+        return {
+            "media_id": mid,
+            "kind": req.kind,
+            "filename": p.name,
+            "media_url": f"/api/media/{playback_mid}",
+            "extracted_from_video": False,
+            "proxy_generated": proxy_generated,
+            "info": info.model_dump(),
+        }
+
+    try:
+        audio_path, info, extracted = await asyncio.to_thread(
+            _prepare_audio_source,
+            p,
+            p.name,
+            cleanup_src_on_extract=False,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Không thể nạp/tách âm thanh từ file: {exc}") from exc
+
+    mid = state.register_media(audio_path)
+    state.audio_id = mid
+    state.audio_info = info
+    scan = await asyncio.to_thread(scan_music_smart, audio_path)
+    state.music_scan = scan
+    return {
+        "media_id": mid,
+        "kind": req.kind,
+        "filename": audio_path.name if extracted else p.name,
+        "media_url": f"/api/media/{mid}",
+        "extracted_from_video": extracted,
+        "music_scan": scan.model_dump(),
+        "info": info.model_dump(),
+    }
+
+
+@app.get("/api/media/{media_id}")
+async def stream_media(media_id: str, request: Request, download: int = 0) -> Response:
+    sess = _get_session(request)
+    path = sess.media_registry.get(media_id)
+    if path is None and sess.session_id == "default":
+        path = state.media_registry.get(media_id)
+    if path is None or not path.is_file():
+        raise HTTPException(status_code=404, detail="Không tìm thấy media.")
+    file_size = path.stat().st_size
+    mime, _ = mimetypes.guess_type(str(path))
+    media_type = mime or "application/octet-stream"
+
+    base_headers = {"Accept-Ranges": "bytes", "Cache-Control": "no-cache"}
+    if download:
+        base_headers["Content-Disposition"] = f'attachment; filename="{path.name}"'
+
+    range_header = request.headers.get("range")
+    if not range_header:
+        return FileResponse(str(path), media_type=media_type, headers=base_headers)
+
+    match = re.match(r"bytes=(\d+)-(\d*)", range_header)
+    if not match:
+        return FileResponse(str(path), media_type=media_type, headers=base_headers)
+    start = int(match.group(1))
+    end = int(match.group(2)) if match.group(2) else file_size - 1
+    end = min(end, file_size - 1)
+    if start > end or start >= file_size:
+        return Response(status_code=416, headers={"Content-Range": f"bytes */{file_size}"})
+    length = end - start + 1
+
+    def _iter_file():
+        with open(path, "rb") as f:
+            f.seek(start)
+            remaining = length
+            while remaining > 0:
+                chunk = f.read(min(256 * 1024, remaining))
+                if not chunk:
+                    break
+                remaining -= len(chunk)
+                yield chunk
+
+    headers = {
+        "Content-Range": f"bytes {start}-{end}/{file_size}",
+        "Accept-Ranges": "bytes",
+        "Content-Length": str(length),
+        "Cache-Control": "no-cache",
+    }
+    return StreamingResponse(_iter_file(), status_code=206, media_type=media_type, headers=headers)
+
+
+@app.get("/api/presets/games")
+async def get_game_presets() -> dict[str, Any]:
+    presets = list_presets()
+    return {"presets": [p.model_dump() for p in presets]}
+
+
+@app.post("/api/analyze/beats")
+async def api_analyze_beats(req: AnalyzeBeatsReq) -> dict[str, Any]:
+    path = state.media_registry.get(req.audio_id)
+    if path is None or not path.is_file():
+        raise HTTPException(status_code=404, detail="Chưa nạp file nhạc.")
+    state.set_progress("beats", 2.0, "Bắt đầu tách nhịp HPSS + Sub-Bass...")
+    state.add_log("Đang phân tích nhịp nhạc Drill / Remix...")
+    try:
+        res = await asyncio.to_thread(
+            analyze_beats,
+            path,
+            progress_cb=lambda pct, msg: state.set_progress("beats", pct, msg),
+        )
+    except Exception as exc:
+        state.set_progress("error", 0.0, f"Lỗi phân tích nhạc: {exc}")
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+    state.beat_analysis = res
+    if state.audio_info is None:
+        probe = await asyncio.to_thread(probe_media, path)
+        state.audio_info = MediaInfo(
+            path=str(path), duration_sec=res.duration_sec, width=0, height=0,
+            fps=0.0, is_vfr=False, has_audio=True, sample_rate=probe.sample_rate or 44100,
+        )
+    state.add_log(f"Nhạc: {res.bpm:.1f} BPM, {len(res.beats)} nhịp ({sum(1 for b in res.beats if b.kind == 'MEGA_DROP')} MEGA_DROP).")
+    return res.model_dump()
+
+
+@app.post("/api/analyze/highlights")
+async def api_analyze_highlights(req: AnalyzeHighlightsReq) -> dict[str, Any]:
+    path = state.media_registry.get(req.video_id)
+    if path is None or not path.is_file():
+        raise HTTPException(status_code=404, detail="Chưa nạp file video game.")
+    preset = load_preset(req.preset_name)
+    state.set_progress("highlights", 2.0, "Đang quét highlight đa tín hiệu...")
+    state.add_log(f"Bắt đầu quét highlight (Preset: {req.preset_name})...")
+    try:
+        v_info, highlights = await asyncio.to_thread(
+            detect_highlights,
+            path,
+            preset=preset,
+            weights=req.weights,
+            cooldown_sec=req.cooldown_sec,
+            progress_cb=lambda pct, msg: state.set_progress("highlights", pct, msg),
+        )
+    except Exception as exc:
+        state.set_progress("error", 0.0, f"Lỗi quét highlight: {exc}")
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+    state.video_info = v_info
+    state.highlights = highlights
+    state.add_log(f"Phát hiện {len(highlights)} pha highlight (đã khóa frame 60fps).")
+    return {"video_info": v_info.model_dump(), "highlights": [h.model_dump() for h in highlights]}
+
+
+@app.post("/api/music/scan")
+async def api_music_scan(req: MusicScanReq) -> dict[str, Any]:
+    path = state.media_registry.get(req.audio_id)
+    if path is None or not path.is_file():
+        raise HTTPException(status_code=404, detail="Chưa nạp file nhạc.")
+    scan = await asyncio.to_thread(scan_music_smart, path)
+    state.music_scan = scan
+    return scan.model_dump()
+
+
+def _resolve_media_path(sess: SessionData, media_id: str) -> Path | None:
+    path = sess.media_registry.get(media_id)
+    if path is None and sess.session_id == "default":
+        path = state.media_registry.get(media_id)
+    return path
+
+
+@app.post("/api/instant/analyze")
+async def api_instant_analyze(req: InstantAnalyzeReq, request: Request) -> dict[str, Any]:
+    """Linear 1.0x 'Ăn Ngay' pipeline: strip banners/black screens, keep chronological gameplay, zero speed-ramp."""
+    sess = _get_session(request)
+    sid = sess.session_id
+    vpath = _resolve_media_path(sess, req.video_id)
+    if vpath is None or not vpath.is_file():
+        raise HTTPException(status_code=404, detail="Chưa nạp file video game.")
+
+    audio_info = sess.audio_info if sid != "default" else (sess.audio_info or state.audio_info)
+    scan = sess.music_scan if sid != "default" else (sess.music_scan or state.music_scan)
+    if req.audio_id:
+        apath = _resolve_media_path(sess, req.audio_id)
+        if apath and apath.is_file():
+            ap = await asyncio.to_thread(probe_media, apath)
+            audio_info = MediaInfo(
+                path=str(apath),
+                duration_sec=ap.duration_sec,
+                width=0,
+                height=0,
+                fps=0.0,
+                is_vfr=False,
+                has_audio=ap.has_audio,
+                sample_rate=ap.sample_rate or 44100,
+            )
+            if scan is None or Path(scan.audio_path) != apath:
+                scan = await asyncio.to_thread(scan_music_smart, apath)
+                sess.music_scan = scan
+                if sid == "default":
+                    state.music_scan = scan
+
+    state.set_progress("instant", 2.0, "Đang quét banner DIỆT LIÊN HOÀN / HIGHLIGHT / màn đen...", sid=sid)
+    state.add_log("Bắt đầu chế độ Ăn Ngay (1.0x tuyến tính, không tua chậm, không lặp cảnh)...", sid=sid)
+    try:
+        async with state.job_queue.slot(
+            on_wait=lambda pos: state.set_progress("queue", 1.0, f"Đang xếp hàng vị trí #{pos}...", sid=sid)
+        ):
+            v_info, bad_segs = await asyncio.to_thread(
+                detect_bad_segments,
+                vpath,
+                progress_cb=lambda pct, msg: state.set_progress("instant", pct, msg, sid=sid),
+            )
+            keep_segs = invert_bad_to_keep_segments(bad_segs, v_info.duration_sec)
+            total_keep = sum(max(0.0, k.end - k.start) for k in keep_segs)
+
+            resolved_audio_offset = 0.0
+            if audio_info and audio_info.path:
+                if req.music_start_mode == "manual" and req.music_start_sec is not None:
+                    resolved_audio_offset = float(req.music_start_sec)
+                elif req.music_start_mode == "hype_drop":
+                    scan = await asyncio.to_thread(
+                        scan_music_smart,
+                        audio_info.path,
+                        target_video_duration=total_keep,
+                    )
+                    sess.music_scan = scan
+                    if sid == "default":
+                        state.music_scan = scan
+                    resolved_audio_offset = scan.hype_drop_start_sec
+                elif scan is not None:
+                    resolved_audio_offset = scan.vocal_or_beat_in_sec or scan.silence_end_sec
+
+            spec = build_instant_clean_timeline(
+                video_info=v_info,
+                audio_info=audio_info,
+                keep_segments=keep_segs,
+                project_name=req.project_name,
+                game_volume=req.game_volume,
+                music_volume=req.music_volume,
+                aspect_mode=req.aspect_mode,
+                color_filter=req.color_filter,
+                color_intensity=req.color_intensity,
+                game_audio_offset_ms=req.game_audio_offset_ms,
+                music_start_mode=req.music_start_mode,
+                audio_offset_sec=resolved_audio_offset,
+            )
+    except Exception as exc:
+        state.set_progress("error", 0.0, f"Lỗi chế độ Ăn Ngay: {exc}", sid=sid)
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    sess.video_info = v_info
+    sess.highlights = []
+    sess.timeline_spec = spec
+    if sid == "default":
+        state.video_info = v_info
+        state.highlights = []
+        state.timeline_spec = spec
+    state.set_progress("ready", 100.0, f"Xong Ăn Ngay 1.0x: {len(spec.segments)} đoạn sạch ({spec.total_duration_sec:.2f}s).", sid=sid)
+    state.add_log(
+        f"Ăn Ngay 1.0x [{req.aspect_mode}]: loại {len(bad_segs)} đoạn banner, giữ {len(spec.segments)} đoạn sạch "
+        f"({spec.total_duration_sec:.2f}s), nhạc vào từ {spec.audio_offset_sec:.2f}s.",
+        sid=sid,
+    )
+    return {
+        "bad_segments": [b.model_dump() for b in bad_segs],
+        "keep_segments": [k.model_dump() for k in keep_segs],
+        "music_scan": scan.model_dump() if scan else None,
+        "timeline": spec.model_dump(),
+    }
+
+
+def _build_and_store_timeline(req: TimelineBuildReq) -> TimelineSpec:
+    if req.style_preset == "instant_clean_cut":
+        if state.timeline_spec is not None and state.timeline_spec.style_preset == "instant_clean_cut":
+            state.timeline_spec.game_volume = req.game_volume
+            state.timeline_spec.music_volume = req.music_volume
+            state.timeline_spec.project_name = req.project_name
+            return state.timeline_spec
+        raise HTTPException(status_code=400, detail="Hãy bấm Phân tích chế độ Ăn Ngay trước.")
+
+    if state.video_info is None or state.audio_info is None or state.beat_analysis is None:
+        raise HTTPException(status_code=400, detail="Cần phân tích nhạc và video trước khi ghép timeline.")
+    if req.highlights is not None:
+        state.highlights = req.highlights
+    spec = build_timeline(
+        video_info=state.video_info,
+        audio_info=state.audio_info,
+        beat_analysis=state.beat_analysis,
+        highlights=state.highlights,
+        style_preset=req.style_preset,
+        project_name=req.project_name,
+        include_sub_beats=req.include_sub_beats,
+    )
+    state.timeline_spec = spec
+    state.set_progress("ready", 100.0, f"Đã ghép {len(spec.segments)} clip chuẩn nhịp.")
+    state.add_log(f"Đã ghép {len(spec.segments)} clip theo style '{req.style_preset}' (tổng {spec.total_duration_sec:.2f}s).")
+    return spec
+
+
+@app.post("/api/timeline/build")
+async def api_timeline_build(req: TimelineBuildReq) -> dict[str, Any]:
+    spec = _build_and_store_timeline(req)
+    return spec.model_dump()
+
+
+@app.post("/api/timeline/rematch")
+async def api_timeline_rematch(req: TimelineBuildReq) -> dict[str, Any]:
+    spec = _build_and_store_timeline(req)
+    return spec.model_dump()
+
+
+@app.get("/api/roi/frame")
+async def api_roi_frame(video_id: str, t: float = 0.0) -> Response:
+    path = state.media_registry.get(video_id)
+    if path is None or not path.is_file():
+        raise HTTPException(status_code=404, detail="Không tìm thấy video.")
+    try:
+        jpeg = await asyncio.to_thread(grab_frame_jpeg, path, t)
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+    return Response(content=jpeg, media_type="image/jpeg")
+
+
+@app.post("/api/roi/save")
+async def api_roi_save(req: SaveROIReq) -> dict[str, Any]:
+    path = state.media_registry.get(req.video_id)
+    if path is None or not path.is_file():
+        raise HTTPException(status_code=404, detail="Không tìm thấy video.")
+    try:
+        preset = await asyncio.to_thread(
+            save_roi_preset,
+            path,
+            req.timestamp_sec,
+            req.roi_norm,
+            req.preset_name,
+            req.display_name,
+            req.game,
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+    state.add_log(f"Đã lưu mẫu ROI mới: {preset.display_name} ({preset.name}.json)")
+    return {"preset": preset.model_dump()}
+
+
+@app.post("/api/audio/auto-sync")
+async def api_audio_auto_sync(req: AutoSyncReq, request: Request) -> dict[str, Any]:
+    sess = _get_session(request)
+    sid = sess.session_id
+    path = _resolve_media_path(sess, req.video_id)
+    if path is None or not path.is_file():
+        raise HTTPException(status_code=404, detail="Chưa nạp video để tự canh chỉnh tiếng súng.")
+    state.set_progress("autosync", 20.0, "Đang quét tương quan tiếng súng & khung hình (100Hz)...", sid=sid)
+    try:
+        async with state.job_queue.slot(
+            on_wait=lambda pos: state.set_progress("queue", 1.0, f"Đang xếp hàng vị trí #{pos}...", sid=sid)
+        ):
+            est = await asyncio.to_thread(auto_estimate_av_offset, path, start_sec=req.start_sec)
+    except Exception as exc:
+        state.set_progress("error", 0.0, f"Lỗi Auto-Sync: {exc}", sid=sid)
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+    state.set_progress("ready", 100.0, est.message, sid=sid)
+    state.add_log(f"Auto-Sync: {est.message} (độ tin cậy {est.confidence * 100:.0f}%)", sid=sid)
+    return est.model_dump()
+
+
+@app.post("/api/export/preview")
+async def api_export_preview(req: ExportPreviewReq, request: Request) -> dict[str, Any]:
+    sess = _get_session(request)
+    sid = sess.session_id
+    spec = sess.timeline_spec if sid != "default" else (sess.timeline_spec or state.timeline_spec)
+    if spec is None or not spec.segments:
+        raise HTTPException(status_code=400, detail="Timeline trống, hãy phân tích và ghép nhịp trước.")
+    if req.game_audio_offset_ms is not None:
+        spec.game_audio_offset_ms = req.game_audio_offset_ms
+    if req.game_volume is not None:
+        spec.game_volume = req.game_volume
+    if req.music_volume is not None:
+        spec.music_volume = req.music_volume
+    if req.aspect_mode is not None:
+        spec.aspect_mode = req.aspect_mode
+    if req.color_filter is not None:
+        spec.color_filter = req.color_filter
+    if req.color_intensity is not None:
+        spec.color_intensity = req.color_intensity
+
+    out_dir = sess.exports_dir if sid != "default" else EXPORTS_DIR
+    ensure_dir(out_dir)
+    out_name = f"preview_{uuid.uuid4().hex[:8]}.mp4"
+    out_path = out_dir / out_name
+    state.set_progress("export_preview", 2.0, "Đang chuẩn bị render Preview MP4...", sid=sid)
+    state.add_log(f"Bắt đầu render Preview MP4 ({req.resolution})...", sid=sid)
+    try:
+        async with state.job_queue.slot(
+            on_wait=lambda pos: state.set_progress("queue", 1.0, f"Đang xếp hàng vị trí #{pos}...", sid=sid)
+        ):
+            await asyncio.to_thread(
+                render_preview_mp4,
+                spec,
+                out_path,
+                resolution=req.resolution,
+                progress_cb=lambda pct, msg: state.set_progress("export_preview", pct, msg, sid=sid),
+            )
+    except Exception as exc:
+        state.set_progress("error", 0.0, f"Lỗi render Preview MP4: {exc}", sid=sid)
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+    finally:
+        gc.collect()
+
+    pid = state.register_media(out_path, sid=sid)
+    sess.preview_id = pid
+    sess.preview_path = out_path
+    if sid == "default":
+        state.preview_id = pid
+        state.preview_path = out_path
+    state.add_log(f"Render xong Preview MP4: {out_name}", sid=sid)
+    return {
+        "preview_id": pid,
+        "preview_url": f"/api/media/{pid}",
+        "download_url": f"/api/media/{pid}?download=1",
+        "output_path": str(out_path),
+    }
+
+
+@app.post("/api/export/sync-test")
+async def api_export_sync_test(req: SyncTestReq, request: Request) -> dict[str, Any]:
+    """Render first 5 seconds of first clean gameplay segment for rapid A/V offset tuning."""
+    sess = _get_session(request)
+    sid = sess.session_id
+    v_info = sess.video_info if sid != "default" else (sess.video_info or state.video_info)
+    if v_info is None:
+        raise HTTPException(status_code=400, detail="Chưa nạp Video Game để thử sync 5s.")
+
+    base_spec = sess.timeline_spec if sid != "default" else (sess.timeline_spec or state.timeline_spec)
+    if base_spec is not None and base_spec.segments and base_spec.video.path == v_info.path:
+        first_seg = base_spec.segments[0]
+        start_s = first_seg.source_start_sec
+        end_s = min(v_info.duration_sec, start_s + min(5.0, first_seg.source_duration_sec))
+        audio_info = base_spec.audio
+        audio_off = base_spec.audio_offset_sec
+    else:
+        start_s = 0.0
+        end_s = min(v_info.duration_sec, 5.0)
+        audio_info = sess.audio_info if sid != "default" else (sess.audio_info or state.audio_info)
+        audio_off = 0.0
+
+    if end_s - start_s < 0.25:
+        raise HTTPException(status_code=400, detail="Video quá ngắn để thử sync 5s.")
+
+    test_spec = build_instant_clean_timeline(
+        video_info=v_info,
+        audio_info=audio_info,
+        keep_segments=[TimeInterval(start=start_s, end=end_s, label="sync_test")],
+        project_name="SyncTest_5s",
+        game_volume=req.game_volume,
+        music_volume=req.music_volume,
+        aspect_mode=req.aspect_mode,
+        color_filter=req.color_filter,
+        color_intensity=req.color_intensity,
+        game_audio_offset_ms=req.game_audio_offset_ms,
+        audio_offset_sec=audio_off,
+    )
+
+    out_dir = sess.exports_dir if sid != "default" else EXPORTS_DIR
+    ensure_dir(out_dir)
+    out_name = f"synctest_{uuid.uuid4().hex[:8]}.mp4"
+    out_path = out_dir / out_name
+    state.set_progress("sync_test", 5.0, f"Đang xuất thử Sync 5s (offset {req.game_audio_offset_ms:+d}ms)...", sid=sid)
+    try:
+        async with state.job_queue.slot(
+            on_wait=lambda pos: state.set_progress("queue", 1.0, f"Đang xếp hàng vị trí #{pos}...", sid=sid)
+        ):
+            await asyncio.to_thread(
+                render_preview_mp4,
+                test_spec,
+                out_path,
+                resolution="720p",
+                progress_cb=lambda pct, msg: state.set_progress("sync_test", pct, msg, sid=sid),
+            )
+    except Exception as exc:
+        state.set_progress("error", 0.0, f"Lỗi Thử Sync 5s: {exc}", sid=sid)
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+    pid = state.register_media(out_path, sid=sid)
+    sess.preview_id = pid
+    sess.preview_path = out_path
+    if sid == "default":
+        state.preview_id = pid
+        state.preview_path = out_path
+    state.add_log(f"Xong Thử Sync 5s (offset {req.game_audio_offset_ms:+d}ms): {out_name}", sid=sid)
+    return {
+        "preview_id": pid,
+        "preview_url": f"/api/media/{pid}",
+        "download_url": f"/api/media/{pid}?download=1",
+        "output_path": str(out_path),
+    }
+
+
+@app.post("/api/export/capcut")
+async def api_export_capcut(req: ExportCapCutReq) -> dict[str, Any]:
+    if state.timeline_spec is None or not state.timeline_spec.segments:
+        raise HTTPException(status_code=400, detail="Timeline trống, hãy phân tích và ghép nhịp trước.")
+    state.set_progress("export_capcut", 25.0, "Đang sao lưu root_meta_info.json và tạo Project CapCut PC...")
+    try:
+        result = await asyncio.to_thread(
+            inject_capcut_draft,
+            state.timeline_spec,
+            project_name=req.project_name or state.timeline_spec.project_name,
+        )
+    except Exception as exc:
+        state.set_progress("error", 0.0, f"Lỗi xuất CapCut PC: {exc}")
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+    state.set_progress("ready", 100.0, f"Đã xuất Project CapCut: {result['draft_name']}")
+    state.add_log(f"Đã bơm Project CapCut PC '{result['draft_name']}' (Backup: {Path(result['backup_path']).name if result.get('backup_path') else 'tạo mới'}).")
+    return result
+
+
+@app.post("/api/capcut/open")
+async def api_capcut_open() -> dict[str, Any]:
+    ok = await asyncio.to_thread(open_capcut_pc)
+    if not ok:
+        return JSONResponse(status_code=404, content={"opened": False, "detail": "Không tìm thấy CapCut.exe trên máy."})
+    state.add_log("Đã mở ứng dụng CapCut PC.")
+    return {"opened": True}
+
+
+@app.get("/api/watcher/status")
+async def api_watcher_status() -> dict[str, Any]:
+    return {
+        "enabled": state.watcher.enabled,
+        "drop_dir": str(state.watcher.drop_dir),
+        "style_preset": state.watcher.style_preset,
+        "game_preset": state.watcher.game_preset,
+    }
+
+
+@app.post("/api/watcher/toggle")
+async def api_watcher_toggle(req: WatcherToggleReq) -> dict[str, Any]:
+    state.watcher.style_preset = req.style_preset
+    state.watcher.game_preset = req.game_preset
+    if req.enabled:
+        state.watcher.start()
+    else:
+        state.watcher.stop()
+    return {
+        "enabled": state.watcher.enabled,
+        "drop_dir": str(state.watcher.drop_dir),
+        "style_preset": state.watcher.style_preset,
+        "game_preset": state.watcher.game_preset,
+    }
+
+
+@app.post("/api/settings/shortcut")
+async def api_create_shortcut() -> dict[str, Any]:
+    try:
+        lnk = await asyncio.to_thread(create_desktop_shortcut)
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+    state.add_log(f"Đã tạo Shortcut ngoài Desktop: {lnk}")
+    return {"shortcut_path": str(lnk)}

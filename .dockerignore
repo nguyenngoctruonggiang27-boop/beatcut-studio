@@ -1,0 +1,12 @@
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.agent-trash/
+.beatcut_trash/
+temp_work/
+exports/
+drop_zone/
+bin/
+.agent-task.md
+.agent-state.json

@@ -1,0 +1,14 @@
+{
+  "name": "zero_setup_auto",
+  "display_name": "Zero-Setup (Tự động mọi game FPS/MOBA)",
+  "game": "Universal",
+  "roi_norm": {
+    "x": 0.35,
+    "y": 0.12,
+    "w": 0.30,
+    "h": 0.18
+  },
+  "template_path": "",
+  "match_threshold": 0.55,
+  "hsv_ranges": []
+}
