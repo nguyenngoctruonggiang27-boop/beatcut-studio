@@ -1,4 +1,37 @@
-import type { AVSyncResult, DemuxedVideoTrack, MusicScanResult, TimeInterval } from "./types";
+import type {
+  AVSyncResult,
+  DemuxedVideoTrack,
+  MixedAudioPCM,
+  MusicScanResult,
+  StereoPCM,
+  TimeInterval,
+} from "./types";
+
+export function sanitizeSample(v: number): number {
+  return Number.isFinite(v) ? (v > 1 ? 1 : v < -1 ? -1 : v) : 0;
+}
+
+function sampleLinear(arr: Float32Array, exactIdx: number): number {
+  if (!Number.isFinite(exactIdx) || exactIdx < 0 || exactIdx >= arr.length) return 0;
+  const i0 = Math.floor(exactIdx);
+  const frac = exactIdx - i0;
+  const s0 = sanitizeSample(arr[i0]);
+  const s1 = i0 + 1 < arr.length ? sanitizeSample(arr[i0 + 1]) : s0;
+  return s0 + (s1 - s0) * frac;
+}
+
+export function audioBufferToStereoPCM(buf: AudioBuffer): StereoPCM {
+  const len = buf.length;
+  const left = new Float32Array(len);
+  const right = new Float32Array(len);
+  const c0 = buf.getChannelData(0);
+  const c1 = buf.numberOfChannels > 1 ? buf.getChannelData(1) : c0;
+  for (let i = 0; i < len; i++) {
+    left[i] = sanitizeSample(c0[i]);
+    right[i] = sanitizeSample(c1[i]);
+  }
+  return { left, right, sampleRate: buf.sampleRate };
+}
 
 export interface AudioTrimWindow {
   sourceStartSec: number;
@@ -651,8 +684,142 @@ export function playSyncTest5s(
   };
 }
 
-/** Mix cut game audio (respecting offset_ms) + background music into 48kHz stereo AudioBuffer. */
-export async function renderMixedAudioBuffer(opts: {
+/**
+ * Pure, NaN-safe stereo PCM mixer strictly locked to highlight `keepSegments` duration.
+ * - Never clips or truncates output length to music duration.
+ * - When `loopShortMusic` is true (default), smoothly loops short music + 0.6s final fade-out.
+ * - When `loopShortMusic` is false, fades music out cleanly (0.5s) while game audio continues to clip end.
+ */
+export function mixStereoAudioPCM(opts: {
+  keepSegments: TimeInterval[];
+  gamePCM: StereoPCM | null;
+  musicPCM: StereoPCM | null;
+  musicStartSec: number;
+  gameVolume: number;
+  musicVolume: number;
+  gameAudioOffsetMs: number;
+  loopShortMusic?: boolean;
+  targetSampleRate?: number;
+}): MixedAudioPCM | null {
+  const totalDur = opts.keepSegments.reduce((acc, s) => acc + Math.max(0, s.end - s.start), 0);
+  if (totalDur <= 0.05) return null;
+  if (!opts.gamePCM && !opts.musicPCM) return null;
+
+  const targetSr = Math.max(8000, Math.round(opts.targetSampleRate || 48000));
+  const totalFrames = Math.max(1, Math.round(totalDur * targetSr));
+  const outL = new Float32Array(totalFrames);
+  const outR = new Float32Array(totalFrames);
+
+  // 1. Cut & stitch game audio chronologically across keepSegments with offset compensation
+  if (opts.gamePCM && opts.gamePCM.left.length > 0 && opts.gameVolume > 0.001) {
+    const gVol = Math.max(0, Math.min(2.0, opts.gameVolume));
+    const gSr = Math.max(1, opts.gamePCM.sampleRate);
+    const gLen = opts.gamePCM.left.length;
+    const gDur = gLen / gSr;
+
+    let cursorSec = 0;
+    for (const seg of opts.keepSegments) {
+      const segDur = Math.max(0, seg.end - seg.start);
+      if (segDur <= 0) continue;
+      const win = computeGameAudioTrimWindow(seg.start, segDur, opts.gameAudioOffsetMs, gDur);
+      const dstStart = Math.max(0, Math.round((cursorSec + win.targetDelaySec) * targetSr));
+      const copyFrames = Math.min(
+        totalFrames - dstStart,
+        Math.max(0, Math.floor(win.copyDurationSec * targetSr))
+      );
+      for (let k = 0; k < copyFrames; k++) {
+        const srcIdx = (win.sourceStartSec + k / targetSr) * gSr;
+        if (srcIdx >= gLen) break;
+        outL[dstStart + k] += sampleLinear(opts.gamePCM.left, srcIdx) * gVol;
+        outR[dstStart + k] += sampleLinear(opts.gamePCM.right, srcIdx) * gVol;
+      }
+      cursorSec += segDur;
+    }
+  }
+
+  // 2. Mix background music (smart start pull-back & loop/non-loop handling)
+  if (opts.musicPCM && opts.musicPCM.left.length > 0 && opts.musicVolume > 0.001) {
+    const mVol = Math.max(0, Math.min(2.0, opts.musicVolume));
+    const mSr = Math.max(1, opts.musicPCM.sampleRate);
+    const mLen = opts.musicPCM.left.length;
+    const mDur = mLen / mSr;
+
+    let mStart = Math.max(0, Math.min(opts.musicStartSec, Math.max(0, mDur - 0.05)));
+    if (mDur <= totalDur || mDur - mStart < totalDur) {
+      mStart = Math.max(0, mDur - totalDur);
+    }
+
+    const fadeInFrames = mStart > 0.1 ? Math.min(Math.round(0.2 * targetSr), Math.floor(totalFrames * 0.2)) : 0;
+    const loopMusic = opts.loopShortMusic !== false;
+
+    if (loopMusic) {
+      const fadeOutFrames = Math.min(Math.round(0.6 * targetSr), Math.floor(totalFrames * 0.25));
+      const fadeOutStart = Math.max(0, totalFrames - fadeOutFrames);
+      const xfadeFrames = Math.min(Math.round(0.08 * targetSr), Math.floor(mLen * 0.15));
+
+      let posSec = mStart;
+      let framesSinceLoop = xfadeFrames; // no fade-in dip on initial pass
+      for (let i = 0; i < totalFrames; i++) {
+        if (posSec >= mDur) {
+          posSec -= mDur;
+          framesSinceLoop = 0;
+        }
+        let gain = mVol;
+        if (fadeInFrames > 0 && i < fadeInFrames) {
+          gain *= i / fadeInFrames;
+        }
+        if (xfadeFrames > 0 && framesSinceLoop < xfadeFrames) {
+          gain *= framesSinceLoop / xfadeFrames;
+        }
+        if (fadeOutFrames > 0 && i >= fadeOutStart) {
+          gain *= Math.max(0, (totalFrames - i) / fadeOutFrames);
+        }
+        const srcIdx = posSec * mSr;
+        outL[i] += sampleLinear(opts.musicPCM.left, srcIdx) * gain;
+        outR[i] += sampleLinear(opts.musicPCM.right, srcIdx) * gain;
+        posSec += 1 / targetSr;
+        framesSinceLoop++;
+      }
+    } else {
+      const playDur = Math.min(totalDur, Math.max(0, mDur - mStart));
+      const musicFrames = Math.min(totalFrames, Math.max(0, Math.floor(playDur * targetSr)));
+      const fadeOutFrames = Math.min(Math.round(0.5 * targetSr), Math.floor(musicFrames * 0.25));
+      const fadeOutStart = Math.max(0, musicFrames - fadeOutFrames);
+
+      for (let i = 0; i < musicFrames; i++) {
+        const srcTimeSec = mStart + i / targetSr;
+        if (srcTimeSec >= mDur) break;
+        const srcIdx = srcTimeSec * mSr;
+        if (srcIdx >= mLen) break;
+        let gain = mVol;
+        if (fadeInFrames > 0 && i < fadeInFrames) {
+          gain *= i / fadeInFrames;
+        }
+        if (fadeOutFrames > 0 && i >= fadeOutStart) {
+          gain *= Math.max(0, (musicFrames - i) / fadeOutFrames);
+        }
+        outL[i] += sampleLinear(opts.musicPCM.left, srcIdx) * gain;
+        outR[i] += sampleLinear(opts.musicPCM.right, srcIdx) * gain;
+      }
+    }
+  }
+
+  // 3. Final NaN / clipping guard across entire output buffer
+  for (let i = 0; i < totalFrames; i++) {
+    outL[i] = sanitizeSample(outL[i]);
+    outR[i] = sanitizeSample(outR[i]);
+  }
+
+  return {
+    left: outL,
+    right: outR,
+    sampleRate: targetSr,
+    durationSec: totalFrames / targetSr,
+  };
+}
+
+/** Mix cut game audio + background music into sanitized stereo PCM at `targetSampleRate`. */
+export async function renderMixedAudioPCM(opts: {
   keepSegments: TimeInterval[];
   gameAudio: AudioBuffer | null;
   musicAudio: AudioBuffer | null;
@@ -660,72 +827,18 @@ export async function renderMixedAudioBuffer(opts: {
   gameVolume: number;
   musicVolume: number;
   gameAudioOffsetMs: number;
-}): Promise<AudioBuffer | null> {
-  const totalDur = opts.keepSegments.reduce((acc, s) => acc + Math.max(0, s.end - s.start), 0);
-  if (totalDur <= 0.05) return null;
-  if (!opts.gameAudio && !opts.musicAudio) return null;
-
-  const sr = 48000;
-  const totalFrames = Math.max(1, Math.round(totalDur * sr));
-  const offline = new OfflineAudioContext(2, totalFrames, sr);
-
-  if (opts.gameAudio && opts.gameVolume > 0.001) {
-    const gameGain = offline.createGain();
-    gameGain.gain.value = Math.max(0, Math.min(2.0, opts.gameVolume));
-    gameGain.connect(offline.destination);
-
-    let cursor = 0;
-    for (const seg of opts.keepSegments) {
-      const segDur = Math.max(0, seg.end - seg.start);
-      if (segDur <= 0) continue;
-      const win = computeGameAudioTrimWindow(
-        seg.start,
-        segDur,
-        opts.gameAudioOffsetMs,
-        opts.gameAudio.duration
-      );
-      if (win.copyDurationSec > 0.005) {
-        const src = offline.createBufferSource();
-        src.buffer = opts.gameAudio;
-        src.connect(gameGain);
-        src.start(cursor + win.targetDelaySec, win.sourceStartSec, win.copyDurationSec);
-      }
-      cursor += segDur;
-    }
-  }
-
-  if (opts.musicAudio && opts.musicVolume > 0.001) {
-    const mDur = opts.musicAudio.duration;
-    const mStart = Math.max(0, Math.min(Math.max(0, mDur - 0.5), opts.musicStartSec));
-    const musicGain = offline.createGain();
-    const vol = Math.max(0, Math.min(2.0, opts.musicVolume));
-
-    if (mStart > 0.1) {
-      musicGain.gain.setValueAtTime(0.001, 0);
-      musicGain.gain.linearRampToValueAtTime(vol, Math.min(0.25, totalDur * 0.2));
-    } else {
-      musicGain.gain.setValueAtTime(vol, 0);
-    }
-
-    const fadeOutDur = Math.min(1.5, Math.max(0.2, totalDur * 0.25));
-    const fadeStart = Math.max(0, totalDur - fadeOutDur);
-    musicGain.gain.setValueAtTime(vol, fadeStart);
-    musicGain.gain.linearRampToValueAtTime(0.0, totalDur);
-    musicGain.connect(offline.destination);
-
-    // Loop cleanly if remaining music track is shorter than cut gameplay video
-    let timelineCursor = 0;
-    let srcOffset = mStart;
-    while (timelineCursor < totalDur - 0.01) {
-      const playLen = Math.min(totalDur - timelineCursor, Math.max(0.1, mDur - srcOffset));
-      const src = offline.createBufferSource();
-      src.buffer = opts.musicAudio;
-      src.connect(musicGain);
-      src.start(timelineCursor, srcOffset, playLen);
-      timelineCursor += playLen;
-      srcOffset = 0;
-    }
-  }
-
-  return offline.startRendering();
+  loopShortMusic?: boolean;
+  targetSampleRate?: number;
+}): Promise<MixedAudioPCM | null> {
+  return mixStereoAudioPCM({
+    keepSegments: opts.keepSegments,
+    gamePCM: opts.gameAudio ? audioBufferToStereoPCM(opts.gameAudio) : null,
+    musicPCM: opts.musicAudio ? audioBufferToStereoPCM(opts.musicAudio) : null,
+    musicStartSec: opts.musicStartSec,
+    gameVolume: opts.gameVolume,
+    musicVolume: opts.musicVolume,
+    gameAudioOffsetMs: opts.gameAudioOffsetMs,
+    loopShortMusic: opts.loopShortMusic,
+    targetSampleRate: opts.targetSampleRate,
+  });
 }

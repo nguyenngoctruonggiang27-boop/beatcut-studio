@@ -2,7 +2,7 @@ import { ArrayBufferTarget, Muxer } from "mp4-muxer";
 import { parseCubeLut } from "../gpu/cubeParser";
 import { WebGL2ColorProcessor } from "../gpu/colorShader";
 import { buildGopDecodeRanges, resolveTargetFps } from "./demuxer";
-import { renderMixedAudioBuffer } from "./audioEngine";
+import { renderMixedAudioPCM, sanitizeSample } from "./audioEngine";
 import type { AspectMode, ExportOptions, ExportResult, QualityPreset } from "./types";
 
 function sleep(ms: number): Promise<void> {
@@ -82,7 +82,10 @@ async function selectAudioEncoderConfig(hasAudioData: boolean): Promise<{
 
   const aacCandidates: AudioEncoderConfig[] = [
     { codec: "mp4a.40.2", sampleRate: 48000, numberOfChannels: 2, bitrate: 192_000 },
+    { codec: "mp4a.40.2", sampleRate: 48000, numberOfChannels: 2, bitrate: 128_000 },
     { codec: "mp4a.40.2", sampleRate: 44100, numberOfChannels: 2, bitrate: 128_000 },
+    { codec: "mp4a.40.2", sampleRate: 48000, numberOfChannels: 1, bitrate: 96_000 },
+    { codec: "mp4a.40.2", sampleRate: 44100, numberOfChannels: 1, bitrate: 96_000 },
   ];
   for (const cfg of aacCandidates) {
     try {
@@ -110,22 +113,9 @@ async function selectAudioEncoderConfig(hasAudioData: boolean): Promise<{
     }
   } catch {}
 
-  return {
-    muxerCodec: null,
-    config: null,
-    warning: "Trình duyệt chưa hỗ trợ encode AAC/Opus qua WebCodecs -> đã xuất video an toàn.",
-  };
-}
-
-function resampleAudioBufferTo48k(src: AudioBuffer, targetRate: number): Promise<AudioBuffer> {
-  if (src.sampleRate === targetRate && src.numberOfChannels === 2) return Promise.resolve(src);
-  const frames = Math.max(1, Math.round(src.duration * targetRate));
-  const off = new OfflineAudioContext(2, frames, targetRate);
-  const s = off.createBufferSource();
-  s.buffer = src;
-  s.connect(off.destination);
-  s.start(0);
-  return off.startRendering();
+  throw new Error(
+    "Trình duyệt không hỗ trợ mã hóa âm thanh AAC/Opus qua WebCodecs (hãy mở bằng Safari iOS 16+ hoặc Chrome)."
+  );
 }
 
 export async function exportHardwareMp4(opts: ExportOptions): Promise<ExportResult> {
@@ -148,21 +138,29 @@ export async function exportHardwareMp4(opts: ExportOptions): Promise<ExportResu
   );
   const bitrate = opts.quality === "1080p_original" ? 8_000_000 : 4_200_000;
 
-  onProgress?.({ percent: 2, speedX: 0, message: "Đang trộn âm thanh 48kHz (OfflineAudioContext)..." });
-  const mixedAudio = await renderMixedAudioBuffer({
-    keepSegments,
-    gameAudio: opts.gameAudio,
-    musicAudio: opts.musicAudio,
-    musicStartSec: opts.musicStartSec,
-    gameVolume: opts.gameVolume,
-    musicVolume: opts.musicVolume,
-    gameAudioOffsetMs: opts.gameAudioOffsetMs,
-  });
+  const hasAnyAudio = Boolean(
+    (opts.gameAudio && opts.gameVolume > 0.001) || (opts.musicAudio && opts.musicVolume > 0.001)
+  );
+  const { config: vEncConfig, codecLabel } = await selectVideoEncoderConfig(outW, outH, targetFps, bitrate);
+  const aChoice = await selectAudioEncoderConfig(hasAnyAudio);
+  const targetSr = aChoice.config?.sampleRate || 48000;
+
+  onProgress?.({ percent: 2, speedX: 0, message: `Đang trộn âm thanh ${targetSr}Hz chống NaN...` });
+  const mixedPcm = hasAnyAudio
+    ? await renderMixedAudioPCM({
+        keepSegments,
+        gameAudio: opts.gameAudio,
+        musicAudio: opts.musicAudio,
+        musicStartSec: opts.musicStartSec,
+        gameVolume: opts.gameVolume,
+        musicVolume: opts.musicVolume,
+        gameAudioOffsetMs: opts.gameAudioOffsetMs,
+        loopShortMusic: opts.loopShortMusic ?? true,
+        targetSampleRate: targetSr,
+      })
+    : null;
 
   if (signal?.aborted) throw new Error("Đã hủy xuất video.");
-
-  const { config: vEncConfig, codecLabel } = await selectVideoEncoderConfig(outW, outH, targetFps, bitrate);
-  const aChoice = await selectAudioEncoderConfig(Boolean(mixedAudio));
 
   // Precompute target start timestamps for continuous 1.0x linear cut
   const segTargetStartUs: number[] = [];
@@ -215,13 +213,16 @@ export async function exportHardwareMp4(opts: ExportOptions): Promise<ExportResu
   videoEncoder.configure(vEncConfig);
 
   let audioEncoder: AudioEncoder | null = null;
-  if (aChoice.config) {
+  let audioEncError: Error | null = null;
+  let audioChunksOut = 0;
+  if (aChoice.config && mixedPcm) {
     audioEncoder = new AudioEncoder({
       output(chunk, meta) {
+        audioChunksOut++;
         muxer.addAudioChunk(chunk, meta);
       },
       error(err) {
-        encError = new Error(`Lỗi AudioEncoder: ${err.message}`);
+        audioEncError = new Error(`Lỗi AudioEncoder (${aChoice.muxerCodec}): ${err.message}`);
       },
     });
     audioEncoder.configure(aChoice.config);
@@ -339,32 +340,50 @@ export async function exportHardwareMp4(opts: ExportOptions): Promise<ExportResu
     await videoEncoder.flush();
     if (encError) throw encError;
 
-    // Encode mixed audio track
-    if (mixedAudio && audioEncoder && aChoice.config) {
+    // Encode mixed audio track with strict finite PCM guard & non-decreasing microsecond timestamps
+    if (mixedPcm && audioEncoder && aChoice.config) {
       onProgress?.({ percent: 88, speedX: 0, message: "Đang mã hóa âm thanh AAC..." });
-      const targetSr = aChoice.config.sampleRate;
-      const readyAudio = await resampleAudioBufferTo48k(mixedAudio, targetSr);
-      const ch0 = readyAudio.getChannelData(0);
-      const ch1 = readyAudio.numberOfChannels > 1 ? readyAudio.getChannelData(1) : ch0;
-      const totalSamples = readyAudio.length;
+      const chCount = aChoice.config.numberOfChannels === 1 ? 1 : 2;
+      const totalSamples = mixedPcm.left.length;
       const chunkFrames = 1024;
+      let lastAudioTsUs = -1;
 
       for (let off = 0; off < totalSamples; off += chunkFrames) {
         if (signal?.aborted) throw new Error("Đã hủy xuất video.");
         if (encError) throw encError;
-        while (audioEncoder.encodeQueueSize > 8) await sleep(5);
+        if (audioEncError) throw audioEncError;
+        while (audioEncoder.encodeQueueSize > 8) {
+          if (audioEncError) throw audioEncError;
+          await sleep(5);
+        }
 
         const count = Math.min(chunkFrames, totalSamples - off);
-        const planar = new Float32Array(count * 2);
-        planar.set(ch0.subarray(off, off + count), 0);
-        planar.set(ch1.subarray(off, off + count), count);
+        if (count <= 0) break;
+
+        const planar = new Float32Array(count * chCount);
+        if (chCount === 2) {
+          for (let i = 0; i < count; i++) {
+            const idx = off + i;
+            planar[i] = idx < totalSamples ? sanitizeSample(mixedPcm.left[idx]) : 0;
+            planar[count + i] = idx < totalSamples ? sanitizeSample(mixedPcm.right[idx]) : 0;
+          }
+        } else {
+          for (let i = 0; i < count; i++) {
+            const idx = off + i;
+            const m = idx < totalSamples ? 0.5 * (mixedPcm.left[idx] + mixedPcm.right[idx]) : 0;
+            planar[i] = sanitizeSample(m);
+          }
+        }
+
+        const tsUs = Math.max(lastAudioTsUs + 1, Math.round((off / targetSr) * 1_000_000));
+        lastAudioTsUs = tsUs;
 
         const audioData = new AudioData({
           format: "f32-planar",
           sampleRate: targetSr,
-          numberOfChannels: 2,
+          numberOfChannels: chCount,
           numberOfFrames: count,
-          timestamp: Math.round((off / targetSr) * 1_000_000),
+          timestamp: tsUs,
           data: planar,
         });
         try {
@@ -375,6 +394,10 @@ export async function exportHardwareMp4(opts: ExportOptions): Promise<ExportResu
       }
       await audioEncoder.flush();
       if (encError) throw encError;
+      if (audioEncError) throw audioEncError;
+      if (totalSamples > 0 && audioChunksOut === 0) {
+        throw new Error("AudioEncoder không sinh được chunk âm thanh nào sau flush() (nguy cơ mất tiếng).");
+      }
     }
 
     onProgress?.({ percent: 97, speedX: 0, message: "Đang đóng gói MP4 (FastStart)..." });

@@ -295,6 +295,9 @@ async function handleVideoFile(file: File): Promise<void> {
 
     setProgress(15, "Đang giải mã track âm thanh game...");
     state.gameAudio = track.hasAudio ? await decodeAudioFromFile(file) : null;
+    if (track.hasAudio && !state.gameAudio) {
+      showToast("Không giải mã được tiếng game từ file này (thử chuyển sang MP4 H.264/AAC chuẩn).", true);
+    }
     setProgress(100, `Đã sẵn sàng ${file.name}`);
   } catch (err) {
     setProgress(0, "Lỗi đọc video");
@@ -564,6 +567,7 @@ function wireEvents(): void {
         gameVolume: Number($<HTMLInputElement>("vol-game").value) / 100,
         musicVolume: Number($<HTMLInputElement>("vol-music").value) / 100,
         gameAudioOffsetMs: Number($<HTMLInputElement>("game-offset-ms").value || 0),
+        loopShortMusic: $<HTMLInputElement>("loop-short-music").checked,
         aspectMode: $<HTMLSelectElement>("aspect-mode").value as AspectMode,
         quality: $<HTMLSelectElement>("quality-preset").value as QualityPreset,
         colorFilter: filterSel.value as ColorFilterId,

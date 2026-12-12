@@ -11,6 +11,8 @@ import {
 import {
   computeGameAudioTrimWindow,
   estimateAVOffsetFromSignals,
+  mixStereoAudioPCM,
+  sanitizeSample,
   scanMusicPCM,
 } from "../engine/audioEngine";
 
@@ -153,5 +155,95 @@ describe("BeatCut Hardware Edition Core Engine", () => {
     const ranges = buildGopDecodeRanges(samples, [{ start: 2.4, end: 3.1, label: "clean" }]);
     // Timestamp 2.5s..3.0s -> indices 5..6 -> nearest keyframe is index 4
     expect(ranges).toEqual([{ startIdx: 4, endIdx: 6 }]);
+  });
+
+  it("keeps full 20s highlight duration and preserves game audio when 6s music is NOT looped", () => {
+    const sr = 48000;
+    const gameLen = 20 * sr;
+    const gameL = new Float32Array(gameLen);
+    for (let i = 0; i < gameLen; i++) {
+      gameL[i] = 0.25 * Math.sin((2 * Math.PI * 220 * i) / sr);
+    }
+    // Inject a NaN sample to prove sanitizer prevents NaN propagation
+    gameL[1234] = Number.NaN;
+
+    const musicLen = 6 * sr;
+    const musicL = new Float32Array(musicLen);
+    for (let i = 0; i < musicLen; i++) {
+      musicL[i] = 0.5 * Math.sin((2 * Math.PI * 90 * i) / sr);
+    }
+
+    const mixed = mixStereoAudioPCM({
+      keepSegments: [{ start: 0, end: 20, label: "clean" }],
+      gamePCM: { left: gameL, right: gameL, sampleRate: sr },
+      musicPCM: { left: musicL, right: musicL, sampleRate: sr },
+      musicStartSec: 4.5, // scanner chose late point on short 6s clip -> pulls back safely to 0
+      gameVolume: 0.8,
+      musicVolume: 0.9,
+      gameAudioOffsetMs: 0,
+      loopShortMusic: false,
+      targetSampleRate: sr,
+    });
+
+    expect(mixed).not.toBeNull();
+    expect(mixed!.left.length).toBe(20 * sr);
+    expect(mixed!.durationSec).toBeCloseTo(20.0, 2);
+
+    let nonFinite = 0;
+    for (let i = 0; i < mixed!.left.length; i++) {
+      if (!Number.isFinite(mixed!.left[i]) || !Number.isFinite(mixed!.right[i])) {
+        nonFinite++;
+      }
+    }
+    expect(nonFinite).toBe(0);
+
+    const rms = (arr: Float32Array, s0: number, s1: number) => {
+      let sq = 0;
+      for (let i = s0 * sr; i < s1 * sr; i++) sq += arr[i] * arr[i];
+      return Math.sqrt(sq / ((s1 - s0) * sr));
+    };
+
+    const headRms = rms(mixed!.left, 0, 5); // game + music
+    const tailRms = rms(mixed!.left, 10, 19); // game continues after 6s music ends
+    expect(headRms).toBeGreaterThan(tailRms);
+    expect(tailRms).toBeGreaterThan(0.1);
+  });
+
+  it("smoothly loops 6s music across entire 20s highlight when loopShortMusic is enabled", () => {
+    const sr = 48000;
+    const musicLen = 6 * sr;
+    const musicL = new Float32Array(musicLen);
+    for (let i = 0; i < musicLen; i++) {
+      musicL[i] = 0.45 * Math.sin((2 * Math.PI * 110 * i) / sr);
+    }
+
+    const mixed = mixStereoAudioPCM({
+      keepSegments: [{ start: 0, end: 20, label: "clean" }],
+      gamePCM: null,
+      musicPCM: { left: musicL, right: musicL, sampleRate: sr },
+      musicStartSec: 2.0,
+      gameVolume: 0.35,
+      musicVolume: 1.0,
+      gameAudioOffsetMs: 0,
+      loopShortMusic: true,
+      targetSampleRate: sr,
+    });
+
+    expect(mixed).not.toBeNull();
+    expect(mixed!.left.length).toBe(20 * sr);
+    let nonFinite = 0;
+    for (let sec = 0; sec < 19; sec += 2) {
+      let sq = 0;
+      const start = sec * sr;
+      const end = (sec + 2) * sr;
+      for (let i = start; i < end; i++) {
+        if (!Number.isFinite(mixed!.left[i]) || !Number.isFinite(mixed!.right[i])) nonFinite++;
+        sq += mixed!.left[i] * mixed!.left[i];
+      }
+      const winRms = Math.sqrt(sq / (end - start));
+      expect(winRms).toBeGreaterThan(0.1);
+    }
+    expect(nonFinite).toBe(0);
+    expect(sanitizeSample(Number.POSITIVE_INFINITY)).toBe(0);
   });
 });

@@ -58,6 +58,19 @@ export interface GopRange {
   endIdx: number;
 }
 
+export interface StereoPCM {
+  left: Float32Array;
+  right: Float32Array;
+  sampleRate: number;
+}
+
+export interface MixedAudioPCM {
+  left: Float32Array;
+  right: Float32Array;
+  sampleRate: number;
+  durationSec: number;
+}
+
 export interface ExportProgress {
   percent: number;
   speedX: number;
@@ -73,6 +86,7 @@ export interface ExportOptions {
   gameVolume: number;
   musicVolume: number;
   gameAudioOffsetMs: number;
+  loopShortMusic?: boolean;
   aspectMode: AspectMode;
   quality: QualityPreset;
   colorFilter: ColorFilterId;
