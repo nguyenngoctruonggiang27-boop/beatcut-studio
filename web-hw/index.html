@@ -1,0 +1,186 @@
+<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="theme-color" content="#0f1115" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="BeatCut HW" />
+  <link rel="manifest" href="/manifest.json" />
+  <link rel="apple-touch-icon" href="/icon-192.png" />
+  <link rel="icon" type="image/png" href="/icon-192.png" />
+  <title>BeatCut Studio — Hardware GPU Edition</title>
+</head>
+<body>
+  <div id="webview-warning" class="banner banner-warn hidden">
+    <span>Bạn đang mở bằng trình duyệt trong app (Zalo/Messenger/FB) hoặc thiếu WebCodecs. Hãy bấm <b>Mở bằng Safari / Chrome</b> để xử lý GPU phần cứng!</span>
+    <button id="btn-dismiss-warn" class="btn btn-xs btn-ghost" type="button">&times;</button>
+  </div>
+
+  <div id="pwa-banner" class="banner banner-pwa hidden">
+    <span id="pwa-banner-text">Cài BeatCut HW ra Màn hình chính để dùng Offline mọi lúc.</span>
+    <div class="banner-actions">
+      <button id="btn-pwa-install" class="btn btn-primary btn-xs hidden" type="button">Cài App</button>
+      <button id="btn-pwa-dismiss" class="btn btn-ghost btn-xs" type="button">&times;</button>
+    </div>
+  </div>
+
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="brand">
+        <span class="brand-badge">HW</span>
+        <div>
+          <div class="brand-title">BEATCUT STUDIO <span class="gpu-chip">GPU</span></div>
+          <div class="brand-sub">WebCodecs + WebGL2 · 100% Trên Thiết Bị</div>
+        </div>
+      </div>
+      <div class="status-pill" id="gpu-badge">Đang kiểm tra GPU...</div>
+    </header>
+
+    <main class="workspace">
+      <aside class="controls-col">
+        <!-- Step 1 -->
+        <section class="card">
+          <h2 class="card-title">1. Chọn Video &amp; Nhạc</h2>
+          <div class="dropzone" id="video-dropzone">
+            <input type="file" id="video-input" accept="video/mp4,video/quicktime,.mp4,.mov,.m4v" hidden />
+            <div class="dz-main" id="video-label">Chạm để chọn Video Game (.mp4 / .mov)</div>
+            <div class="dz-sub" id="video-meta">Giải mã trực tiếp không upload lên mạng</div>
+          </div>
+
+          <div class="dropzone" id="audio-dropzone">
+            <input type="file" id="audio-input" accept="audio/*,.mp3,.wav,.m4a,.mp4,.mov" hidden />
+            <div class="dz-main" id="audio-label">Chạm chọn Nhạc nền (Tuỳ chọn)</div>
+            <div class="dz-sub" id="audio-meta">MP3 / WAV / M4A hoặc tách nhạc từ Video</div>
+          </div>
+        </section>
+
+        <!-- Step 2 -->
+        <section class="card">
+          <h2 class="card-title">2. Cắt Banner &amp; Tùy chỉnh GPU</h2>
+
+          <button id="btn-scan-banners" class="btn btn-primary btn-full" type="button">Quét Cắt Banner 1.0x (GPU)</button>
+
+          <div class="field-grid">
+            <div>
+              <label class="field-label" for="aspect-mode">Khung hình</label>
+              <select id="aspect-mode" class="input-select">
+                <option value="original" selected>Tỉ lệ gốc</option>
+                <option value="9_16_tiktok">9:16 Dọc TikTok</option>
+              </select>
+            </div>
+            <div>
+              <label class="field-label" for="quality-preset">Chất lượng xuất</label>
+              <select id="quality-preset" class="input-select">
+                <option value="720p_fast" selected>720p Nhanh</option>
+                <option value="1080p_original">1080p / Gốc</option>
+              </select>
+            </div>
+          </div>
+
+          <label class="field-label" for="color-filter">Bộ lọc màu WebGL2</label>
+          <select id="color-filter" class="input-select"></select>
+
+          <div id="custom-lut-row" class="lut-row hidden">
+            <input type="file" id="lut-input" accept=".cube" hidden />
+            <button id="btn-pick-lut" class="btn btn-ghost btn-xs" type="button">Chọn file .cube 3D LUT</button>
+            <span id="lut-filename" class="dz-sub">Chưa chọn .cube</span>
+          </div>
+
+          <div class="slider-row">
+            <span>Độ đậm màu</span>
+            <input type="range" id="color-intensity" min="0" max="100" value="85" />
+            <span id="color-intensity-val">85%</span>
+          </div>
+
+          <div class="slider-row">
+            <span>Tiếng Game</span>
+            <input type="range" id="vol-game" min="0" max="150" value="35" />
+            <span id="vol-game-val">35%</span>
+          </div>
+
+          <div class="slider-row">
+            <span>Bù trễ tiếng</span>
+            <input type="range" id="game-offset-ms" min="-600" max="600" step="25" value="0" />
+            <span id="game-offset-ms-val">0ms</span>
+          </div>
+          <div class="chip-row">
+            <button class="btn btn-ghost btn-xs offset-chip active" data-offset="0" type="button">0ms</button>
+            <button class="btn btn-ghost btn-xs offset-chip" data-offset="-350" type="button">-350ms</button>
+            <button id="btn-auto-sync" class="btn btn-secondary btn-xs" type="button">Auto-Sync</button>
+            <button id="btn-sync-5s" class="btn btn-warning btn-xs" type="button">Thử Sync 5s</button>
+          </div>
+
+          <div class="slider-row">
+            <span>Âm lượng Nhạc</span>
+            <input type="range" id="vol-music" min="0" max="150" value="100" />
+            <span id="vol-music-val">100%</span>
+          </div>
+
+          <div id="music-box" class="music-box hidden">
+            <canvas id="music-canvas" width="320" height="44"></canvas>
+            <div class="music-meta">
+              <span id="music-start-text">Vào đoạn sung: 0.0s</span>
+              <button id="btn-preview-music" class="btn btn-ghost btn-xs" type="button">Nghe thử 5s</button>
+            </div>
+          </div>
+        </section>
+
+        <!-- Step 3: Progress -->
+        <section class="card">
+          <div class="prog-head">
+            <span id="progress-msg">Sẵn sàng (0% Server)</span>
+            <span id="progress-stat">0%</span>
+          </div>
+          <div class="prog-track">
+            <div class="prog-fill" id="progress-fill" style="width: 0%"></div>
+          </div>
+          <div class="action-row">
+            <button id="btn-export" class="btn btn-accent btn-full" type="button">Xuất Video (Phần cứng GPU)</button>
+            <button id="btn-cancel" class="btn btn-danger hidden" type="button">Hủy</button>
+          </div>
+          <button id="btn-save-album" class="btn btn-primary btn-full hidden" type="button">Lưu video về Album</button>
+        </section>
+      </aside>
+
+      <section class="stage-col">
+        <div class="stage-toolbar">
+          <div class="tab-group">
+            <button id="tab-live" class="tab-btn active" type="button">Xem trước WebGL2</button>
+            <button id="tab-exported" class="tab-btn" type="button" disabled>Kết quả MP4</button>
+          </div>
+          <span class="timecode" id="timecode-text">00:00.00</span>
+        </div>
+
+        <div class="viewport" id="viewport">
+          <video id="source-video" playsinline webkit-playsinline muted hidden></video>
+          <canvas id="preview-canvas"></canvas>
+          <video id="exported-video" controls playsinline webkit-playsinline class="hidden"></video>
+          <div id="empty-hint" class="empty-hint">
+            <div class="empty-emoji">&#127916;</div>
+            <div>Chọn Video Game để xem trước màu WebGL2 trực tiếp 60fps</div>
+          </div>
+        </div>
+
+        <div class="play-bar" id="play-bar">
+          <button id="btn-play-pause" class="btn btn-ghost btn-sm" type="button">&#9654; Phát / Dừng</button>
+          <input type="range" id="seek-bar" min="0" max="100" step="0.01" value="0" />
+        </div>
+
+        <div class="cutmap-card">
+          <div class="cutmap-stats">
+            <span class="badge"><i class="dot dot-green"></i> Giữ: <b id="cnt-keep">0</b></span>
+            <span class="badge"><i class="dot dot-red"></i> Cắt: <b id="cnt-bad">0</b></span>
+            <span class="badge" id="dur-clean">Sạch: --</span>
+          </div>
+          <canvas id="cutmap-canvas" width="600" height="40"></canvas>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <div id="toast-box" class="toast-box"></div>
+  <script type="module" src="/src/main.ts"></script>
+</body>
+</html>

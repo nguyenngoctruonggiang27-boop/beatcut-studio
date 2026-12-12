@@ -1,0 +1,157 @@
+import { describe, expect, it } from "vitest";
+import { parseCubeLut } from "../gpu/cubeParser";
+import { COLOR_PRESETS } from "../gpu/colorShader";
+import { buildGopDecodeRanges, resolveTargetFps } from "../engine/demuxer";
+import {
+  classifyBadFrameRGBA,
+  invertBadToKeepSegments,
+  mergeBadHits,
+  validateKeepSegments,
+} from "../engine/bannerDetector";
+import {
+  computeGameAudioTrimWindow,
+  estimateAVOffsetFromSignals,
+  scanMusicPCM,
+} from "../engine/audioEngine";
+
+describe("BeatCut Hardware Edition Core Engine", () => {
+  it("puts IG Hồng Mận Mờ (Chuẩn mẫu) first with default 85%", () => {
+    expect(COLOR_PRESETS[0].id).toBe("ig_plum_rose_matte");
+    expect(COLOR_PRESETS[0].defaultIntensity).toBe(85);
+  });
+
+  it("parses valid .cube 3D LUT and rejects corrupted LUTs", () => {
+    const sampleCube = [
+      'TITLE "Test Plum"',
+      "LUT_3D_SIZE 2",
+      "DOMAIN_MIN 0.0 0.0 0.0",
+      "DOMAIN_MAX 1.0 1.0 1.0",
+      "0.135 0.072 0.122",
+      "1.0 0.0 0.0",
+      "0.0 1.0 0.0",
+      "1.0 1.0 0.0",
+      "0.0 0.0 1.0",
+      "1.0 0.0 1.0",
+      "0.0 1.0 1.0",
+      "0.96 0.935 0.942",
+    ].join("\n");
+
+    const parsed = parseCubeLut(sampleCube);
+    expect(parsed.title).toBe("Test Plum");
+    expect(parsed.size).toBe(2);
+    expect(parsed.data.length).toBe(2 * 2 * 2 * 4);
+    expect(parsed.data[0]).toBe(Math.round(0.135 * 255));
+    expect(parsed.data[1]).toBe(Math.round(0.072 * 255));
+    expect(parsed.data[2]).toBe(Math.round(0.122 * 255));
+
+    expect(() => parseCubeLut("LUT_3D_SIZE 4\n0 0 0")).toThrow();
+  });
+
+  it("detects yellow DIỆT LIÊN HOÀN banner, black screen, and builds monotonic keep_segments", () => {
+    const w = 80;
+    const h = 45;
+    const black = new Uint8ClampedArray(w * h * 4).fill(0);
+    for (let i = 3; i < black.length; i += 4) black[i] = 255;
+    expect(classifyBadFrameRGBA(black, w, h)).toBe("black_screen");
+
+    // Bright gold/yellow banner frame (RGB ~ 255, 210, 20)
+    const gold = new Uint8ClampedArray(w * h * 4);
+    for (let i = 0; i < w * h; i++) {
+      gold[i * 4] = 255;
+      gold[i * 4 + 1] = 210;
+      gold[i * 4 + 2] = 20;
+      gold[i * 4 + 3] = 255;
+    }
+    expect(classifyBadFrameRGBA(gold, w, h)).toBe("yellow_banner");
+
+    const bad = mergeBadHits(
+      [
+        { start: 2.5, end: 3.1, label: "yellow_banner" },
+        { start: 3.2, end: 3.5, label: "yellow_banner" },
+      ],
+      0.35,
+      0.15
+    );
+    expect(bad.length).toBe(1);
+
+    const keep = invertBadToKeepSegments(bad, 8.0, 0.25);
+    expect(keep.length).toBe(2);
+    expect(keep[0].end).toBeLessThanOrEqual(2.5);
+    expect(keep[1].start).toBeGreaterThanOrEqual(3.5);
+    expect(() => validateKeepSegments(keep, 8.0)).not.toThrow();
+
+    expect(() =>
+      validateKeepSegments(
+        [
+          { start: 0, end: 3, label: "clean" },
+          { start: 2.5, end: 5, label: "clean" },
+        ],
+        8.0
+      )
+    ).toThrow();
+  });
+
+  it("computes exact negative and positive game audio offset windows", () => {
+    // Delayed audio (-400ms): must shift sourceStartSec FORWARD by +0.4s
+    const neg = computeGameAudioTrimWindow(2.0, 3.0, -400, 10.0);
+    expect(neg.sourceStartSec).toBeCloseTo(2.4, 4);
+    expect(neg.targetDelaySec).toBe(0);
+    expect(neg.copyDurationSec).toBeCloseTo(3.0, 4);
+
+    // Early audio (+300ms) at segStart=0: insert 0.3s lead silence
+    const pos0 = computeGameAudioTrimWindow(0.0, 2.0, 300, 10.0);
+    expect(pos0.sourceStartSec).toBe(0);
+    expect(pos0.targetDelaySec).toBeCloseTo(0.3, 4);
+    expect(pos0.copyDurationSec).toBeCloseTo(1.7, 4);
+
+    // Early audio (+300ms) at segStart=2.0: shift sourceStartSec backward to 1.7s
+    const pos2 = computeGameAudioTrimWindow(2.0, 2.0, 300, 10.0);
+    expect(pos2.sourceStartSec).toBeCloseTo(1.7, 4);
+    expect(pos2.targetDelaySec).toBe(0);
+  });
+
+  it("detects leading silence, hype drop, and 350ms A/V sync offset accurately", () => {
+    const sr = 16000;
+    const dur = 16;
+    const pcm = new Float32Array(sr * dur);
+    for (let i = Math.floor(3.0 * sr); i < Math.floor(10.0 * sr); i++) {
+      pcm[i] = 0.08 * Math.sin((2 * Math.PI * 300 * i) / sr);
+    }
+    for (let i = Math.floor(10.0 * sr); i < pcm.length; i++) {
+      pcm[i] = 0.75 * Math.sin((2 * Math.PI * 80 * i) / sr);
+    }
+    const scan = scanMusicPCM(pcm, sr, 4.0);
+    expect(scan.silenceEndSec).toBeGreaterThanOrEqual(2.7);
+    expect(scan.silenceEndSec).toBeLessThanOrEqual(3.3);
+    expect(scan.waveformPeaks.length).toBe(600);
+
+    // Cross-correlation: audio spikes lag visual spikes by +350ms (35 bins at 100Hz)
+    const vSig = new Float32Array(800);
+    const aSig = new Float32Array(800);
+    for (const idx of [120, 280, 450, 620]) {
+      vSig[idx] = 1.0;
+      aSig[idx + 35] = 1.0;
+    }
+    const est = estimateAVOffsetFromSignals(aSig, vSig, 600, 10);
+    expect(est.reliable).toBe(true);
+    expect(Math.abs(est.recommendedOffsetMs - -350)).toBeLessThanOrEqual(20);
+  });
+
+  it("preserves adaptive FPS and builds minimal GOP ranges", () => {
+    expect(resolveTargetFps(30)).toBe(30);
+    expect(resolveTargetFps(35)).toBe(30);
+    expect(resolveTargetFps(50)).toBe(60);
+    expect(resolveTargetFps(60)).toBe(60);
+
+    const dummy = new Uint8Array(1);
+    const samples = [0, 1, 2, 3, 4, 5, 6, 7].map((i) => ({
+      data: dummy,
+      timestampUs: i * 500_000,
+      durationUs: 500_000,
+      isKeyframe: i === 0 || i === 4,
+    }));
+    const ranges = buildGopDecodeRanges(samples, [{ start: 2.4, end: 3.1, label: "clean" }]);
+    // Timestamp 2.5s..3.0s -> indices 5..6 -> nearest keyframe is index 4
+    expect(ranges).toEqual([{ startIdx: 4, endIdx: 6 }]);
+  });
+});

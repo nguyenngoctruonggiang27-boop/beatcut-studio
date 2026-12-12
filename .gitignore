@@ -1,4 +1,7 @@
 .venv/
+node_modules/
+web-hw/node_modules/
+web-hw/dist/
 __pycache__/
 *.py[cod]
 .pytest_cache/
