@@ -14,11 +14,13 @@ StylePresetId = Literal[
     "hard_bass_shake",
     "tiktok_9_16_autofocus",
 ]
-AspectMode = Literal["original", "16_9_blur", "16_9_crop", "9_16_tiktok"]
+AspectMode = Literal["original", "16_9_blur", "16_9_crop", "9_16_tiktok", "9_16_blur_bg"]
+ImpactMode = Literal["none", "zoom_punch", "soft_flash"]
 MusicStartMode = Literal["hype_drop", "skip_silence", "manual"]
 ColorFilterId = Literal[
     "none",
     "ig_plum_rose_matte",
+    "film_vintage_sharp",
     "ig_dark_pink",
     "ig_moody_rose",
     "dark_moody",
@@ -170,6 +172,8 @@ class TimelineSpec(BaseModel):
     fps: Literal[60] = 60
     style_preset: StylePresetId = "instant_clean_cut"
     aspect_mode: AspectMode = "original"
+    impact_mode: ImpactMode = "none"
+    pan_x: float = Field(default=0.0, ge=-1.0, le=1.0)
     color_filter: ColorFilterId = "none"
     color_intensity: float = Field(default=0.75, ge=0.0, le=1.0)
     audio_offset_sec: float = Field(default=0.0, ge=0.0)

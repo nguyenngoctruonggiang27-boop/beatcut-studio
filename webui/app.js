@@ -1,6 +1,8 @@
-/* BeatCut Studio Main UI Controller (Mobile PWA + Multi-Session + Tunnel QR + Ăn Ngay 1.0x) */
+/* BeatCut Studio PC Controller (Highlight 1.0x + 2 Ảnh Giật Mờ Hybrid WebCodecs/FFmpeg + Vault + Interactive Cut-Map) */
 (() => {
   const SESSION_KEY = "beatcut_session_id";
+  const PC_SETTINGS_KEY = "beatcut_pc_settings_v1";
+
   function getOrCreateSessionId() {
     let sid = localStorage.getItem(SESSION_KEY);
     if (!sid || !/^[a-zA-Z0-9_-]{8,40}$/.test(sid)) {
@@ -16,12 +18,17 @@
 
   const appState = {
     sessionId: getOrCreateSessionId(),
+    activeMode: "highlight", // "highlight" | "dual"
     videoId: null,
     videoUrl: null,
     videoFps: 60,
     videoDuration: 10,
     audioId: null,
     audioUrl: null,
+    musicAudioBuffer: null,
+    musicRawBuffer: null,
+    musicFilename: "",
+    musicMimeType: "audio/mpeg",
     musicScan: null,
     musicStartSec: 0,
     musicPreviewTimer: null,
@@ -33,6 +40,20 @@
     ws: null,
     deferredPrompt: null,
     framePreviewUrl: null,
+    bypassColor: false,
+    // Tab 2 state
+    splitGpu: null,
+    topFile: null,
+    bottomFile: null,
+    topBitmap: null,
+    bottomBitmap: null,
+    topTransform: { panX: 0, panY: 0, zoom: 1.0 },
+    bottomTransform: { panX: 0, panY: 0, zoom: 1.0 },
+    dualDurationSec: 15.0,
+    dualBeatTimes: [],
+    dualDropTime: 6.0,
+    dualCurrentTimeSec: 0,
+    dualPlay: null,
   };
 
   const $ = (id) => document.getElementById(id);
@@ -51,6 +72,103 @@
     const m = Math.floor(s / 60);
     const rem = s - m * 60;
     return `${String(m).padStart(2, "0")}:${rem.toFixed(3).padStart(6, "0")}`;
+  }
+
+  function toGpuPreset(pcFilterId) {
+    switch (pcFilterId) {
+      case "ig_dark_pink":
+        return "ig_mist_pink";
+      case "ig_moody_rose":
+        return "ig_dark_ff";
+      case "dark_moody":
+        return "ig_vintage_film";
+      default:
+        return pcFilterId || "film_vintage_sharp";
+    }
+  }
+
+  function playExportChime() {
+    try {
+      const AudioCtx = window.AudioContext || window.webkitAudioContext;
+      if (!AudioCtx) return;
+      const ctx = new AudioCtx();
+      const now = ctx.currentTime;
+      const g = ctx.createGain();
+      g.gain.setValueAtTime(0.001, now);
+      g.gain.exponentialRampToValueAtTime(0.14, now + 0.02);
+      g.gain.exponentialRampToValueAtTime(0.0001, now + 0.35);
+      g.connect(ctx.destination);
+      const osc = ctx.createOscillator();
+      osc.type = "sine";
+      osc.frequency.setValueAtTime(880, now);
+      osc.frequency.setValueAtTime(1174.66, now + 0.09);
+      osc.connect(g);
+      osc.start(now);
+      osc.stop(now + 0.36);
+      setTimeout(() => ctx.close().catch(() => {}), 500);
+    } catch (_) {}
+  }
+
+  function savePcSettings() {
+    try {
+      const payload = {
+        aspectMode: $("aspect-mode").value,
+        panX: $("pan-x").value,
+        impactMode: $("impact-mode").value,
+        exportQuality: $("export-quality").value,
+        colorFilter: $("color-filter").value,
+        colorIntensity: $("color-intensity").value,
+        musicStartMode: $("music-start-mode").value,
+        gameVolume: $("vol-game").value,
+        musicVolume: $("vol-music").value,
+        dualDuration: $("dual-duration").value,
+        dualQuality: $("dual-quality").value,
+        dualEngine: $("dual-export-engine").value,
+        dualColorFilter: $("dual-color-filter").value,
+        dualColorIntensity: $("dual-color-intensity").value,
+      };
+      localStorage.setItem(PC_SETTINGS_KEY, JSON.stringify(payload));
+    } catch (_) {}
+  }
+
+  function loadPcSettings() {
+    try {
+      const raw = localStorage.getItem(PC_SETTINGS_KEY);
+      if (!raw) return;
+      const s = JSON.parse(raw);
+      const setIfOpt = (id, val) => {
+        const el = $(id);
+        if (!el || val == null) return;
+        if (el.tagName === "SELECT") {
+          const ok = Array.from(el.options).some((o) => o.value === String(val));
+          if (ok) el.value = String(val);
+        } else {
+          el.value = String(val);
+        }
+      };
+      setIfOpt("aspect-mode", s.aspectMode);
+      setIfOpt("pan-x", s.panX);
+      setIfOpt("impact-mode", s.impactMode);
+      setIfOpt("export-quality", s.exportQuality);
+      setIfOpt("color-filter", s.colorFilter);
+      setIfOpt("color-intensity", s.colorIntensity);
+      setIfOpt("music-start-mode", s.musicStartMode);
+      setIfOpt("vol-game", s.gameVolume);
+      setIfOpt("vol-music", s.musicVolume);
+      setIfOpt("dual-vol-music", s.musicVolume);
+      setIfOpt("dual-duration", s.dualDuration);
+      setIfOpt("dual-quality", s.dualQuality);
+      setIfOpt("dual-export-engine", s.dualEngine);
+      setIfOpt("dual-color-filter", s.dualColorFilter);
+      setIfOpt("dual-color-intensity", s.dualColorIntensity);
+
+      $("pan-x-val").textContent = `${$("pan-x").value}%`;
+      $("color-intensity-val").textContent = `${$("color-intensity").value}%`;
+      $("vol-game-val").textContent = `${$("vol-game").value}%`;
+      $("vol-music-val").textContent = `${$("vol-music").value}%`;
+      $("dual-vol-music-val").textContent = `${$("dual-vol-music").value}%`;
+      $("dual-color-intensity-val").textContent = `${$("dual-color-intensity").value}%`;
+    } catch (_) {}
   }
 
   function renderLogs(logs) {
@@ -127,6 +245,13 @@
     const overlay = $("color-preview-overlay");
     if (!video || !overlay) return;
 
+    if (appState.bypassColor) {
+      video.style.filter = "none";
+      overlay.style.opacity = "0";
+      overlay.style.background = "none";
+      return;
+    }
+
     const preset = $("color-filter").value;
     const a = Math.max(0, Math.min(1, Number($("color-intensity").value) / 100));
 
@@ -143,6 +268,12 @@
       const sat = 1 - 0.22 * a;
       video.style.filter = `brightness(${bright.toFixed(3)}) contrast(${contrast.toFixed(3)}) saturate(${sat.toFixed(3)}) sepia(${(0.14 * a).toFixed(3)}) hue-rotate(${(-12 * a).toFixed(1)}deg)`;
       overlay.style.background = `radial-gradient(circle, rgba(212, 130, 168, ${(0.18 * a).toFixed(3)}) 32%, rgba(34, 18, 31, ${(0.45 * a).toFixed(3)}) 100%)`;
+      overlay.style.opacity = "1";
+    } else if (preset === "film_vintage_sharp") {
+      const contrast = 1 + 0.16 * a;
+      const sat = 1 + 0.06 * a;
+      video.style.filter = `contrast(${contrast.toFixed(3)}) saturate(${sat.toFixed(3)}) sepia(${(0.10 * a).toFixed(3)})`;
+      overlay.style.background = `radial-gradient(circle, rgba(255, 195, 135, ${(0.08 * a).toFixed(3)}) 40%, rgba(16, 10, 8, ${(0.35 * a).toFixed(3)}) 100%)`;
       overlay.style.opacity = "1";
     } else if (preset === "ig_dark_pink") {
       const bright = 1 - 0.09 * a;
@@ -166,6 +297,14 @@
       overlay.style.background = `radial-gradient(circle, rgba(10, 14, 22, 0) 45%, rgba(4, 6, 10, ${(0.58 * a).toFixed(3)}) 100%)`;
       overlay.style.opacity = "1";
     }
+  }
+
+  function updatePanAndSafeZoneUI() {
+    const aspect = $("aspect-mode").value;
+    $("pan-x-row").classList.toggle("hidden", aspect === "original" || aspect === "16_9_blur");
+    const showSZ = $("toggle-safezone").checked && appState.activeTab !== "preview" &&
+      (appState.activeMode === "dual" || aspect.startsWith("9_16"));
+    $("safezone-overlay").classList.toggle("hidden", !showSZ);
   }
 
   function updateMusicStartFromMode() {
@@ -232,6 +371,122 @@
     $("music-start-label").textContent = `Vào nhạc: ${appState.musicStartSec.toFixed(1)}s / ${dur.toFixed(1)}s`;
   }
 
+  function recomputeDualBeats() {
+    const hw = window.BeatCutDualHW;
+    const mode = $("dual-duration").value;
+    const audioDur = appState.musicAudioBuffer ? appState.musicAudioBuffer.duration : 15;
+    const dur = mode === "15" ? 15 : mode === "20" ? 20 : Math.min(30, Math.max(1.0, Number(audioDur.toFixed(2))));
+    appState.dualDurationSec = dur;
+
+    const seek = $("dual-seek-bar");
+    seek.max = String(dur);
+    if (appState.dualCurrentTimeSec > dur) appState.dualCurrentTimeSec = 0;
+
+    const dropSlider = $("dual-drop-time");
+    dropSlider.max = String(Math.max(1, dur - 0.5).toFixed(1));
+
+    if (hw && appState.musicAudioBuffer) {
+      const mono = hw.audioBufferToMono(appState.musicAudioBuffer);
+      const choreo = hw.analyzeBeatsAndDrop(mono, appState.musicAudioBuffer.sampleRate, dur);
+      appState.dualBeatTimes = choreo.beatTimes;
+      appState.dualDropTime = Math.min(Number(dropSlider.max), choreo.dropTime);
+      dropSlider.value = appState.dualDropTime.toFixed(1);
+      $("dual-drop-val").textContent = `${appState.dualDropTime.toFixed(1)}s`;
+      $("dual-beat-info").textContent = `${choreo.beatTimes.length} nhịp giật mờ · Drop tự chấm ${appState.dualDropTime.toFixed(1)}s`;
+    } else {
+      appState.dualBeatTimes = [];
+      appState.dualDropTime = Math.min(Number(dropSlider.max), Number((dur * 0.42).toFixed(1)));
+      dropSlider.value = appState.dualDropTime.toFixed(1);
+      $("dual-drop-val").textContent = `${appState.dualDropTime.toFixed(1)}s`;
+      $("dual-beat-info").textContent = `Chế độ ${dur.toFixed(1)}s · Chọn nhạc để tự bắt nhịp Blur-Pulse`;
+    }
+    renderDualPreviewFrame(appState.dualCurrentTimeSec);
+  }
+
+  function renderDualPreviewFrame(tSec) {
+    if (!appState.splitGpu || !window.BeatCutDualHW) return;
+    const t = tSec !== undefined ? tSec : appState.dualCurrentTimeSec;
+    appState.dualCurrentTimeSec = t;
+    const fs = window.BeatCutDualHW.computeBlurPulseState(
+      t,
+      appState.dualDurationSec,
+      appState.dualBeatTimes,
+      appState.dualDropTime
+    );
+    appState.splitGpu.renderFrame({
+      topTransform: appState.topTransform,
+      bottomTransform: appState.bottomTransform,
+      frameState: fs,
+      preset: toGpuPreset($("dual-color-filter").value),
+      intensity: Number($("dual-color-intensity").value) / 100,
+      bypassColor: appState.bypassColor,
+    });
+    if (appState.activeMode === "dual" && appState.activeTab !== "preview") {
+      $("timecode-display").textContent = formatTC(t);
+      $("dual-seek-bar").value = String(t);
+    }
+  }
+
+  function stopDualPreview() {
+    const dp = appState.dualPlay;
+    if (!dp) return;
+    cancelAnimationFrame(dp.rafId);
+    try {
+      if (dp.source) dp.source.stop();
+    } catch (_) {}
+    if (dp.ctx) dp.ctx.close().catch(() => {});
+    appState.dualPlay = null;
+    $("btn-dual-play").innerHTML = "&#9654; Xem trước 60fps";
+  }
+
+  function startDualPreview() {
+    if (appState.dualPlay) {
+      stopDualPreview();
+      return;
+    }
+    if (!appState.topBitmap && !appState.bottomBitmap) {
+      showToast("Hãy chọn ít nhất 1 ảnh (hoặc đủ 2 ảnh) trước!", true);
+      return;
+    }
+    switchStageTab("source");
+    const startOffset = appState.dualCurrentTimeSec >= appState.dualDurationSec - 0.1 ? 0 : appState.dualCurrentTimeSec;
+    let ctx = null;
+    let source = null;
+    if (appState.musicAudioBuffer) {
+      try {
+        const AudioCtx = window.AudioContext || window.webkitAudioContext;
+        ctx = new AudioCtx();
+        source = ctx.createBufferSource();
+        source.buffer = appState.musicAudioBuffer;
+        source.loop = true;
+        const gain = ctx.createGain();
+        gain.gain.value = Math.min(1.5, Number($("dual-vol-music").value) / 100);
+        source.connect(gain);
+        gain.connect(ctx.destination);
+        source.start(0, startOffset % Math.max(0.1, appState.musicAudioBuffer.duration));
+      } catch (_) {}
+    }
+
+    $("btn-dual-play").textContent = "|| Tạm dừng";
+    const dp = { rafId: 0, ctx, source, startedAtPerf: performance.now(), startOffsetSec: startOffset };
+    appState.dualPlay = dp;
+
+    const tick = () => {
+      if (!appState.dualPlay) return;
+      const cur = dp.startOffsetSec + (performance.now() - dp.startedAtPerf) / 1000;
+      if (cur >= appState.dualDurationSec) {
+        renderDualPreviewFrame(appState.dualDurationSec);
+        stopDualPreview();
+        appState.dualCurrentTimeSec = 0;
+        renderDualPreviewFrame(0);
+        return;
+      }
+      renderDualPreviewFrame(cur);
+      dp.rafId = requestAnimationFrame(tick);
+    };
+    dp.rafId = requestAnimationFrame(tick);
+  }
+
   function uploadFileWithProgress(file, kind) {
     return new Promise((resolve, reject) => {
       const fd = new FormData();
@@ -256,22 +511,39 @@
         try {
           data = JSON.parse(xhr.responseText || "{}");
         } catch (_) {}
-        if (xhr.status === 401) {
-          $("pin-modal").classList.remove("hidden");
-        }
-        if (xhr.status >= 200 && xhr.status < 300) {
-          resolve(data);
-        } else {
-          reject(new Error(data.detail || `Lỗi upload HTTP ${xhr.status}`));
-        }
+        if (xhr.status === 401) $("pin-modal").classList.remove("hidden");
+        if (xhr.status >= 200 && xhr.status < 300) resolve(data);
+        else reject(new Error(data.detail || `Lỗi upload HTTP ${xhr.status}`));
       };
-
       xhr.onerror = () => reject(new Error("Mất kết nối mạng khi tải file lên."));
       xhr.send(fd);
     });
   }
 
+  async function decodeLocalMusicForDualTab(file) {
+    const hw = window.BeatCutDualHW;
+    if (!hw) return;
+    try {
+      const raw = await file.arrayBuffer();
+      appState.musicRawBuffer = raw.slice(0);
+      appState.musicFilename = file.name;
+      appState.musicMimeType = file.type || "audio/mpeg";
+      appState.musicAudioBuffer = await hw.decodeAudioFromFile(file);
+      $("btn-save-vault").classList.remove("hidden");
+      $("btn-dual-save-vault").classList.remove("hidden");
+      $("dual-audio-dropzone").classList.add("loaded");
+      $("dual-audio-label").textContent = file.name;
+      $("dual-audio-meta").textContent = `Đã giải mã (${appState.musicAudioBuffer ? appState.musicAudioBuffer.duration.toFixed(1) : "--"}s)`;
+      recomputeDualBeats();
+    } catch (err) {
+      showToast(`Lưu ý Tab 2 giải mã nhạc: ${err.message}`, true);
+    }
+  }
+
   async function uploadFile(file, kind) {
+    if (kind === "audio") {
+      void decodeLocalMusicForDualTab(file);
+    }
     const data = await uploadFileWithProgress(file, kind);
     $("progress-msg").textContent = "Tải lên hoàn tất!";
     $("progress-pct").textContent = "100%";
@@ -311,6 +583,68 @@
     );
   }
 
+  async function refreshVaultUI() {
+    const hw = window.BeatCutDualHW;
+    if (!hw || !hw.listFavoriteTracks) return;
+    let list = [];
+    try {
+      list = await hw.listFavoriteTracks();
+    } catch (_) {
+      list = [];
+    }
+    const renderInto = (containerId) => {
+      const box = $(containerId);
+      box.innerHTML = "";
+      if (!list.length) {
+        const span = document.createElement("span");
+        span.className = "dz-meta";
+        span.textContent = "Chưa có bài nào trong Kho.";
+        box.appendChild(span);
+        return;
+      }
+      for (const item of list) {
+        const chip = document.createElement("div");
+        chip.className = "vault-chip";
+        const pick = document.createElement("button");
+        pick.type = "button";
+        pick.className = "vault-chip-pick";
+        pick.textContent = `${item.name} (${item.durationSec.toFixed(0)}s)`;
+        pick.addEventListener("click", async () => {
+          try {
+            const rec = await hw.getFavoriteTrack(item.id);
+            if (!rec) {
+              showToast("Không tìm thấy file nhạc trong Kho.", true);
+              return;
+            }
+            const file = new File([rec.buffer.slice(0)], rec.name, { type: rec.mimeType || "audio/mpeg" });
+            await uploadFile(file, "audio");
+            showToast(`Đã chọn "${rec.name}" từ Kho nhạc tủ!`);
+          } catch (err) {
+            showToast(err.message, true);
+          }
+        });
+        const del = document.createElement("button");
+        del.type = "button";
+        del.className = "vault-chip-del";
+        del.textContent = "×";
+        del.addEventListener("click", async () => {
+          try {
+            await hw.deleteFavoriteTrack(item.id);
+            await refreshVaultUI();
+            showToast(`Đã xóa "${item.name}" khỏi Kho.`);
+          } catch (err) {
+            showToast(err.message, true);
+          }
+        });
+        chip.appendChild(pick);
+        chip.appendChild(del);
+        box.appendChild(chip);
+      }
+    };
+    renderInto("music-vault-list");
+    renderInto("dual-vault-list");
+  }
+
   function setupDropzone(zoneId, inputId, kind) {
     const zone = $(zoneId);
     const input = $(inputId);
@@ -334,24 +668,72 @@
     });
   }
 
+  function updateEmptyStageHint() {
+    if (appState.activeTab === "preview" && appState.previewUrl) {
+      $("empty-stage").classList.add("hidden");
+      return;
+    }
+    if (appState.activeMode === "highlight") {
+      $("empty-stage").classList.toggle("hidden", Boolean(appState.videoUrl));
+      $("empty-stage-text").textContent = "Chọn Video Game rồi bấm \"Xử lý Video\" để cắt sạch banner 1.0x";
+    } else {
+      const hasAny = Boolean(appState.topBitmap || appState.bottomBitmap);
+      $("empty-stage").classList.toggle("hidden", hasAny);
+      $("empty-stage-text").textContent = "Chọn 2 Ảnh (Trên & Dưới) để ghép dọc 9:16 Giật Mờ 60fps";
+    }
+  }
+
   function switchStageTab(tab, opts = {}) {
     const { forceReload = false, autoPlay = false } = opts;
     appState.activeTab = tab;
     $("tab-source").classList.toggle("active", tab === "source");
     $("tab-preview").classList.toggle("active", tab === "preview");
     const video = $("preview-video");
-    const targetUrl = tab === "preview" ? appState.previewUrl : appState.videoUrl;
-    if (targetUrl) {
-      $("empty-stage").classList.add("hidden");
-      if (forceReload || video.getAttribute("src") !== targetUrl) {
-        video.src = targetUrl;
-        video.load();
-      }
-      if (autoPlay) {
-        video.play().catch(() => {});
+    const dualCanvas = $("dual-preview-canvas");
+
+    const showDualLive = appState.activeMode === "dual" && tab === "source";
+    dualCanvas.classList.toggle("hidden", !showDualLive);
+    video.classList.toggle("hidden", showDualLive);
+    $("dual-play-bar").classList.toggle("hidden", !showDualLive);
+    $("compare-hold-zone").classList.toggle("hidden", showDualLive || !appState.videoUrl);
+
+    if (!showDualLive) {
+      const targetUrl = tab === "preview" ? appState.previewUrl : appState.videoUrl;
+      if (targetUrl) {
+        if (forceReload || video.getAttribute("src") !== targetUrl) {
+          video.src = targetUrl;
+          video.load();
+        }
+        if (autoPlay) video.play().catch(() => {});
       }
     }
+    updateEmptyStageHint();
     applyLiveColorPreview();
+    updatePanAndSafeZoneUI();
+  }
+
+  function switchPcMode(mode) {
+    if (appState.activeMode === mode) return;
+    stopDualPreview();
+    const video = $("preview-video");
+    if (!video.paused) video.pause();
+
+    appState.activeMode = mode;
+    const isHL = mode === "highlight";
+    $("pc-tab-highlight").classList.toggle("active", isHL);
+    $("pc-tab-highlight").setAttribute("aria-selected", String(isHL));
+    $("pc-tab-dual").classList.toggle("active", !isHL);
+    $("pc-tab-dual").setAttribute("aria-selected", String(!isHL));
+    $("pc-panel-highlight").classList.toggle("hidden", !isHL);
+    $("pc-panel-dual").classList.toggle("hidden", isHL);
+    $("timeline-dock").classList.toggle("hidden", !isHL);
+    $("tab-source").textContent = isHL ? "Video Gốc" : "Xem trước 60fps";
+    $("btn-hold-compare").classList.toggle("hidden", !isHL);
+
+    switchStageTab("source");
+    if (!isHL) {
+      renderDualPreviewFrame(appState.dualCurrentTimeSec);
+    }
   }
 
   function revealSaveButtons() {
@@ -365,7 +747,10 @@
       showToast("Chưa có video Preview MP4 để lưu!", true);
       return;
     }
-    const cleanName = `${($("project-name").value || "BeatCut_Highlight").replace(/[^\w\-]+/g, "_")}.mp4`;
+    const baseName = appState.activeMode === "dual"
+      ? "BeatCut_2AnhGiatMo"
+      : ($("project-name").value || "BeatCut_Highlight").replace(/[^\w\-]+/g, "_");
+    const cleanName = `${baseName}.mp4`;
     const isMobile = /Android|iPhone|iPad|iPod/i.test(navigator.userAgent);
 
     if (isMobile && navigator.share && navigator.canShare) {
@@ -389,7 +774,49 @@
     document.body.appendChild(a);
     a.click();
     a.remove();
-    showToast("Đang tải video MP4 về máy...");
+    showToast(`Đang tải ${cleanName} về máy...`);
+  }
+
+  async function syncEditedSegmentsToBackend() {
+    const segs = window.BeatCutTimeline.getSegments();
+    const hw = window.BeatCutDualHW;
+    const split = hw && hw.splitKeepAndBad
+      ? hw.splitKeepAndBad(segs)
+      : {
+          keepSegments: segs.filter((s) => s.keep).map((s) => ({ start: s.start, end: s.end, label: "clean" })),
+          badSegments: segs.filter((s) => !s.keep).map((s) => ({ start: s.start, end: s.end, label: "banner" })),
+        };
+    const keepList = split.keepSegments;
+    const badList = split.badSegments;
+    $("cnt-keep").textContent = String(keepList.length);
+    $("cnt-bad").textContent = String(badList.length);
+    const sum = keepList.reduce((acc, k) => acc + Math.max(0, k.end - k.start), 0);
+    $("badge-keep-dur").textContent = keepList.length ? `Tổng sạch: ${sum.toFixed(1)}s` : "Tổng sạch: 0.0s";
+
+    if (!appState.videoId || !keepList.length) return;
+    try {
+      const res = await apiJson("/api/instant/update-segments", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          keep_segments: keepList,
+          project_name: $("project-name").value || "BeatCut_AnNgay",
+          game_volume: Number($("vol-game").value) / 100,
+          music_volume: Number($("vol-music").value) / 100,
+          aspect_mode: $("aspect-mode").value || "original",
+          impact_mode: $("impact-mode").value || "none",
+          pan_x: Number($("pan-x").value || 0) / 100,
+          color_filter: $("color-filter").value || "none",
+          color_intensity: Number($("color-intensity").value) / 100,
+          game_audio_offset_ms: Number($("game-offset-ms").value || 0),
+          music_start_mode: $("music-start-mode").value || "hype_drop",
+          music_start_sec: appState.musicStartSec,
+        }),
+      });
+      appState.timeline = res.timeline;
+    } catch (err) {
+      showToast(err.message, true);
+    }
   }
 
   async function analyzeInstantCut() {
@@ -410,6 +837,8 @@
           game_volume: Number($("vol-game").value) / 100,
           music_volume: Number($("vol-music").value) / 100,
           aspect_mode: $("aspect-mode").value || "original",
+          impact_mode: $("impact-mode").value || "none",
+          pan_x: Number($("pan-x").value || 0) / 100,
           color_filter: $("color-filter").value || "none",
           color_intensity: Number($("color-intensity").value) / 100,
           game_audio_offset_ms: Number($("game-offset-ms").value || 0),
@@ -466,6 +895,8 @@
           game_volume: Number($("vol-game").value) / 100,
           music_volume: Number($("vol-music").value) / 100,
           aspect_mode: $("aspect-mode").value || "original",
+          impact_mode: $("impact-mode").value || "none",
+          pan_x: Number($("pan-x").value || 0) / 100,
           color_filter: $("color-filter").value || "none",
           color_intensity: Number($("color-intensity").value) / 100,
         }),
@@ -479,6 +910,7 @@
       $("progress-fill").style.width = "100%";
       switchStageTab("preview", { forceReload: true, autoPlay: true });
       revealSaveButtons();
+      playExportChime();
       showToast("Đã render xong Preview MP4! Có thể Lưu video về máy.");
     } catch (err) {
       const msg = `Lỗi xuất Preview MP4: ${err.message}`;
@@ -489,6 +921,142 @@
       mBtn.disabled = false;
       btn.textContent = origText;
       mBtn.textContent = "Xuất MP4 Chuẩn iOS/Android";
+    }
+  }
+
+  async function exportDualPhotoPC() {
+    if (!appState.topFile || !appState.bottomFile || !appState.topBitmap || !appState.bottomBitmap) {
+      showToast("Hãy chọn đủ cả Ảnh Trên và Ảnh Dưới trước!", true);
+      return;
+    }
+    stopDualPreview();
+    const btn = $("btn-dual-export");
+    const diagEl = $("dual-export-diag");
+    btn.disabled = true;
+    diagEl.classList.add("hidden");
+    diagEl.classList.remove("error");
+
+    const quality = $("dual-quality").value;
+    const pcFilter = $("dual-color-filter").value;
+    const gpuFilter = toGpuPreset(pcFilter);
+    const intensity = Number($("dual-color-intensity").value) / 100;
+    const musicVol = Number($("dual-vol-music").value) / 100;
+    const engineChoice = $("dual-export-engine").value;
+    const forceFfmpeg = new URLSearchParams(location.search).get("forceFfmpegDual") === "1";
+
+    let wakeLock = null;
+    try {
+      if (navigator.wakeLock && navigator.wakeLock.request) {
+        wakeLock = await navigator.wakeLock.request("screen").catch(() => null);
+      }
+
+      let resultData = null;
+      if (engineChoice === "auto" && !forceFfmpeg && window.BeatCutDualHW?.exportDualPhotoWebCodecs) {
+        try {
+          const res = await window.BeatCutDualHW.exportDualPhotoWebCodecs({
+            topImage: appState.topBitmap,
+            bottomImage: appState.bottomBitmap,
+            topTransform: { ...appState.topTransform },
+            bottomTransform: { ...appState.bottomTransform },
+            musicAudio: appState.musicAudioBuffer,
+            musicStartSec: 0,
+            musicVolume: musicVol,
+            loopShortMusic: true,
+            durationSec: appState.dualDurationSec,
+            beatTimes: appState.dualBeatTimes,
+            dropTime: appState.dualDropTime,
+            quality,
+            colorFilter: gpuFilter,
+            colorIntensity: intensity,
+            onProgress: (p) => {
+              $("progress-msg").textContent = p.message;
+              $("progress-pct").textContent = `${Math.round(p.percent)}%`;
+              $("progress-fill").style.width = `${Math.min(100, Math.max(0, p.percent))}%`;
+            },
+          });
+
+          const fdSave = new FormData();
+          fdSave.append("file", new File([res.blob], "dual_photo_gpu.mp4", { type: "video/mp4" }));
+          const saveResp = await fetch("/api/dual-photo/save", {
+            method: "POST",
+            headers: { "X-Session-ID": appState.sessionId },
+            body: fdSave,
+          });
+          if (!saveResp.ok) {
+            const errJ = await saveResp.json().catch(() => ({}));
+            throw new Error(errJ.detail || `Lỗi lưu file HTTP ${saveResp.status}`);
+          }
+          resultData = await saveResp.json();
+          diagEl.textContent = `GPU WebCodecs (${res.width}x${res.height}@${res.fps}) · ${res.audioEngineLabel || "AAC"} (${res.audioPacketCount || 0} gói)`;
+        } catch (gpuErr) {
+          const msg = gpuErr?.message || String(gpuErr);
+          showToast(`WebCodecs không dùng được (${msg}), tự chuyển sang FFmpeg PC...`);
+          $("progress-msg").textContent = "Đang chuyển sang FFmpeg PC cục bộ...";
+        }
+      }
+
+      if (!resultData) {
+        $("progress-msg").textContent = "Đang render FFmpeg PC 2 Ảnh Giật Mờ...";
+        $("progress-pct").textContent = "10%";
+        $("progress-fill").style.width = "10%";
+        const fd = new FormData();
+        fd.append("top_image", appState.topFile);
+        fd.append("bottom_image", appState.bottomFile);
+        if (appState.musicRawBuffer) {
+          fd.append(
+            "audio_file",
+            new File([appState.musicRawBuffer.slice(0)], appState.musicFilename || "music.mp3", {
+              type: appState.musicMimeType || "audio/mpeg",
+            })
+          );
+        } else if (appState.audioId) {
+          fd.append("audio_id", appState.audioId);
+        }
+        fd.append("top_transform", JSON.stringify(appState.topTransform));
+        fd.append("bottom_transform", JSON.stringify(appState.bottomTransform));
+        fd.append("duration_sec", String(appState.dualDurationSec));
+        fd.append("beat_times", JSON.stringify(appState.dualBeatTimes));
+        fd.append("drop_time", String(appState.dualDropTime));
+        fd.append("quality", quality);
+        fd.append("color_filter", pcFilter);
+        fd.append("color_intensity", String(intensity));
+        fd.append("music_volume", String(musicVol));
+
+        const expResp = await fetch("/api/dual-photo/export", {
+          method: "POST",
+          headers: { "X-Session-ID": appState.sessionId },
+          body: fd,
+        });
+        const expJson = await expResp.json().catch(() => ({}));
+        if (!expResp.ok) {
+          throw new Error(expJson.detail || `Lỗi render FFmpeg PC HTTP ${expResp.status}`);
+        }
+        resultData = expJson;
+        diagEl.textContent = `FFmpeg PC (H.264 yuv420p + AAC 192k) · ${resultData.output_path || "Hoàn tất"}`;
+      }
+
+      diagEl.classList.remove("hidden");
+      appState.previewId = resultData.preview_id;
+      appState.previewUrl = `${resultData.preview_url}?t=${Date.now()}`;
+      appState.downloadUrl = resultData.download_url || `${resultData.preview_url}?download=1`;
+      $("tab-preview").disabled = false;
+      $("progress-msg").textContent = "Hoàn tất xuất MP4 2 Ảnh Giật Mờ!";
+      $("progress-pct").textContent = "100%";
+      $("progress-fill").style.width = "100%";
+      switchStageTab("preview", { forceReload: true, autoPlay: true });
+      revealSaveButtons();
+      playExportChime();
+      showToast("Đã xuất xong MP4 2 Ảnh Giật Mờ!");
+    } catch (err) {
+      const msg = err?.message || String(err);
+      diagEl.textContent = `Lỗi xuất 2 Ảnh: ${msg}`;
+      diagEl.classList.add("error");
+      diagEl.classList.remove("hidden");
+      $("progress-msg").textContent = msg;
+      showToast(msg, true);
+    } finally {
+      if (wakeLock) wakeLock.release().catch(() => {});
+      btn.disabled = false;
     }
   }
 
@@ -539,7 +1107,7 @@
 
   function setupPWAInstall() {
     if ("serviceWorker" in navigator) {
-      navigator.serviceWorker.register("/sw.js").catch(() => {});
+      navigator.serviceWorker.register("/sw.js", { updateViaCache: "none" }).catch(() => {});
     }
     const isStandalone = window.matchMedia("(display-mode: standalone)").matches || window.navigator.standalone === true;
     if (isStandalone) return;
@@ -589,15 +1157,30 @@
       const isDesktopPC = !isMobileUA && health.mode !== "cloud" && window.innerWidth > 768;
       $("export-quality").value = isDesktopPC ? "original" : "720p_fast";
     }
-    if (health.pin_required) {
-      $("pin-modal").classList.remove("hidden");
+    loadPcSettings();
+    updatePanAndSafeZoneUI();
+
+    // Initialize WebGL2 SplitBlurProcessor on #dual-preview-canvas
+    if (window.BeatCutDualHW?.SplitBlurProcessor) {
+      try {
+        appState.splitGpu = new window.BeatCutDualHW.SplitBlurProcessor($("dual-preview-canvas"));
+        appState.splitGpu.resize(540, 960);
+      } catch (err) {
+        showToast(`Lỗi WebGL2 2 Ảnh: ${err.message}`, true);
+      }
     }
+
+    if (health.pin_required) $("pin-modal").classList.remove("hidden");
     $("settings-session-info").textContent = `Phiên: ${appState.sessionId} • Giới hạn upload: ${health.max_upload_mb || 250} MB`;
     $("settings-capcut-path").textContent = health.capcut_root || "Không khả dụng";
 
     const wStatus = await apiJson("/api/watcher/status").catch(() => ({}));
     $("settings-drop-path").textContent = wStatus.drop_dir || "./drop_zone/";
     if ($("watch-toggle")) $("watch-toggle").checked = Boolean(wStatus.enabled);
+
+    // 2-Mode switcher
+    $("pc-tab-highlight").addEventListener("click", () => switchPcMode("highlight"));
+    $("pc-tab-dual").addEventListener("click", () => switchPcMode("dual"));
 
     // PIN Unlock
     $("btn-pin-unlock").addEventListener("click", async () => {
@@ -614,21 +1197,239 @@
       }
     });
 
-    // Sliders & live color preview
+    // Vault Save handlers
+    const saveToVault = async () => {
+      if (!window.BeatCutDualHW?.saveFavoriteTrack || !appState.musicRawBuffer) {
+        showToast("Hãy nạp một file nhạc trước khi lưu vào Kho.", true);
+        return;
+      }
+      try {
+        const dur = appState.musicAudioBuffer ? appState.musicAudioBuffer.duration : 0;
+        await window.BeatCutDualHW.saveFavoriteTrack(
+          appState.musicFilename || "Nhac_yeu_thich.mp3",
+          appState.musicRawBuffer,
+          dur,
+          appState.musicMimeType
+        );
+        await refreshVaultUI();
+        showToast(`Đã lưu "${appState.musicFilename}" vào Kho nhạc tủ!`);
+      } catch (err) {
+        showToast(err.message, true);
+      }
+    };
+    $("btn-save-vault").addEventListener("click", saveToVault);
+    $("btn-dual-save-vault").addEventListener("click", saveToVault);
+
+    // Tab 1 controls + auto-save settings
     [["vol-game", "vol-game-val"], ["vol-music", "vol-music-val"], ["color-intensity", "color-intensity-val"]].forEach(([sid, vid]) => {
       $(sid).addEventListener("input", () => {
         $(vid).textContent = `${$(sid).value}%`;
         if (sid === "color-intensity") applyLiveColorPreview();
+        if (sid === "vol-music") {
+          $("dual-vol-music").value = $(sid).value;
+          $("dual-vol-music-val").textContent = `${$(sid).value}%`;
+        }
+        savePcSettings();
       });
     });
+
+    $("pan-x").addEventListener("input", () => {
+      $("pan-x-val").textContent = `${$("pan-x").value}%`;
+      savePcSettings();
+    });
+    $("aspect-mode").addEventListener("change", () => {
+      updatePanAndSafeZoneUI();
+      savePcSettings();
+    });
+    $("toggle-safezone").addEventListener("change", updatePanAndSafeZoneUI);
+    $("impact-mode").addEventListener("change", savePcSettings);
+    $("export-quality").addEventListener("change", savePcSettings);
+
     $("color-filter").addEventListener("change", () => {
-      if ($("color-filter").value === "ig_plum_rose_matte") {
+      if ($("color-filter").value === "ig_plum_rose_matte" || $("color-filter").value === "film_vintage_sharp") {
         $("color-intensity").value = "85";
         $("color-intensity-val").textContent = "85%";
       }
       applyLiveColorPreview();
+      savePcSettings();
     });
 
+    // Hold-to-Compare in Tab 1 (button + upper video viewport hold)
+    const setCompare = (active) => {
+      appState.bypassColor = active;
+      $("compare-badge").classList.toggle("hidden", !active);
+      if (appState.activeMode === "highlight") applyLiveColorPreview();
+      else renderDualPreviewFrame();
+    };
+    $("btn-hold-compare").addEventListener("pointerdown", () => setCompare(true));
+    ["pointerup", "pointerleave", "pointercancel"].forEach((ev) => {
+      $("btn-hold-compare").addEventListener(ev, () => {
+        if (appState.bypassColor) setCompare(false);
+      });
+    });
+
+    let holdDownAt = 0;
+    const holdZone = $("compare-hold-zone");
+    holdZone.addEventListener("pointerdown", () => {
+      if (appState.activeMode !== "highlight" || !appState.videoUrl) return;
+      holdDownAt = performance.now();
+      setCompare(true);
+    });
+    holdZone.addEventListener("pointerup", () => {
+      const heldMs = performance.now() - holdDownAt;
+      if (appState.bypassColor) setCompare(false);
+      if (heldMs < 180 && appState.activeMode === "highlight") {
+        const v = $("preview-video");
+        if (v.src) {
+          if (v.paused) v.play().catch(() => {});
+          else v.pause();
+        }
+      }
+    });
+    ["pointerleave", "pointercancel"].forEach((ev) => {
+      holdZone.addEventListener(ev, () => {
+        if (appState.bypassColor) setCompare(false);
+      });
+    });
+
+    // Tab 2 Photo & Dual controls
+    const handlePhotoPicked = async (slot, file) => {
+      try {
+        const rawBuf = await file.arrayBuffer();
+        const memFile = new File([rawBuf], file.name, { type: file.type || "image/png" });
+        const bmp = await createImageBitmap(memFile);
+        if (slot === "top") {
+          if (appState.topBitmap) appState.topBitmap.close();
+          appState.topBitmap = bmp;
+          appState.topFile = memFile;
+          appState.topTransform = { panX: 0, panY: 0, zoom: Number($("dual-top-zoom").value) / 100 };
+          appState.splitGpu?.setTopImage(bmp, bmp.width, bmp.height);
+          $("photo-top-dropzone").classList.add("loaded");
+          $("photo-top-label").textContent = file.name;
+          $("photo-top-meta").textContent = `${bmp.width}x${bmp.height}`;
+        } else {
+          if (appState.bottomBitmap) appState.bottomBitmap.close();
+          appState.bottomBitmap = bmp;
+          appState.bottomFile = memFile;
+          appState.bottomTransform = { panX: 0, panY: 0, zoom: Number($("dual-bottom-zoom").value) / 100 };
+          appState.splitGpu?.setBottomImage(bmp, bmp.width, bmp.height);
+          $("photo-bottom-dropzone").classList.add("loaded");
+          $("photo-bottom-label").textContent = file.name;
+          $("photo-bottom-meta").textContent = `${bmp.width}x${bmp.height}`;
+        }
+        updateEmptyStageHint();
+        renderDualPreviewFrame(appState.dualCurrentTimeSec);
+      } catch (err) {
+        showToast(`Lỗi đọc ảnh ${slot}: ${err.message}`, true);
+      }
+    };
+
+    $("photo-top-dropzone").addEventListener("click", () => $("photo-top-input").click());
+    $("photo-top-input").addEventListener("change", () => {
+      const f = $("photo-top-input").files?.[0];
+      if (f) void handlePhotoPicked("top", f);
+    });
+    $("photo-bottom-dropzone").addEventListener("click", () => $("photo-bottom-input").click());
+    $("photo-bottom-input").addEventListener("change", () => {
+      const f = $("photo-bottom-input").files?.[0];
+      if (f) void handlePhotoPicked("bottom", f);
+    });
+    $("dual-audio-dropzone").addEventListener("click", () => $("audio-input").click());
+
+    $("dual-top-zoom").addEventListener("input", () => {
+      const v = Number($("dual-top-zoom").value);
+      $("dual-top-zoom-val").textContent = `${v}%`;
+      appState.topTransform.zoom = v / 100;
+      renderDualPreviewFrame();
+    });
+    $("dual-bottom-zoom").addEventListener("input", () => {
+      const v = Number($("dual-bottom-zoom").value);
+      $("dual-bottom-zoom-val").textContent = `${v}%`;
+      appState.bottomTransform.zoom = v / 100;
+      renderDualPreviewFrame();
+    });
+    $("btn-dual-reset-xform").addEventListener("click", () => {
+      appState.topTransform = { panX: 0, panY: 0, zoom: 1.0 };
+      appState.bottomTransform = { panX: 0, panY: 0, zoom: 1.0 };
+      $("dual-top-zoom").value = "100";
+      $("dual-top-zoom-val").textContent = "100%";
+      $("dual-bottom-zoom").value = "100";
+      $("dual-bottom-zoom-val").textContent = "100%";
+      renderDualPreviewFrame();
+    });
+
+    // Pointer-drag directly on #dual-preview-canvas (top half pans top photo, bottom half pans bottom photo)
+    const dualCanvas = $("dual-preview-canvas");
+    let dragSlot = null;
+    let lastX = 0;
+    let lastY = 0;
+    dualCanvas.addEventListener("pointerdown", (e) => {
+      const rect = dualCanvas.getBoundingClientRect();
+      const relY = (e.clientY - rect.top) / Math.max(1, rect.height);
+      dragSlot = relY < 0.5 ? "top" : "bottom";
+      lastX = e.clientX;
+      lastY = e.clientY;
+      dualCanvas.setPointerCapture(e.pointerId);
+    });
+    dualCanvas.addEventListener("pointermove", (e) => {
+      if (!dragSlot) return;
+      const rect = dualCanvas.getBoundingClientRect();
+      const dx = (e.clientX - lastX) / Math.max(1, rect.width);
+      const dy = (e.clientY - lastY) / Math.max(1, rect.height * 0.5);
+      lastX = e.clientX;
+      lastY = e.clientY;
+      const xf = dragSlot === "top" ? appState.topTransform : appState.bottomTransform;
+      xf.panX = Math.max(-0.45, Math.min(0.45, xf.panX + dx));
+      xf.panY = Math.max(-0.45, Math.min(0.45, xf.panY + dy));
+      renderDualPreviewFrame();
+    });
+    const endDrag = () => { dragSlot = null; };
+    dualCanvas.addEventListener("pointerup", endDrag);
+    dualCanvas.addEventListener("pointercancel", endDrag);
+
+    $("dual-duration").addEventListener("change", () => { savePcSettings(); recomputeDualBeats(); });
+    $("dual-quality").addEventListener("change", savePcSettings);
+    $("dual-export-engine").addEventListener("change", savePcSettings);
+    $("dual-drop-time").addEventListener("input", () => {
+      appState.dualDropTime = Number($("dual-drop-time").value);
+      $("dual-drop-val").textContent = `${appState.dualDropTime.toFixed(1)}s`;
+      renderDualPreviewFrame(appState.dualDropTime);
+    });
+    $("dual-vol-music").addEventListener("input", () => {
+      const v = $("dual-vol-music").value;
+      $("dual-vol-music-val").textContent = `${v}%`;
+      $("vol-music").value = v;
+      $("vol-music-val").textContent = `${v}%`;
+      savePcSettings();
+    });
+    $("dual-color-filter").addEventListener("change", () => {
+      if ($("dual-color-filter").value === "film_vintage_sharp" || $("dual-color-filter").value === "ig_plum_rose_matte") {
+        $("dual-color-intensity").value = "85";
+        $("dual-color-intensity-val").textContent = "85%";
+      }
+      savePcSettings();
+      renderDualPreviewFrame();
+    });
+    $("dual-color-intensity").addEventListener("input", () => {
+      $("dual-color-intensity-val").textContent = `${$("dual-color-intensity").value}%`;
+      savePcSettings();
+      renderDualPreviewFrame();
+    });
+
+    $("btn-dual-play").addEventListener("click", startDualPreview);
+    $("dual-seek-bar").addEventListener("input", () => {
+      stopDualPreview();
+      renderDualPreviewFrame(Number($("dual-seek-bar").value));
+    });
+    $("btn-dual-compare").addEventListener("pointerdown", () => setCompare(true));
+    ["pointerup", "pointerleave", "pointercancel"].forEach((ev) => {
+      $("btn-dual-compare").addEventListener(ev, () => {
+        if (appState.bypassColor) setCompare(false);
+      });
+    });
+    $("btn-dual-export").addEventListener("click", exportDualPhotoPC);
+
+    // Frame preview box
     const hideFramePreview = () => {
       const box = $("frame-preview-box");
       if (box) box.classList.add("hidden");
@@ -756,10 +1557,10 @@
       }
     });
 
-    // Smart Music Scanner controls + 5s preview
     $("music-start-mode").addEventListener("change", () => {
       updateMusicStartFromMode();
       drawMusicScanner();
+      savePcSettings();
     });
     const scanCanvas = $("music-scan-canvas");
     let draggingMusic = false;
@@ -798,7 +1599,14 @@
       }).catch(() => {});
     });
 
-    // Main Actions
+    // Interactive Cut-Map editor buttons
+    $("btn-seg-toggle").addEventListener("click", () => window.BeatCutTimeline.toggleSelected());
+    $("btn-seg-start-minus").addEventListener("click", () => window.BeatCutTimeline.nudgeSelected("start", -0.2));
+    $("btn-seg-start-plus").addEventListener("click", () => window.BeatCutTimeline.nudgeSelected("start", 0.2));
+    $("btn-seg-end-minus").addEventListener("click", () => window.BeatCutTimeline.nudgeSelected("end", -0.2));
+    $("btn-seg-end-plus").addEventListener("click", () => window.BeatCutTimeline.nudgeSelected("end", 0.2));
+
+    // Main PC Actions (100% preserved)
     $("btn-analyze-all").addEventListener("click", analyzeInstantCut);
     $("btn-export-preview").addEventListener("click", exportPreview);
     $("btn-mobile-export").addEventListener("click", exportPreview);
@@ -919,7 +1727,22 @@
         }
         $("timecode-display").textContent = formatTC(sec);
       },
+      onSegmentsChange: (segs, selIdx, fromUser) => {
+        const ed = $("segment-editor");
+        if (!segs.length || selIdx < 0 || selIdx >= segs.length) {
+          ed.classList.add("hidden");
+          return;
+        }
+        ed.classList.remove("hidden");
+        const s = segs[selIdx];
+        $("selected-seg-label").textContent = `Đoạn #${selIdx + 1} · ${s.keep ? "GIỮ" : "CẮT"} (${s.start.toFixed(1)}s - ${s.end.toFixed(1)}s)`;
+        if (fromUser) {
+          void syncEditedSegmentsToBackend();
+        }
+      },
     });
+
+    await refreshVaultUI();
   }
 
   document.addEventListener("DOMContentLoaded", init);

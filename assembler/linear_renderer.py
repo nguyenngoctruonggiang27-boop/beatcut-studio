@@ -108,10 +108,29 @@ def _validate_linear_spec(spec: TimelineSpec) -> None:
     validate_keep_segments(intervals, spec.video.duration_sec)
 
 
+def _resolve_expected_dims(spec: TimelineSpec, resolution: str) -> tuple[int, int]:
+    is_1080 = resolution in ("1080p", "original")
+    mode = spec.aspect_mode
+    if mode in ("9_16_tiktok", "9_16_blur_bg"):
+        return (1080, 1920) if is_1080 else (720, 1280)
+    if mode in ("16_9_blur", "16_9_crop"):
+        return (1920, 1080) if is_1080 else (1280, 720)
+    sw, sh = int(spec.video.width or 0), int(spec.video.height or 0)
+    if sw <= 0 or sh <= 0:
+        return (0, 0)
+    if resolution == "720p_fast":
+        if sw >= sh and sh > 720:
+            return (max(2, (int(round(sw * 720 / sh)) // 2) * 2), 720)
+        if sh > sw and sw > 720:
+            return (720, max(2, (int(round(sh * 720 / sw)) // 2) * 2))
+    return (max(2, (sw // 2) * 2), max(2, (sh // 2) * 2))
+
+
 def _build_aspect_filter(spec: TimelineSpec, resolution: str, target_fps: int = 60) -> str:
     """Build aspect-preserving video normalization filter (never stretches/distorts)."""
     is_1080 = resolution in ("1080p", "original")
     mode = spec.aspect_mode
+    pan_frac = max(0.0, min(1.0, 0.5 + 0.5 * float(spec.pan_x)))
 
     if mode == "original":
         if resolution == "720p_fast":
@@ -137,15 +156,20 @@ def _build_aspect_filter(spec: TimelineSpec, resolution: str, target_fps: int = 
         return (
             f"[0:v]fps={target_fps},"
             f"scale={w}:{h}:force_original_aspect_ratio=increase:flags=lanczos,"
-            f"crop={w}:{h},setsar=1[vnorm]"
+            f"crop={w}:{h}:x='max(0,min(iw-ow,(iw-ow)*{pan_frac:.3f}))':y='(ih-oh)/2',setsar=1[vnorm]"
         )
 
     w, h = (1080, 1920) if is_1080 else (720, 1280)
+    fg_pan = ""
+    if abs(float(spec.pan_x)) > 0.01:
+        fg_pan = f"crop=w='trunc(iw*0.86/2)*2':h=ih:x='max(0,min(iw-ow,(iw-ow)*{pan_frac:.3f}))':y=0,"
+    blur_sigma = "24:6" if mode == "9_16_blur_bg" else "18:4"
+    dim_eq = ",eq=brightness=-0.08:saturation=0.90" if mode == "9_16_blur_bg" else ""
     return (
         f"[0:v]fps={target_fps},split=2[bg_src][fg_src];"
         f"[bg_src]scale={w}:{h}:force_original_aspect_ratio=increase:flags=fast_bilinear,"
-        f"crop={w}:{h},boxblur=20:5[bg];"
-        f"[fg_src]scale={w}:{h}:force_original_aspect_ratio=decrease:flags=lanczos[fg];"
+        f"crop={w}:{h}:x='max(0,min(iw-ow,(iw-ow)*{pan_frac:.3f}))':y='(ih-oh)/2',boxblur={blur_sigma}{dim_eq}[bg];"
+        f"[fg_src]{fg_pan}scale={w}:{h}:force_original_aspect_ratio=decrease:flags=lanczos[fg];"
         f"[bg][fg]overlay=(W-w)/2:(H-h)/2,setsar=1[vnorm]"
     )
 
@@ -196,9 +220,22 @@ def build_instant_ffmpeg_command(
 
         v_trim_start = max(0.0, st - 0.004)
         v_trim_end = st + exact_dur + 0.05
+        imp_clause = ""
+        if i > 0 and spec.impact_mode != "none":
+            k_imp = max(2, int(round(0.15 * fps_f)))
+            if spec.impact_mode == "soft_flash":
+                imp_clause = f",eq=brightness='0.16*pow(max(0,1-n/{k_imp}),2.5)':enable='lt(n,{k_imp})'"
+            elif spec.impact_mode == "zoom_punch":
+                ew, eh = _resolve_expected_dims(spec, resolution)
+                if ew > 0 and eh > 0:
+                    imp_clause = (
+                        f",scale=w='trunc(iw*(1+0.07*if(lt(n,{k_imp}),pow(1-n/{k_imp},3),0))/2)*2'"
+                        f":h='trunc(ih*(1+0.07*if(lt(n,{k_imp}),pow(1-n/{k_imp},3),0))/2)*2':eval=frame,"
+                        f"crop=w={ew}:h={eh}:x='(iw-ow)/2':y='(ih-oh)/2',setsar=1"
+                    )
         chains.append(
             f"[vs{i}]trim=start={v_trim_start:.6f}:end={v_trim_end:.6f},"
-            f"setpts=PTS-STARTPTS,trim=end_frame={n_frames},setpts=PTS-STARTPTS[vo{i}]"
+            f"setpts=PTS-STARTPTS,trim=end_frame={n_frames},setpts=PTS-STARTPTS{imp_clause}[vo{i}]"
         )
         concat_inputs.append(f"[vo{i}]")
 

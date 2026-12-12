@@ -1,0 +1,155 @@
+"""Tests for PC Dual-Photo Split Blur-Pulse FFmpeg renderer and Tab 1 UX upgrades."""
+
+from __future__ import annotations
+
+import os
+import re
+import subprocess
+import wave
+from pathlib import Path
+
+import numpy as np
+from fastapi.testclient import TestClient
+from PIL import Image
+
+from assembler.color_filters import build_color_filter_chain
+from assembler.dual_photo_renderer import compute_blur_pulse_state, render_dual_photo_mp4
+from assembler.linear_renderer import build_instant_ffmpeg_command
+from bootstrap.ffmpeg_utils import find_ffmpeg, probe_media
+from bootstrap.safe_fs import safe_delete_temp
+from core.models import MediaInfo, TimeInterval
+from detector.banner_cutter import build_instant_clean_timeline
+from server.app import app
+
+
+def _make_wav(path: Path, dur: float = 2.0, sr: int = 44100) -> None:
+    t = np.arange(int(dur * sr)) / sr
+    sig = 0.65 * np.sin(2 * np.pi * 110 * t)
+    pcm = (np.clip(sig, -0.95, 0.95) * 32767).astype(np.int16)
+    stereo = np.column_stack([pcm, pcm]).tobytes()
+    with wave.open(str(path), "wb") as wf:
+        wf.setnchannels(2)
+        wf.setsampwidth(2)
+        wf.setframerate(sr)
+        wf.writeframes(stereo)
+
+
+def test_blur_pulse_state_and_film_vintage_sharp_filter():
+    st0 = compute_blur_pulse_state(0.0, 10.0, [2.0, 4.0], 5.0)
+    assert st0["fadeBlur"] > 0.9
+    assert st0["fadeDark"] > 0.8
+
+    st_pre = compute_blur_pulse_state(4.95, 10.0, [2.0], 5.0)
+    assert st_pre["preDropDip"] > 0.5
+
+    st_drop = compute_blur_pulse_state(5.03, 10.0, [2.0], 5.0)
+    assert st_drop["dropAmount"] > 0.7
+
+    chain = build_color_filter_chain("film_vintage_sharp", 0.85)
+    assert "curves=" in chain
+    assert "eq=" in chain
+
+
+def test_instant_linear_impact_and_blur_bg():
+    vinfo = MediaInfo(
+        path="dummy.mp4", duration_sec=10.0, width=1280, height=720, fps=30.0, has_audio=True, sample_rate=48000
+    )
+    keeps = [TimeInterval(start=0.0, end=3.0, label="clean"), TimeInterval(start=4.0, end=7.0, label="clean")]
+    spec = build_instant_clean_timeline(
+        video_info=vinfo,
+        audio_info=None,
+        keep_segments=keeps,
+        aspect_mode="9_16_blur_bg",
+        impact_mode="zoom_punch",
+        pan_x=0.25,
+        color_filter="film_vintage_sharp",
+        color_intensity=0.85,
+    )
+    args = build_instant_ffmpeg_command(spec, "out.mp4", resolution="720p_fast")
+    fc = args[args.index("-filter_complex") + 1]
+    assert "boxblur=24:6" in fc
+    assert "720:1280" in fc
+    assert "crop=w=720:h=1280" in fc  # zoom_punch applied on segment 1
+
+
+def test_render_dual_photo_mp4_produces_valid_h264_and_aac(tmp_path: Path):
+    top_img = tmp_path / "top.png"
+    bot_img = tmp_path / "bot.png"
+    wav_file = tmp_path / "music.wav"
+    out_mp4 = tmp_path / "dual_out.mp4"
+
+    Image.new("RGB", (400, 400), (200, 80, 90)).save(top_img)
+    Image.new("RGB", (400, 400), (50, 120, 210)).save(bot_img)
+    _make_wav(wav_file, dur=2.2)
+
+    render_dual_photo_mp4(
+        top_image_path=top_img,
+        bottom_image_path=bot_img,
+        audio_path=wav_file,
+        output_path=out_mp4,
+        top_transform={"panX": 0.05, "panY": -0.05, "zoom": 1.1},
+        bottom_transform={"panX": 0.0, "panY": 0.0, "zoom": 1.0},
+        duration_sec=2.0,
+        beat_times=[0.8, 1.4],
+        drop_time=1.0,
+        quality="720p30",
+        color_filter="film_vintage_sharp",
+        color_intensity=0.85,
+        music_volume=1.0,
+    )
+    assert out_mp4.is_file() and out_mp4.stat().st_size > 10_000
+    probe = probe_media(out_mp4)
+    assert probe.width == 720 and probe.height == 1280
+    assert probe.codec_video == "h264"
+    assert probe.has_audio and probe.codec_audio == "aac" and probe.sample_rate > 0
+
+    ffmpeg = find_ffmpeg()
+    vd = subprocess.run([ffmpeg, "-i", str(out_mp4), "-af", "volumedetect", "-f", "null", "-"], capture_output=True, text=True)
+    m = re.search(r"mean_volume:\s*([-\d.]+)\s*dB", vd.stderr)
+    assert m is not None and float(m.group(1)) > -55.0
+
+
+def test_api_dual_photo_export_endpoint(tmp_path: Path):
+    top_img = tmp_path / "top.png"
+    bot_img = tmp_path / "bot.png"
+    wav_file = tmp_path / "music.wav"
+    Image.new("RGB", (320, 320), (180, 90, 110)).save(top_img)
+    Image.new("RGB", (320, 320), (40, 110, 190)).save(bot_img)
+    _make_wav(wav_file, dur=1.8)
+
+    old_env = os.environ.get("BEATCUT_NO_AUTOSHUTDOWN")
+    os.environ["BEATCUT_NO_AUTOSHUTDOWN"] = "1"
+    try:
+        with TestClient(app) as client:
+            r_health = client.get("/api/health")
+            assert r_health.status_code == 200
+
+            with open(top_img, "rb") as f1, open(bot_img, "rb") as f2, open(wav_file, "rb") as fa:
+                resp = client.post(
+                    "/api/dual-photo/export",
+                    files={
+                        "top_image": ("top.png", f1, "image/png"),
+                        "bottom_image": ("bot.png", f2, "image/png"),
+                        "audio_file": ("music.wav", fa, "audio/wav"),
+                    },
+                    data={
+                        "duration_sec": "1.5",
+                        "beat_times": "[0.6, 1.1]",
+                        "drop_time": "0.8",
+                        "quality": "720p30",
+                        "color_filter": "ig_plum_rose_matte",
+                        "color_intensity": "0.85",
+                        "music_volume": "1.0",
+                    },
+                )
+            assert resp.status_code == 200, resp.text
+            payload = resp.json()
+            assert payload["engine"] == "ffmpeg_pc"
+            out_p = Path(payload["output_path"])
+            assert out_p.is_file()
+            safe_delete_temp(out_p)
+    finally:
+        if old_env is None:
+            os.environ.pop("BEATCUT_NO_AUTOSHUTDOWN", None)
+        else:
+            os.environ["BEATCUT_NO_AUTOSHUTDOWN"] = old_env

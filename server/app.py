@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import gc
+import json
 import mimetypes
 import os
 import re
@@ -31,6 +32,7 @@ from assembler.capcut_injector import (
     open_capcut_pc,
 )
 from assembler.color_filters import build_color_filter_chain
+from assembler.dual_photo_renderer import DualQuality, render_dual_photo_mp4
 from assembler.lut_generator import ensure_builtin_luts
 from assembler.preview_renderer import render_preview_mp4
 from assembler.styles import STYLE_PRESETS
@@ -45,6 +47,7 @@ from core.models import (
     ColorFilterId,
     FusionWeights,
     HighlightEvent,
+    ImpactMode,
     MediaInfo,
     MusicScanResult,
     MusicStartMode,
@@ -305,6 +308,8 @@ class InstantAnalyzeReq(BaseModel):
     game_volume: float = Field(default=0.35, ge=0.0, le=2.0)
     music_volume: float = Field(default=1.0, ge=0.0, le=2.0)
     aspect_mode: AspectMode = "original"
+    impact_mode: ImpactMode = "none"
+    pan_x: float = Field(default=0.0, ge=-1.0, le=1.0)
     color_filter: ColorFilterId = "none"
     color_intensity: float = Field(default=0.75, ge=0.0, le=1.0)
     game_audio_offset_ms: int = Field(default=0, ge=-600, le=600)
@@ -317,6 +322,8 @@ class SyncTestReq(BaseModel):
     game_volume: float = Field(default=0.35, ge=0.0, le=2.0)
     music_volume: float = Field(default=1.0, ge=0.0, le=2.0)
     aspect_mode: AspectMode = "original"
+    impact_mode: ImpactMode = "none"
+    pan_x: float = Field(default=0.0, ge=-1.0, le=1.0)
     color_filter: ColorFilterId = "none"
     color_intensity: float = Field(default=0.75, ge=0.0, le=1.0)
 
@@ -345,8 +352,25 @@ class ExportPreviewReq(BaseModel):
     game_volume: float | None = Field(default=None, ge=0.0, le=2.0)
     music_volume: float | None = Field(default=None, ge=0.0, le=2.0)
     aspect_mode: AspectMode | None = None
+    impact_mode: ImpactMode | None = None
+    pan_x: float | None = Field(default=None, ge=-1.0, le=1.0)
     color_filter: ColorFilterId | None = None
     color_intensity: float | None = Field(default=None, ge=0.0, le=1.0)
+
+
+class UpdateSegmentsReq(BaseModel):
+    keep_segments: list[TimeInterval] = Field(min_length=1)
+    project_name: str = "BeatCut_AnNgay"
+    game_volume: float = Field(default=0.35, ge=0.0, le=2.0)
+    music_volume: float = Field(default=1.0, ge=0.0, le=2.0)
+    aspect_mode: AspectMode = "original"
+    impact_mode: ImpactMode = "none"
+    pan_x: float = Field(default=0.0, ge=-1.0, le=1.0)
+    color_filter: ColorFilterId = "none"
+    color_intensity: float = Field(default=0.75, ge=0.0, le=1.0)
+    game_audio_offset_ms: int = Field(default=0, ge=-600, le=600)
+    music_start_mode: MusicStartMode = "hype_drop"
+    music_start_sec: float | None = Field(default=None, ge=0.0)
 
 
 class PreviewFrameReq(BaseModel):
@@ -1026,6 +1050,8 @@ async def api_instant_analyze(req: InstantAnalyzeReq, request: Request) -> dict[
                 game_volume=req.game_volume,
                 music_volume=req.music_volume,
                 aspect_mode=req.aspect_mode,
+                impact_mode=req.impact_mode,
+                pan_x=req.pan_x,
                 color_filter=req.color_filter,
                 color_intensity=req.color_intensity,
                 game_audio_offset_ms=req.game_audio_offset_ms,
@@ -1166,6 +1192,10 @@ async def api_export_preview(req: ExportPreviewReq, request: Request) -> dict[st
         spec.music_volume = req.music_volume
     if req.aspect_mode is not None:
         spec.aspect_mode = req.aspect_mode
+    if req.impact_mode is not None:
+        spec.impact_mode = req.impact_mode
+    if req.pan_x is not None:
+        spec.pan_x = req.pan_x
     if req.color_filter is not None:
         spec.color_filter = req.color_filter
     if req.color_intensity is not None:
@@ -1330,6 +1360,187 @@ async def api_export_sync_test(req: SyncTestReq, request: Request) -> dict[str, 
         "preview_url": f"/api/media/{pid}",
         "download_url": f"/api/media/{pid}?download=1",
         "output_path": str(out_path),
+    }
+
+
+@app.post("/api/instant/update-segments")
+async def api_instant_update_segments(req: UpdateSegmentsReq, request: Request) -> dict[str, Any]:
+    """Rebuild TimelineSpec cleanly from interactively toggled/nudged cut-map segments."""
+    sess = _get_session(request)
+    sid = sess.session_id
+    v_info = sess.video_info if sid != "default" else (sess.video_info or state.video_info)
+    if v_info is None:
+        raise HTTPException(status_code=400, detail="Chưa nạp Video Game.")
+    base_spec = sess.timeline_spec if sid != "default" else (sess.timeline_spec or state.timeline_spec)
+    audio_info = base_spec.audio if base_spec else (sess.audio_info if sid != "default" else state.audio_info)
+    audio_off = (
+        float(req.music_start_sec)
+        if req.music_start_sec is not None
+        else (base_spec.audio_offset_sec if base_spec else 0.0)
+    )
+    try:
+        spec = build_instant_clean_timeline(
+            video_info=v_info,
+            audio_info=audio_info,
+            keep_segments=req.keep_segments,
+            project_name=req.project_name,
+            game_volume=req.game_volume,
+            music_volume=req.music_volume,
+            aspect_mode=req.aspect_mode,
+            impact_mode=req.impact_mode,
+            pan_x=req.pan_x,
+            color_filter=req.color_filter,
+            color_intensity=req.color_intensity,
+            game_audio_offset_ms=req.game_audio_offset_ms,
+            music_start_mode=req.music_start_mode,
+            audio_offset_sec=audio_off,
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    sess.timeline_spec = spec
+    if sid == "default":
+        state.timeline_spec = spec
+    return {"timeline": spec.model_dump()}
+
+
+@app.post("/api/dual-photo/save")
+async def api_dual_photo_save(
+    request: Request,
+    file: UploadFile = File(...),
+) -> dict[str, Any]:
+    """Save WebCodecs-exported 2-Photo MP4 directly onto PC exports/ for instant playback & CapCut access."""
+    sess = _get_session(request)
+    sid = sess.session_id
+    out_dir = sess.exports_dir if sid != "default" else EXPORTS_DIR
+    ensure_dir(out_dir)
+    out_name = f"dual_photo_{uuid.uuid4().hex[:8]}.mp4"
+    out_path = out_dir / out_name
+
+    written = 0
+    try:
+        with open(out_path, "wb") as f:
+            while True:
+                chunk = await file.read(1024 * 1024)
+                if not chunk:
+                    break
+                written += len(chunk)
+                if written > MAX_UPLOAD_BYTES:
+                    raise HTTPException(status_code=413, detail="File xuất quá giới hạn upload.")
+                f.write(chunk)
+    except HTTPException:
+        safe_delete_temp(out_path)
+        raise
+
+    pid = state.register_media(out_path, sid=sid)
+    sess.preview_id = pid
+    sess.preview_path = out_path
+    if sid == "default":
+        state.preview_id = pid
+        state.preview_path = out_path
+    state.add_log(f"Đã lưu MP4 2 Ảnh Giật Mờ (GPU WebCodecs): {out_name}", sid=sid)
+    return {
+        "preview_id": pid,
+        "preview_url": f"/api/media/{pid}",
+        "download_url": f"/api/media/{pid}?download=1",
+        "output_path": str(out_path),
+        "engine": "webcodecs_gpu",
+    }
+
+
+@app.post("/api/dual-photo/export")
+async def api_dual_photo_export(
+    request: Request,
+    top_image: UploadFile = File(...),
+    bottom_image: UploadFile = File(...),
+    audio_file: UploadFile | None = File(None),
+    audio_id: str | None = Form(None),
+    top_transform: str = Form('{"panX":0,"panY":0,"zoom":1}'),
+    bottom_transform: str = Form('{"panX":0,"panY":0,"zoom":1}'),
+    duration_sec: float = Form(15.0),
+    beat_times: str = Form("[]"),
+    drop_time: float = Form(6.0),
+    quality: DualQuality = Form("720p30"),
+    color_filter: ColorFilterId = Form("film_vintage_sharp"),
+    color_intensity: float = Form(0.85),
+    music_volume: float = Form(1.0),
+) -> dict[str, Any]:
+    """FFmpeg PC local fallback/primary renderer for 2 Ảnh Giật Mờ (H.264 yuv420p + AAC stereo)."""
+    sess = _get_session(request)
+    sid = sess.session_id
+    job_dir = (sess.uploads_dir if sid != "default" else UPLOADS_DIR) / f"dual_{uuid.uuid4().hex[:8]}"
+    ensure_dir(job_dir)
+    out_dir = sess.exports_dir if sid != "default" else EXPORTS_DIR
+    ensure_dir(out_dir)
+    out_name = f"dual_photo_{uuid.uuid4().hex[:8]}.mp4"
+    out_path = out_dir / out_name
+
+    try:
+        top_p = job_dir / _safe_filename(top_image.filename or "top.png")
+        bot_p = job_dir / _safe_filename(bottom_image.filename or "bottom.png")
+        with open(top_p, "wb") as f:
+            f.write(await top_image.read())
+        with open(bot_p, "wb") as f:
+            f.write(await bottom_image.read())
+
+        audio_p: Path | None = None
+        if audio_file is not None and (audio_file.filename or ""):
+            raw_aud = job_dir / _safe_filename(audio_file.filename or "music.wav")
+            with open(raw_aud, "wb") as f:
+                f.write(await audio_file.read())
+            audio_p, _, _ = await asyncio.to_thread(
+                _prepare_audio_source, raw_aud, raw_aud.name, cleanup_src_on_extract=True
+            )
+        elif audio_id:
+            audio_p = _resolve_media_path(sess, audio_id)
+
+        top_xf = json.loads(top_transform or "{}")
+        bot_xf = json.loads(bottom_transform or "{}")
+        beats = [float(x) for x in json.loads(beat_times or "[]")]
+
+        state.set_progress("dual_photo", 5.0, "Đang render FFmpeg PC 2 Ảnh Giật Mờ...", sid=sid)
+        state.add_log(f"Xuất 2 Ảnh Giật Mờ bằng FFmpeg PC ({quality}, {duration_sec:.1f}s)...", sid=sid)
+
+        async with state.job_queue.slot(
+            on_wait=lambda pos: state.set_progress("queue", 1.0, f"Đang xếp hàng vị trí #{pos}...", sid=sid)
+        ):
+            await asyncio.to_thread(
+                render_dual_photo_mp4,
+                top_image_path=top_p,
+                bottom_image_path=bot_p,
+                audio_path=audio_p,
+                output_path=out_path,
+                top_transform=top_xf,
+                bottom_transform=bot_xf,
+                duration_sec=float(duration_sec),
+                beat_times=beats,
+                drop_time=float(drop_time),
+                quality=quality,
+                color_filter=color_filter,
+                color_intensity=float(color_intensity),
+                music_volume=float(music_volume),
+                progress_cb=lambda pct, msg: state.set_progress("dual_photo", pct, msg, sid=sid),
+            )
+    except Exception as exc:
+        state.set_progress("error", 0.0, f"Lỗi render 2 Ảnh: {exc}", sid=sid)
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+    finally:
+        safe_delete_temp(job_dir)
+        gc.collect()
+
+    pid = state.register_media(out_path, sid=sid)
+    sess.preview_id = pid
+    sess.preview_path = out_path
+    if sid == "default":
+        state.preview_id = pid
+        state.preview_path = out_path
+    state.add_log(f"Hoàn tất xuất 2 Ảnh Giật Mờ (FFmpeg PC): {out_name}", sid=sid)
+    return {
+        "preview_id": pid,
+        "preview_url": f"/api/media/{pid}",
+        "download_url": f"/api/media/{pid}?download=1",
+        "output_path": str(out_path),
+        "engine": "ffmpeg_pc",
     }
 
 

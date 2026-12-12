@@ -1,0 +1,286 @@
+import { ArrayBufferTarget, Muxer } from "mp4-muxer";
+import {
+  audioBufferToMono,
+  audioBufferToStereoPCM,
+  decodeAudioFromFile,
+  mixStereoAudioPCM,
+} from "./engine/audioEngine";
+import {
+  analyzeBeatsAndDrop,
+  buildTimelineSegments,
+  computeBlurPulseState,
+  computeCutTimestamps,
+  nudgeSegmentEdge,
+  splitKeepAndBad,
+  toggleSegmentKeep,
+} from "./engine/beatChoreographer";
+import { tryNativeWebCodecsAac, type AacEncodeOutput } from "./engine/nativeAac";
+import {
+  MAX_FAVORITE_TRACKS,
+  deleteFavoriteTrack,
+  getFavoriteTrack,
+  listFavoriteTracks,
+  saveFavoriteTrack,
+} from "./engine/storage";
+import type {
+  ColorFilterId,
+  DualPhotoQuality,
+  ExportProgress,
+  ExportResult,
+  PhotoTransform,
+} from "./engine/types";
+import { COLOR_PRESETS } from "./gpu/colorShader";
+import { SplitBlurProcessor } from "./gpu/splitBlurShader";
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+export interface PcDualExportRequest {
+  topImage: ImageBitmap;
+  bottomImage: ImageBitmap;
+  topTransform: PhotoTransform;
+  bottomTransform: PhotoTransform;
+  musicAudio: AudioBuffer | null;
+  musicStartSec: number;
+  musicVolume: number;
+  loopShortMusic: boolean;
+  durationSec: number;
+  beatTimes: number[];
+  dropTime: number;
+  quality: DualPhotoQuality;
+  colorFilter: ColorFilterId;
+  colorIntensity: number;
+  signal?: AbortSignal;
+  onProgress?: (p: ExportProgress) => void;
+}
+
+class WebCodecsUnsupportedError extends Error {
+  code = "WEBCODECS_UNSUPPORTED";
+  constructor(msg: string) {
+    super(msg);
+  }
+}
+
+async function selectPcVideoEncoderConfig(
+  width: number,
+  height: number,
+  fps: number,
+  bitrate: number
+): Promise<{ config: VideoEncoderConfig; codecLabel: string }> {
+  if (typeof VideoEncoder === "undefined") {
+    throw new WebCodecsUnsupportedError("Trình duyệt không hỗ trợ VideoEncoder WebCodecs.");
+  }
+  const codecs = [
+    "avc1.64002a",
+    "avc1.4d002a",
+    "avc1.4d0032",
+    "avc1.640028",
+    "avc1.4d0029",
+    "avc1.42001f",
+  ];
+  for (const hardwareAcceleration of ["prefer-hardware", "no-preference"] as HardwareAcceleration[]) {
+    for (const codec of codecs) {
+      const cfg: VideoEncoderConfig = {
+        codec,
+        width,
+        height,
+        bitrate,
+        framerate: fps,
+        hardwareAcceleration,
+        avc: { format: "avc" },
+      };
+      try {
+        const sup = await VideoEncoder.isConfigSupported(cfg);
+        if (sup.supported) {
+          return { config: sup.config || cfg, codecLabel: `${codec} (${hardwareAcceleration})` };
+        }
+      } catch {
+        continue;
+      }
+    }
+  }
+  throw new WebCodecsUnsupportedError("WebCodecs VideoEncoder không hỗ trợ H.264 trên GPU này.");
+}
+
+async function exportDualPhotoWebCodecs(opts: PcDualExportRequest): Promise<ExportResult> {
+  const { signal, onProgress } = opts;
+  const wallStart = performance.now();
+  const is1080 = opts.quality === "1080p60";
+  const outW = is1080 ? 1080 : 720;
+  const outH = is1080 ? 1920 : 1280;
+  const targetFps = is1080 ? 60 : 30;
+  const bitrate = is1080 ? 9_500_000 : 4_500_000;
+  const frameStepUs = Math.round(1_000_000 / targetFps);
+  const durationSec = Math.min(30, Math.max(1.0, opts.durationSec));
+  const totalFrames = Math.max(targetFps, Math.round(durationSec * targetFps));
+
+  const { config: vEncConfig, codecLabel } = await selectPcVideoEncoderConfig(outW, outH, targetFps, bitrate);
+
+  let aacOut: AacEncodeOutput | null = null;
+  if (opts.musicAudio && opts.musicVolume > 0.001) {
+    onProgress?.({ percent: 4, speedX: 0, message: "Đang trộn nhạc & kiểm tra AudioEncoder..." });
+    const musicPCM = audioBufferToStereoPCM(opts.musicAudio);
+    const mixed = mixStereoAudioPCM({
+      keepSegments: [{ start: 0, end: durationSec, label: "clean" }],
+      gamePCM: null,
+      musicPCM,
+      musicStartSec: opts.musicStartSec,
+      gameVolume: 0,
+      musicVolume: opts.musicVolume,
+      gameAudioOffsetMs: 0,
+      loopShortMusic: opts.loopShortMusic,
+      targetSampleRate: 48000,
+    });
+    if (mixed && mixed.left.length > 0) {
+      try {
+        aacOut = await tryNativeWebCodecsAac(mixed, signal);
+      } catch (err) {
+        if (signal?.aborted) throw err;
+        throw new WebCodecsUnsupportedError(
+          `AudioEncoder WebCodecs không khả dụng (${(err as Error).message})`
+        );
+      }
+    }
+  }
+
+  if (signal?.aborted) throw new Error("Đã hủy xuất video.");
+
+  const muxer = new Muxer({
+    target: new ArrayBufferTarget(),
+    video: { codec: "avc", width: outW, height: outH, frameRate: targetFps },
+    audio: aacOut
+      ? {
+          codec: "aac",
+          numberOfChannels: aacOut.numberOfChannels,
+          sampleRate: aacOut.sampleRate,
+        }
+      : undefined,
+    fastStart: "in-memory",
+    firstTimestampBehavior: "offset",
+  });
+
+  const canvas =
+    typeof OffscreenCanvas !== "undefined"
+      ? new OffscreenCanvas(outW, outH)
+      : Object.assign(document.createElement("canvas"), { width: outW, height: outH });
+  const gpu = new SplitBlurProcessor(canvas);
+  gpu.resize(outW, outH);
+  gpu.setTopImage(opts.topImage, opts.topImage.width, opts.topImage.height);
+  gpu.setBottomImage(opts.bottomImage, opts.bottomImage.width, opts.bottomImage.height);
+
+  let encError: Error | null = null;
+  const videoEncoder = new VideoEncoder({
+    output(chunk, meta) {
+      muxer.addVideoChunk(chunk, meta);
+    },
+    error(err) {
+      encError = new WebCodecsUnsupportedError(`VideoEncoder lỗi: ${err.message}`);
+    },
+  });
+  videoEncoder.configure(vEncConfig);
+
+  try {
+    for (let f = 0; f < totalFrames; f++) {
+      if (signal?.aborted) throw new Error("Đã hủy xuất video.");
+      if (encError) throw encError;
+      while (videoEncoder.encodeQueueSize > 4) {
+        if (signal?.aborted) throw new Error("Đã hủy xuất video.");
+        if (encError) throw encError;
+        await sleep(5);
+      }
+      const tSec = f / targetFps;
+      const frameState = computeBlurPulseState(tSec, durationSec, opts.beatTimes, opts.dropTime);
+      gpu.renderFrame({
+        topTransform: opts.topTransform,
+        bottomTransform: opts.bottomTransform,
+        frameState,
+        preset: opts.colorFilter,
+        intensity: opts.colorIntensity,
+      });
+
+      const outFrame = new VideoFrame(canvas, {
+        timestamp: Math.round(tSec * 1_000_000),
+        duration: frameStepUs,
+      });
+      try {
+        videoEncoder.encode(outFrame, { keyFrame: f % (targetFps * 2) === 0 });
+      } finally {
+        outFrame.close();
+      }
+
+      if (onProgress && f % 12 === 0) {
+        const pct = 8 + Math.min(82, ((f + 1) / totalFrames) * 82);
+        const elapsed = Math.max(0.05, (performance.now() - wallStart) / 1000);
+        onProgress({
+          percent: pct,
+          speedX: Number((tSec / elapsed).toFixed(2)),
+          message: `Đang render WebGL2 + WebCodecs (${pct.toFixed(0)}%)...`,
+        });
+      }
+    }
+
+    await videoEncoder.flush();
+    if (encError) throw encError;
+
+    if (aacOut && aacOut.packets.length > 0) {
+      const firstMeta: EncodedAudioChunkMetadata = {
+        decoderConfig: {
+          codec: "mp4a.40.2",
+          sampleRate: aacOut.sampleRate,
+          numberOfChannels: aacOut.numberOfChannels,
+          description: aacOut.description,
+        },
+      };
+      for (let i = 0; i < aacOut.packets.length; i++) {
+        const pkt = aacOut.packets[i];
+        muxer.addAudioChunkRaw(
+          pkt.data,
+          "key",
+          pkt.timestampUs,
+          pkt.durationUs,
+          i === 0 ? firstMeta : undefined
+        );
+      }
+    }
+
+    muxer.finalize();
+    const { buffer } = muxer.target;
+    const blob = new Blob([buffer], { type: "video/mp4" });
+    onProgress?.({ percent: 96, speedX: 0, message: "Đang lưu file MP4 vào thư mục PC..." });
+    return {
+      blob,
+      durationSec,
+      width: outW,
+      height: outH,
+      fps: targetFps,
+      videoCodec: codecLabel,
+      audioCodec: aacOut ? "aac" : "none",
+      audioEngineLabel: aacOut ? aacOut.engineLabel : "Không có tiếng",
+      audioPacketCount: aacOut ? aacOut.packets.length : 0,
+    };
+  } finally {
+    if (videoEncoder.state !== "closed") videoEncoder.close();
+    gpu.dispose();
+  }
+}
+
+export {
+  COLOR_PRESETS,
+  MAX_FAVORITE_TRACKS,
+  SplitBlurProcessor,
+  analyzeBeatsAndDrop,
+  audioBufferToMono,
+  buildTimelineSegments,
+  computeBlurPulseState,
+  computeCutTimestamps,
+  decodeAudioFromFile,
+  deleteFavoriteTrack,
+  exportDualPhotoWebCodecs,
+  getFavoriteTrack,
+  listFavoriteTracks,
+  nudgeSegmentEdge,
+  saveFavoriteTrack,
+  splitKeepAndBad,
+  toggleSegmentKeep,
+};

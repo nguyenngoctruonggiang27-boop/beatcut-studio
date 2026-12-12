@@ -10,6 +10,7 @@ from core.models import ColorFilterId
 COLOR_FILTER_PRESETS: dict[ColorFilterId, dict[str, str]] = {
     "none": {"id": "none", "label": "Gốc (Không lọc)"},
     "ig_plum_rose_matte": {"id": "ig_plum_rose_matte", "label": "IG Hồng Mận Mờ (Chuẩn mẫu)"},
+    "film_vintage_sharp": {"id": "film_vintage_sharp", "label": "Film Vintage Sắc Nét (Chuẩn mẫu)"},
     "ig_dark_pink": {"id": "ig_dark_pink", "label": "IG Hồng Tối (Hot TikTok)"},
     "ig_moody_rose": {"id": "ig_moody_rose", "label": "IG Hồng Tối Đậm (Moody Rose)"},
     "dark_moody": {"id": "dark_moody", "label": "Tối Điện Ảnh (Dark Moody)"},
@@ -44,6 +45,28 @@ def build_color_filter_chain(preset: ColorFilterId, intensity: float = 0.75) -> 
             "[ig_glow]format=gbrp[ig_glow_rgb];"
             f"[ig_ref_rgb][ig_glow_rgb]blend=all_mode=screen:all_opacity={haze_opacity:.3f},"
             "vignette=PI/6,format=yuv420p"
+        )
+
+    if preset == "film_vintage_sharp":
+        contrast = 1.0 + 0.16 * a
+        sat = 1.0 + 0.06 * a
+        r_lo = 0.030 * a
+        r_mid = 0.5 + 0.025 * a
+        r_hi = 1.0 - 0.015 * a
+        g_lo = 0.022 * a
+        g_mid = 0.5 + 0.002 * a
+        g_hi = 1.0 - 0.038 * a
+        b_lo = 0.028 * a
+        b_mid = 0.5 - 0.032 * a
+        b_hi = 1.0 - 0.085 * a
+        sharp = 0.55 * a
+        return (
+            f"eq=contrast={contrast:.3f}:saturation={sat:.3f},"
+            f"curves=r='0/{r_lo:.3f} 0.5/{r_mid:.3f} 1/{r_hi:.3f}':"
+            f"g='0/{g_lo:.3f} 0.5/{g_mid:.3f} 1/{g_hi:.3f}':"
+            f"b='0/{b_lo:.3f} 0.5/{b_mid:.3f} 1/{b_hi:.3f}',"
+            f"unsharp=5:5:{sharp:.3f}:5:5:0.0,"
+            f"vignette=angle={0.22 * a:.3f}"
         )
 
     if preset == "ig_dark_pink":

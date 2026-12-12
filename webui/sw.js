@@ -1,9 +1,10 @@
-/* BeatCut Studio Service Worker: cache ONLY static UI shell, NEVER cache /api/ or media */
-const CACHE_NAME = "beatcut-pwa-v2";
+/* BeatCut Studio Service Worker: cache ONLY static shell, network-first no-store for instant PC updates */
+const CACHE_NAME = "beatcut-pwa-v3";
 const STATIC_ASSETS = [
   "/",
   "/manifest.json",
   "/static/styles.css",
+  "/static/static/dual_hw_bridge.js",
   "/static/app.js",
   "/static/timeline.js",
   "/static/static/icon-192.png",
@@ -36,7 +37,7 @@ self.addEventListener("fetch", (event) => {
     return;
   }
   event.respondWith(
-    fetch(event.request)
+    fetch(event.request, { cache: "no-store" })
       .then((res) => {
         if (res.ok && url.origin === self.location.origin) {
           const clone = res.clone();
