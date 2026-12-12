@@ -590,6 +590,32 @@ html, body {
   transition: opacity 0.15s ease;
 }
 
+.frame-preview-box {
+  position: absolute;
+  inset: 10px;
+  z-index: 12;
+  background: #0a0c10;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+}
+
+.frame-preview-box img {
+  max-width: 100%;
+  max-height: 100%;
+  object-fit: contain;
+}
+
+.frame-preview-close {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  z-index: 2;
+}
+
 .roi-canvas {
   position: absolute;
   cursor: crosshair;

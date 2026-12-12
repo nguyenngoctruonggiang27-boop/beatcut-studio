@@ -30,9 +30,11 @@ from assembler.capcut_injector import (
     inject_capcut_draft,
     open_capcut_pc,
 )
+from assembler.color_filters import build_color_filter_chain
+from assembler.lut_generator import ensure_builtin_luts
 from assembler.preview_renderer import render_preview_mp4
 from assembler.styles import STYLE_PRESETS
-from bootstrap.ffmpeg_utils import ProcessRegistry, ProbeResult, probe_media, run_ffmpeg
+from bootstrap.ffmpeg_utils import ProcessRegistry, ProbeResult, find_ffmpeg, probe_media, run_ffmpeg
 from bootstrap.safe_fs import PROJECT_ROOT, ensure_dir, safe_delete_temp
 from bootstrap.shortcut import create_desktop_shortcut
 from beat_engine.analyzer import analyze_beats, extract_audio_to_wav
@@ -236,6 +238,7 @@ async def lifespan(_app: FastAPI):
     ensure_dir(UPLOADS_DIR)
     ensure_dir(EXPORTS_DIR)
     ensure_dir(DEFAULT_DROP_ZONE)
+    ensure_builtin_luts()
     state.add_log("BeatCut Studio Backend đã khởi động sẵn sàng.")
     hb_task = asyncio.create_task(_heartbeat_watchdog())
     tel_task = asyncio.create_task(_telemetry_broadcaster())
@@ -344,6 +347,13 @@ class ExportPreviewReq(BaseModel):
     aspect_mode: AspectMode | None = None
     color_filter: ColorFilterId | None = None
     color_intensity: float | None = Field(default=None, ge=0.0, le=1.0)
+
+
+class PreviewFrameReq(BaseModel):
+    video_id: str
+    timestamp_sec: float = Field(default=0.0, ge=0.0)
+    color_filter: ColorFilterId = "ig_plum_rose_matte"
+    color_intensity: float = Field(default=0.85, ge=0.0, le=1.0)
 
 
 class ExportCapCutReq(BaseModel):
@@ -1197,6 +1207,56 @@ async def api_export_preview(req: ExportPreviewReq, request: Request) -> dict[st
         "download_url": f"/api/media/{pid}?download=1",
         "output_path": str(out_path),
     }
+
+
+def _render_single_preview_frame_jpeg(
+    video_path: Path,
+    timestamp_sec: float,
+    color_filter: ColorFilterId,
+    color_intensity: float,
+) -> bytes:
+    """Render 1 graded JPEG frame via FFmpeg stdout pipe (low RAM, zero temp files)."""
+    import subprocess
+
+    ffmpeg_bin = find_ffmpeg()
+    chain = build_color_filter_chain(color_filter, color_intensity)
+    cmd = [ffmpeg_bin, "-hide_banner", "-nostdin", "-ss", f"{max(0.0, timestamp_sec):.3f}", "-i", str(video_path)]
+    if chain:
+        cmd.extend([
+            "-filter_complex",
+            f"[0:v]scale='min(960,iw)':-2:flags=fast_bilinear[v0];[v0]{chain}[vout]",
+            "-map",
+            "[vout]",
+        ])
+    else:
+        cmd.extend(["-vf", "scale='min(960,iw)':-2:flags=fast_bilinear"])
+    cmd.extend(["-frames:v", "1", "-q:v", "3", "-f", "image2pipe", "-vcodec", "mjpeg", "pipe:1"])
+
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if os.name == "nt" else 0
+    res = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, creationflags=flags, timeout=25)
+    if res.returncode != 0 or not res.stdout:
+        err = res.stderr.decode("utf-8", errors="replace").splitlines()[-5:]
+        raise RuntimeError("Không trích được khung hình xem màu: " + " | ".join(err))
+    return res.stdout
+
+
+@app.post("/api/preview-frame")
+async def api_preview_frame(req: PreviewFrameReq, request: Request) -> Response:
+    sess = _get_session(request)
+    path = _resolve_media_path(sess, req.video_id)
+    if path is None or not path.is_file():
+        raise HTTPException(status_code=404, detail="Không tìm thấy Video Game để xem màu thật.")
+    try:
+        jpeg_bytes = await asyncio.to_thread(
+            _render_single_preview_frame_jpeg,
+            path,
+            req.timestamp_sec,
+            req.color_filter,
+            req.color_intensity,
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+    return Response(content=jpeg_bytes, media_type="image/jpeg", headers={"Cache-Control": "no-store"})
 
 
 @app.post("/api/export/sync-test")

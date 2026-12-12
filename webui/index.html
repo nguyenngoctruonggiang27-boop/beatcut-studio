@@ -97,6 +97,7 @@
           <label class="field-label" for="color-filter">Bộ lọc màu (Filter CC)</label>
           <select id="color-filter" class="input-select">
             <option value="none" selected>Gốc (Không lọc)</option>
+            <option value="ig_plum_rose_matte">IG Hồng Mận Mờ (Chuẩn mẫu)</option>
             <option value="ig_dark_pink">IG Hồng Tối (Hot TikTok)</option>
             <option value="ig_moody_rose">IG Hồng Tối Đậm (Moody Rose)</option>
             <option value="dark_moody">Tối Điện Ảnh (Dark Moody)</option>
@@ -107,6 +108,9 @@
               <span>Độ đậm bộ lọc</span>
               <input type="range" id="color-intensity" min="0" max="100" value="75" />
               <span id="color-intensity-val">75%</span>
+            </div>
+            <div class="offset-presets">
+              <button class="btn btn-ghost btn-xs" type="button" id="btn-preview-frame" title="Render nhanh 1 khung hình bằng 3D LUT thật">Xem màu thật (1 khung hình)</button>
             </div>
           </div>
 
@@ -186,6 +190,10 @@
         <div class="video-viewport" id="video-viewport">
           <video id="preview-video" controls playsinline webkit-playsinline preload="metadata"></video>
           <div id="color-preview-overlay" class="color-preview-overlay"></div>
+          <div id="frame-preview-box" class="frame-preview-box hidden">
+            <img id="frame-preview-img" alt="Xem màu thật 3D LUT" />
+            <button class="btn btn-secondary btn-xs frame-preview-close" id="btn-close-frame-preview" type="button">Đóng xem màu thật</button>
+          </div>
           <div class="empty-stage" id="empty-stage">
             <div class="empty-icon">&#127916;</div>
             <div>Chọn Video Game rồi bấm &ldquo;Xử lý Video&rdquo; để cắt sạch banner 1.0x</div>

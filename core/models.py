@@ -16,7 +16,13 @@ StylePresetId = Literal[
 ]
 AspectMode = Literal["original", "16_9_blur", "16_9_crop", "9_16_tiktok"]
 MusicStartMode = Literal["hype_drop", "skip_silence", "manual"]
-ColorFilterId = Literal["none", "ig_dark_pink", "ig_moody_rose", "dark_moody"]
+ColorFilterId = Literal[
+    "none",
+    "ig_plum_rose_matte",
+    "ig_dark_pink",
+    "ig_moody_rose",
+    "dark_moody",
+]
 BeatKind = Literal["MEGA_DROP", "MAIN_BEAT", "SUB_BEAT"]
 HighlightSourceKind = Literal["roi", "audio", "fusion", "action_spike", "manual"]
 

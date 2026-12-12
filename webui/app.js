@@ -32,6 +32,7 @@
     activeTab: "source",
     ws: null,
     deferredPrompt: null,
+    framePreviewUrl: null,
   };
 
   const $ = (id) => document.getElementById(id);
@@ -136,7 +137,14 @@
       return;
     }
 
-    if (preset === "ig_dark_pink") {
+    if (preset === "ig_plum_rose_matte") {
+      const bright = 1 - 0.04 * a;
+      const contrast = 1 - 0.08 * a;
+      const sat = 1 - 0.22 * a;
+      video.style.filter = `brightness(${bright.toFixed(3)}) contrast(${contrast.toFixed(3)}) saturate(${sat.toFixed(3)}) sepia(${(0.14 * a).toFixed(3)}) hue-rotate(${(-12 * a).toFixed(1)}deg)`;
+      overlay.style.background = `radial-gradient(circle, rgba(212, 130, 168, ${(0.18 * a).toFixed(3)}) 32%, rgba(34, 18, 31, ${(0.45 * a).toFixed(3)}) 100%)`;
+      overlay.style.opacity = "1";
+    } else if (preset === "ig_dark_pink") {
       const bright = 1 - 0.09 * a;
       const contrast = 1 + 0.14 * a;
       const sat = 1 - 0.10 * a;
@@ -613,7 +621,64 @@
         if (sid === "color-intensity") applyLiveColorPreview();
       });
     });
-    $("color-filter").addEventListener("change", applyLiveColorPreview);
+    $("color-filter").addEventListener("change", () => {
+      if ($("color-filter").value === "ig_plum_rose_matte") {
+        $("color-intensity").value = "85";
+        $("color-intensity-val").textContent = "85%";
+      }
+      applyLiveColorPreview();
+    });
+
+    const hideFramePreview = () => {
+      const box = $("frame-preview-box");
+      if (box) box.classList.add("hidden");
+    };
+    if ($("btn-close-frame-preview")) {
+      $("btn-close-frame-preview").addEventListener("click", hideFramePreview);
+    }
+    $("preview-video").addEventListener("play", hideFramePreview);
+
+    if ($("btn-preview-frame")) {
+      $("btn-preview-frame").addEventListener("click", async () => {
+        if (!appState.videoId) {
+          showToast("Hãy nạp Video Game trước khi xem màu thật!", true);
+          return;
+        }
+        const btn = $("btn-preview-frame");
+        btn.disabled = true;
+        btn.textContent = "Đang trích LUT...";
+        try {
+          const video = $("preview-video");
+          const res = await fetch("/api/preview-frame", {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              "X-Session-ID": appState.sessionId,
+            },
+            body: JSON.stringify({
+              video_id: appState.videoId,
+              timestamp_sec: Number(video.currentTime || 0),
+              color_filter: $("color-filter").value || "ig_plum_rose_matte",
+              color_intensity: Number($("color-intensity").value) / 100,
+            }),
+          });
+          if (!res.ok) {
+            const errJson = await res.json().catch(() => ({}));
+            throw new Error(errJson.detail || `Lỗi HTTP ${res.status}`);
+          }
+          const blob = await res.blob();
+          if (appState.framePreviewUrl) URL.revokeObjectURL(appState.framePreviewUrl);
+          appState.framePreviewUrl = URL.createObjectURL(blob);
+          $("frame-preview-img").src = appState.framePreviewUrl;
+          $("frame-preview-box").classList.remove("hidden");
+        } catch (err) {
+          showToast(err.message, true);
+        } finally {
+          btn.disabled = false;
+          btn.textContent = "Xem màu thật (1 khung hình)";
+        }
+      });
+    }
 
     const setOffsetMs = (val) => {
       const n = Math.max(-600, Math.min(600, Number(val) || 0));

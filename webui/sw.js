@@ -1,5 +1,5 @@
 /* BeatCut Studio Service Worker: cache ONLY static UI shell, NEVER cache /api/ or media */
-const CACHE_NAME = "beatcut-pwa-v1";
+const CACHE_NAME = "beatcut-pwa-v2";
 const STATIC_ASSETS = [
   "/",
   "/manifest.json",

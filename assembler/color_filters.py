@@ -1,15 +1,27 @@
-"""CPU-light FFmpeg Color Grading presets ('IG Hồng Tối' / Moody Rose / Dark Moody)."""
+"""CPU-light FFmpeg Color Grading presets (3D LUT + IG Hồng Tối / Moody Rose / Dark Moody)."""
 
 from __future__ import annotations
 
+from pathlib import Path
+
+from assembler.lut_generator import get_lut_cube_path
 from core.models import ColorFilterId
 
 COLOR_FILTER_PRESETS: dict[ColorFilterId, dict[str, str]] = {
     "none": {"id": "none", "label": "Gốc (Không lọc)"},
+    "ig_plum_rose_matte": {"id": "ig_plum_rose_matte", "label": "IG Hồng Mận Mờ (Chuẩn mẫu)"},
     "ig_dark_pink": {"id": "ig_dark_pink", "label": "IG Hồng Tối (Hot TikTok)"},
     "ig_moody_rose": {"id": "ig_moody_rose", "label": "IG Hồng Tối Đậm (Moody Rose)"},
     "dark_moody": {"id": "dark_moody", "label": "Tối Điện Ảnh (Dark Moody)"},
 }
+
+
+def _escape_ffmpeg_filter_path(path: Path) -> str:
+    """Escape path for FFmpeg filter option (handles Windows drive colons and backslashes)."""
+    s = path.resolve().as_posix()
+    s = s.replace(":", r"\:")
+    s = s.replace("'", r"\'")
+    return s
 
 
 def build_color_filter_chain(preset: ColorFilterId, intensity: float = 0.75) -> str:
@@ -17,6 +29,22 @@ def build_color_filter_chain(preset: ColorFilterId, intensity: float = 0.75) -> 
     a = max(0.0, min(1.0, float(intensity)))
     if preset == "none" or a <= 0.01:
         return ""
+
+    if preset == "ig_plum_rose_matte":
+        cube_path = get_lut_cube_path("ig_plum_rose_matte", intensity=a)
+        lut_esc = _escape_ffmpeg_filter_path(cube_path)
+        haze_opacity = max(0.01, round(0.10 * a, 3))
+        return (
+            f"format=gbrp,lut3d=file='{lut_esc}':interp=trilinear,"
+            "split=2[ig_base][ig_tmp];"
+            "[ig_tmp]scale=max(16\\,trunc(iw/4/2)*2):max(16\\,trunc(ih/4/2)*2):flags=fast_bilinear,"
+            "gblur=sigma=6,format=gbrp[ig_blur];"
+            "[ig_blur][ig_base]scale2ref=flags=fast_bilinear[ig_glow][ig_ref];"
+            "[ig_ref]format=gbrp[ig_ref_rgb];"
+            "[ig_glow]format=gbrp[ig_glow_rgb];"
+            f"[ig_ref_rgb][ig_glow_rgb]blend=all_mode=screen:all_opacity={haze_opacity:.3f},"
+            "vignette=PI/6,format=yuv420p"
+        )
 
     if preset == "ig_dark_pink":
         bright = -0.045 * a
