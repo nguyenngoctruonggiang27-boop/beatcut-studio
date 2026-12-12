@@ -38,101 +38,228 @@
       <div class="status-pill" id="gpu-badge">Đang kiểm tra GPU...</div>
     </header>
 
+    <nav class="mode-switcher" aria-label="Chế độ tạo video">
+      <button id="mode-tab-highlight" class="mode-tab active" type="button">Highlight Video</button>
+      <button id="mode-tab-dual" class="mode-tab" type="button">2 Ảnh Giật Mờ</button>
+    </nav>
+
     <main class="workspace">
       <aside class="controls-col">
-        <!-- Step 1 -->
-        <section class="card">
-          <h2 class="card-title">1. Chọn Video &amp; Nhạc</h2>
-          <div class="dropzone" id="video-dropzone">
-            <input type="file" id="video-input" accept="video/mp4,video/quicktime,.mp4,.mov,.m4v" hidden />
-            <div class="dz-main" id="video-label">Chạm để chọn Video Game (.mp4 / .mov)</div>
-            <div class="dz-sub" id="video-meta">Giải mã trực tiếp không upload lên mạng</div>
-          </div>
-
-          <div class="dropzone" id="audio-dropzone">
-            <input type="file" id="audio-input" accept="audio/*,.mp3,.wav,.m4a,.mp4,.mov" hidden />
-            <div class="dz-main" id="audio-label">Chạm chọn Nhạc nền (Tuỳ chọn)</div>
-            <div class="dz-sub" id="audio-meta">MP3 / WAV / M4A hoặc tách nhạc từ Video</div>
-          </div>
-        </section>
-
-        <!-- Step 2 -->
-        <section class="card">
-          <h2 class="card-title">2. Cắt Banner &amp; Tùy chỉnh GPU</h2>
-
-          <button id="btn-scan-banners" class="btn btn-primary btn-full" type="button">Quét Cắt Banner 1.0x (GPU)</button>
-
-          <div class="field-grid">
-            <div>
-              <label class="field-label" for="aspect-mode">Khung hình</label>
-              <select id="aspect-mode" class="input-select">
-                <option value="original" selected>Tỉ lệ gốc</option>
-                <option value="9_16_tiktok">9:16 Dọc TikTok</option>
-              </select>
+        <!-- ==================== TAB 1: HIGHLIGHT VIDEO ==================== -->
+        <div id="panel-highlight" class="panel-stack">
+          <section class="card">
+            <h2 class="card-title">1. Chọn Video &amp; Nhạc</h2>
+            <div class="dropzone" id="video-dropzone">
+              <input type="file" id="video-input" accept="video/mp4,video/quicktime,.mp4,.mov,.m4v" hidden />
+              <div class="dz-main" id="video-label">Chạm để chọn Video Game (.mp4 / .mov)</div>
+              <div class="dz-sub" id="video-meta">Giải mã trực tiếp không upload lên mạng</div>
             </div>
-            <div>
-              <label class="field-label" for="quality-preset">Chất lượng xuất</label>
-              <select id="quality-preset" class="input-select">
-                <option value="720p_fast" selected>720p Nhanh</option>
-                <option value="1080p_original">1080p / Gốc</option>
-              </select>
+
+            <div class="dropzone" id="audio-dropzone">
+              <input type="file" id="audio-input" accept="audio/*,.mp3,.wav,.m4a,.mp4,.mov" hidden />
+              <div class="dz-main" id="audio-label">Chạm chọn Nhạc nền (Tuỳ chọn)</div>
+              <div class="dz-sub" id="audio-meta">MP3 / WAV / M4A hoặc tách nhạc từ Video</div>
             </div>
-          </div>
 
-          <label class="field-label" for="color-filter">Bộ lọc màu WebGL2</label>
-          <select id="color-filter" class="input-select"></select>
-
-          <div id="custom-lut-row" class="lut-row hidden">
-            <input type="file" id="lut-input" accept=".cube" hidden />
-            <button id="btn-pick-lut" class="btn btn-ghost btn-xs" type="button">Chọn file .cube 3D LUT</button>
-            <span id="lut-filename" class="dz-sub">Chưa chọn .cube</span>
-          </div>
-
-          <div class="slider-row">
-            <span>Độ đậm màu</span>
-            <input type="range" id="color-intensity" min="0" max="100" value="85" />
-            <span id="color-intensity-val">85%</span>
-          </div>
-
-          <div class="slider-row">
-            <span>Tiếng Game</span>
-            <input type="range" id="vol-game" min="0" max="150" value="35" />
-            <span id="vol-game-val">35%</span>
-          </div>
-
-          <div class="slider-row">
-            <span>Bù trễ tiếng</span>
-            <input type="range" id="game-offset-ms" min="-600" max="600" step="25" value="0" />
-            <span id="game-offset-ms-val">0ms</span>
-          </div>
-          <div class="chip-row">
-            <button class="btn btn-ghost btn-xs offset-chip active" data-offset="0" type="button">0ms</button>
-            <button class="btn btn-ghost btn-xs offset-chip" data-offset="-350" type="button">-350ms</button>
-            <button id="btn-auto-sync" class="btn btn-secondary btn-xs" type="button">Auto-Sync</button>
-            <button id="btn-sync-5s" class="btn btn-warning btn-xs" type="button">Thử Sync 5s</button>
-          </div>
-
-          <div class="slider-row">
-            <span>Âm lượng Nhạc</span>
-            <input type="range" id="vol-music" min="0" max="150" value="100" />
-            <span id="vol-music-val">100%</span>
-          </div>
-
-          <label class="toggle-row" for="loop-short-music">
-            <input type="checkbox" id="loop-short-music" checked />
-            <span>Lặp nhạc nếu nhạc ngắn hơn clip</span>
-          </label>
-
-          <div id="music-box" class="music-box hidden">
-            <canvas id="music-canvas" width="320" height="44"></canvas>
-            <div class="music-meta">
-              <span id="music-start-text">Vào đoạn sung: 0.0s</span>
-              <button id="btn-preview-music" class="btn btn-ghost btn-xs" type="button">Nghe thử 5s</button>
+            <div class="vault-bar">
+              <div class="vault-head">
+                <span class="dz-sub">Kho nhạc tủ (Offline tối đa 5 bài)</span>
+                <button id="btn-save-vault" class="btn btn-ghost btn-xs hidden" type="button">+ Lưu vào Kho</button>
+              </div>
+              <div id="music-vault-list" class="vault-list"></div>
             </div>
-          </div>
-        </section>
+          </section>
 
-        <!-- Step 3: Progress -->
+          <section class="card">
+            <h2 class="card-title">2. Cắt Banner &amp; Tùy chỉnh GPU</h2>
+
+            <button id="btn-scan-banners" class="btn btn-primary btn-full" type="button">Quét Cắt Banner 1.0x (GPU)</button>
+
+            <div class="field-grid">
+              <div>
+                <label class="field-label" for="aspect-mode">Khung hình</label>
+                <select id="aspect-mode" class="input-select">
+                  <option value="original" selected>Tỉ lệ gốc</option>
+                  <option value="9_16_tiktok">9:16 Dọc TikTok</option>
+                  <option value="9_16_blur_bg">9:16 Nền mờ (Blur)</option>
+                </select>
+              </div>
+              <div>
+                <label class="field-label" for="quality-preset">Chất lượng xuất</label>
+                <select id="quality-preset" class="input-select">
+                  <option value="720p_fast" selected>720p Nhanh</option>
+                  <option value="1080p_original">1080p / Gốc</option>
+                </select>
+              </div>
+            </div>
+
+            <div id="pan-x-row" class="slider-row hidden">
+              <span>Dịch tâm ngang</span>
+              <input type="range" id="pan-x" min="-100" max="100" value="0" />
+              <span id="pan-x-val">0%</span>
+            </div>
+
+            <div class="field-grid">
+              <div>
+                <label class="field-label" for="impact-mode">Hiệu ứng điểm cắt</label>
+                <select id="impact-mode" class="input-select">
+                  <option value="none" selected>Tắt</option>
+                  <option value="zoom_punch">Zoom nhẹ (Out-Cubic)</option>
+                  <option value="soft_flash">Flash mỏng (&le;18%)</option>
+                </select>
+              </div>
+              <div>
+                <label class="field-label" for="color-filter">Bộ lọc màu WebGL2</label>
+                <select id="color-filter" class="input-select"></select>
+              </div>
+            </div>
+
+            <label class="toggle-row" for="toggle-safezone">
+              <input type="checkbox" id="toggle-safezone" />
+              <span>Hiện Lưới an toàn TikTok (chỉ khi xem trước)</span>
+            </label>
+
+            <div id="custom-lut-row" class="lut-row hidden">
+              <input type="file" id="lut-input" accept=".cube" hidden />
+              <button id="btn-pick-lut" class="btn btn-ghost btn-xs" type="button">Chọn file .cube 3D LUT</button>
+              <span id="lut-filename" class="dz-sub">Chưa chọn .cube</span>
+            </div>
+
+            <div class="slider-row">
+              <span>Độ đậm màu</span>
+              <input type="range" id="color-intensity" min="0" max="100" value="85" />
+              <span id="color-intensity-val">85%</span>
+            </div>
+
+            <div class="slider-row">
+              <span>Tiếng Game</span>
+              <input type="range" id="vol-game" min="0" max="150" value="35" />
+              <span id="vol-game-val">35%</span>
+            </div>
+
+            <div class="slider-row">
+              <span>Bù trễ tiếng</span>
+              <input type="range" id="game-offset-ms" min="-600" max="600" step="25" value="0" />
+              <span id="game-offset-ms-val">0ms</span>
+            </div>
+            <div class="chip-row">
+              <button class="btn btn-ghost btn-xs offset-chip active" data-offset="0" type="button">0ms</button>
+              <button class="btn btn-ghost btn-xs offset-chip" data-offset="-350" type="button">-350ms</button>
+              <button id="btn-auto-sync" class="btn btn-secondary btn-xs" type="button">Auto-Sync</button>
+              <button id="btn-sync-5s" class="btn btn-warning btn-xs" type="button">Thử Sync 5s</button>
+            </div>
+
+            <div class="slider-row">
+              <span>Âm lượng Nhạc</span>
+              <input type="range" id="vol-music" min="0" max="150" value="100" />
+              <span id="vol-music-val">100%</span>
+            </div>
+
+            <label class="toggle-row" for="loop-short-music">
+              <input type="checkbox" id="loop-short-music" checked />
+              <span>Lặp nhạc nếu nhạc ngắn hơn clip</span>
+            </label>
+
+            <div id="music-box" class="music-box hidden">
+              <canvas id="music-canvas" width="320" height="44"></canvas>
+              <div class="music-meta">
+                <span id="music-start-text">Vào đoạn sung: 0.0s</span>
+                <button id="btn-preview-music" class="btn btn-ghost btn-xs" type="button">Nghe thử 5s</button>
+              </div>
+            </div>
+          </section>
+        </div>
+
+        <!-- ==================== TAB 2: 2 ẢNH GIẬT MỜ ==================== -->
+        <div id="panel-dual" class="panel-stack hidden">
+          <section class="card">
+            <h2 class="card-title">1. Chọn 2 Ảnh (Trên &amp; Dưới)</h2>
+            <div class="field-grid">
+              <div class="dropzone" id="photo-top-dropzone">
+                <input type="file" id="photo-top-input" accept="image/*" hidden />
+                <div class="dz-main" id="photo-top-label">Ảnh Trên (50%)</div>
+                <div class="dz-sub" id="photo-top-meta">Chạm chọn ảnh</div>
+              </div>
+              <div class="dropzone" id="photo-bottom-dropzone">
+                <input type="file" id="photo-bottom-input" accept="image/*" hidden />
+                <div class="dz-main" id="photo-bottom-label">Ảnh Dưới (50%)</div>
+                <div class="dz-sub" id="photo-bottom-meta">Chạm chọn ảnh</div>
+              </div>
+            </div>
+
+            <div class="slider-row">
+              <span>Zoom Trên</span>
+              <input type="range" id="dual-top-zoom" min="100" max="220" value="100" />
+              <span id="dual-top-zoom-val">100%</span>
+            </div>
+            <div class="slider-row">
+              <span>Zoom Dưới</span>
+              <input type="range" id="dual-bottom-zoom" min="100" max="220" value="100" />
+              <span id="dual-bottom-zoom-val">100%</span>
+            </div>
+            <div class="vault-head">
+              <span class="dz-sub">Kéo trực tiếp nửa trên/dưới trên khung 9:16 để căn mặt</span>
+              <button id="btn-dual-reset-xform" class="btn btn-ghost btn-xs" type="button">Căn giữa</button>
+            </div>
+          </section>
+
+          <section class="card">
+            <h2 class="card-title">2. Nhạc, Nhịp Drop &amp; Bộ lọc</h2>
+            <div class="dropzone" id="dual-audio-dropzone">
+              <div class="dz-main" id="dual-audio-label">Chạm chọn Nhạc hoặc dùng Kho tủ</div>
+              <div class="dz-sub" id="dual-audio-meta">Tự bắt nhịp Blur-Pulse &amp; cú nổ Drop RGB</div>
+            </div>
+            <div class="vault-bar">
+              <div class="vault-head">
+                <span class="dz-sub">Kho nhạc tủ (1 chạm)</span>
+                <button id="btn-dual-save-vault" class="btn btn-ghost btn-xs hidden" type="button">+ Lưu vào Kho</button>
+              </div>
+              <div id="dual-vault-list" class="vault-list"></div>
+            </div>
+
+            <div class="field-grid">
+              <div>
+                <label class="field-label" for="dual-duration">Thời lượng</label>
+                <select id="dual-duration" class="input-select">
+                  <option value="15" selected>15 giây</option>
+                  <option value="20">20 giây</option>
+                  <option value="full">Hết nhạc (&le;30s)</option>
+                </select>
+              </div>
+              <div>
+                <label class="field-label" for="dual-quality">Độ nét xuất</label>
+                <select id="dual-quality" class="input-select">
+                  <option value="1080p60" selected>1080p 60fps</option>
+                  <option value="720p30">720p 30fps (Nhanh)</option>
+                </select>
+              </div>
+            </div>
+
+            <div class="slider-row">
+              <span>Điểm Drop</span>
+              <input type="range" id="dual-drop-time" min="0.5" max="30" step="0.1" value="6.0" />
+              <span id="dual-drop-val">6.0s</span>
+            </div>
+            <div class="dz-sub" id="dual-beat-info">Chưa nạp nhạc · Tự chấm nhịp khi nạp nhạc</div>
+
+            <div class="slider-row">
+              <span>Âm lượng Nhạc</span>
+              <input type="range" id="dual-vol-music" min="0" max="150" value="100" />
+              <span id="dual-vol-music-val">100%</span>
+            </div>
+
+            <label class="field-label" for="dual-color-filter">Bộ lọc màu 2 Ảnh</label>
+            <select id="dual-color-filter" class="input-select"></select>
+
+            <div class="slider-row">
+              <span>Độ đậm màu</span>
+              <input type="range" id="dual-color-intensity" min="0" max="100" value="85" />
+              <span id="dual-color-intensity-val">85%</span>
+            </div>
+          </section>
+        </div>
+
+        <!-- ==================== SHARED EXPORT / PROGRESS CARD ==================== -->
         <section class="card">
           <div class="prog-head">
             <span id="progress-msg">Sẵn sàng (0% Server)</span>
@@ -143,6 +270,7 @@
           </div>
           <div class="action-row">
             <button id="btn-export" class="btn btn-accent btn-full" type="button">Xuất Video (Phần cứng GPU)</button>
+            <button id="btn-dual-export" class="btn btn-accent btn-full hidden" type="button">Xuất MP4 1080p60</button>
             <button id="btn-cancel" class="btn btn-danger hidden" type="button">Hủy</button>
           </div>
           <button id="btn-save-album" class="btn btn-primary btn-full hidden" type="button">Lưu video về Album</button>
@@ -150,6 +278,7 @@
         </section>
       </aside>
 
+      <!-- ==================== STAGE COLUMN ==================== -->
       <section class="stage-col">
         <div class="stage-toolbar">
           <div class="tab-group">
@@ -161,26 +290,60 @@
 
         <div class="viewport" id="viewport">
           <video id="source-video" playsinline webkit-playsinline muted hidden></video>
-          <canvas id="preview-canvas"></canvas>
+          <canvas id="preview-canvas" title="Chạm giữ để so sánh màu Gốc"></canvas>
+          <canvas id="dual-preview-canvas" class="hidden" width="540" height="960"></canvas>
           <video id="exported-video" controls playsinline webkit-playsinline class="hidden"></video>
+
+          <div id="safezone-overlay" class="safezone-overlay hidden" aria-hidden="true">
+            <div class="sz-top">Khu vực an toàn (Top)</div>
+            <div class="sz-right">
+              <span class="sz-icon"></span>
+              <span class="sz-icon"></span>
+              <span class="sz-icon"></span>
+            </div>
+            <div class="sz-bottom">Caption / Tên bài hát TikTok</div>
+          </div>
+
+          <div id="compare-badge" class="compare-badge hidden">Đang xem màu Gốc</div>
+
           <div id="empty-hint" class="empty-hint">
             <div class="empty-emoji">&#127916;</div>
-            <div>Chọn Video Game để xem trước màu WebGL2 trực tiếp 60fps</div>
+            <div id="empty-hint-text">Chọn Video Game để xem trước màu WebGL2 trực tiếp 60fps</div>
           </div>
         </div>
 
+        <!-- Tab 1 playback bar -->
         <div class="play-bar" id="play-bar">
           <button id="btn-play-pause" class="btn btn-ghost btn-sm" type="button">&#9654; Phát / Dừng</button>
           <input type="range" id="seek-bar" min="0" max="100" step="0.01" value="0" />
         </div>
 
-        <div class="cutmap-card">
+        <!-- Tab 2 playback bar -->
+        <div class="play-bar hidden" id="dual-play-bar">
+          <button id="btn-dual-play" class="btn btn-primary btn-sm" type="button">&#9654; Xem trước 60fps</button>
+          <button id="btn-dual-compare" class="btn btn-ghost btn-sm" type="button">Giữ xem màu Gốc</button>
+          <input type="range" id="dual-seek-bar" min="0" max="15" step="0.02" value="0" />
+        </div>
+
+        <!-- Tab 1 interactive cutmap -->
+        <div class="cutmap-card" id="cutmap-card">
           <div class="cutmap-stats">
             <span class="badge"><i class="dot dot-green"></i> Giữ: <b id="cnt-keep">0</b></span>
             <span class="badge"><i class="dot dot-red"></i> Cắt: <b id="cnt-bad">0</b></span>
             <span class="badge" id="dur-clean">Sạch: --</span>
+            <span class="dz-sub">Chạm đoạn để đảo Giữ &harr; Cắt</span>
           </div>
-          <canvas id="cutmap-canvas" width="600" height="40"></canvas>
+          <canvas id="cutmap-canvas" width="600" height="44"></canvas>
+          <div id="segment-editor" class="segment-editor hidden">
+            <span id="selected-seg-label" class="dz-sub">Đoạn #1</span>
+            <div class="seg-btn-group">
+              <button id="btn-seg-toggle" class="btn btn-ghost btn-xs" type="button">Đảo Giữ/Cắt</button>
+              <button id="btn-seg-start-minus" class="btn btn-ghost btn-xs" type="button">Đầu -0.2s</button>
+              <button id="btn-seg-start-plus" class="btn btn-ghost btn-xs" type="button">Đầu +0.2s</button>
+              <button id="btn-seg-end-minus" class="btn btn-ghost btn-xs" type="button">Cuối -0.2s</button>
+              <button id="btn-seg-end-plus" class="btn btn-ghost btn-xs" type="button">Cuối +0.2s</button>
+            </div>
+          </div>
         </div>
       </section>
     </main>

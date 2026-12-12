@@ -1,6 +1,7 @@
 import "./ui/styles.css";
 import { parseCubeLut } from "./gpu/cubeParser";
 import { COLOR_PRESETS, WebGL2ColorProcessor } from "./gpu/colorShader";
+import { SplitBlurProcessor } from "./gpu/splitBlurShader";
 import { demuxMp4File } from "./engine/demuxer";
 import { scanBannersHardware } from "./engine/bannerDetector";
 import {
@@ -10,12 +11,35 @@ import {
   playSyncTest5s,
   scanMusicPCM,
 } from "./engine/audioEngine";
-import { exportHardwareMp4 } from "./engine/exporter";
+import {
+  analyzeBeatsAndDrop,
+  buildTimelineSegments,
+  computeBlurPulseState,
+  computeCutTimestamps,
+  nudgeSegmentEdge,
+  splitKeepAndBad,
+  toggleSegmentKeep,
+} from "./engine/beatChoreographer";
+import { exportDualPhotoVideo, exportHardwareMp4 } from "./engine/exporter";
+import {
+  deleteFavoriteTrack,
+  getFavoriteTrack,
+  listFavoriteTracks,
+  loadUserSettings,
+  saveFavoriteTrack,
+  saveUserSettings,
+} from "./engine/storage";
 import type {
   AspectMode,
   ColorFilterId,
+  CutSegment,
   DemuxedVideoTrack,
+  DualPhotoDurationMode,
+  DualPhotoQuality,
+  FavoriteTrackMeta,
+  ImpactMode,
   MusicScanResult,
+  PhotoTransform,
   QualityPreset,
   TimeInterval,
 } from "./engine/types";
@@ -26,43 +50,91 @@ const $ = <T extends HTMLElement = HTMLElement>(id: string): T => {
   return el as T;
 };
 
+type AppMode = "highlight" | "dual";
+
+interface DualPlaySession {
+  rafId: number;
+  ctx: AudioContext | null;
+  source: AudioBufferSourceNode | null;
+  startedAtPerf: number;
+  startOffsetSec: number;
+}
+
 interface AppState {
+  activeMode: AppMode;
   track: DemuxedVideoTrack | null;
   sourceUrl: string | null;
   exportedBlob: Blob | null;
   exportedUrl: string | null;
+  exportedFilename: string;
+  segments: CutSegment[];
+  selectedSegmentIdx: number;
   keepSegments: TimeInterval[];
   badSegments: TimeInterval[];
   gameAudio: AudioBuffer | null;
   musicAudio: AudioBuffer | null;
+  musicRawFile: { name: string; buffer: ArrayBuffer; mimeType: string } | null;
   musicScan: MusicScanResult | null;
   musicStartSec: number;
   customLutContent: string | null;
   gpu: WebGL2ColorProcessor | null;
+  splitGpu: SplitBlurProcessor | null;
+  bypassColor: boolean;
   exportAbort: AbortController | null;
   syncStopFn: (() => void) | null;
   musicAudioEl: HTMLAudioElement | null;
-  deferredPrompt: Event & { prompt?: () => Promise<void> } | null;
+  deferredPrompt: (Event & { prompt?: () => Promise<void> }) | null;
+  vaultTracks: FavoriteTrackMeta[];
+  // Tab 2 state
+  topBitmap: ImageBitmap | null;
+  bottomBitmap: ImageBitmap | null;
+  topTransform: PhotoTransform;
+  bottomTransform: PhotoTransform;
+  dualBeatTimes: number[];
+  dualDropTime: number;
+  dualDurationSec: number;
+  dualCurrentTimeSec: number;
+  dualPlay: DualPlaySession | null;
 }
 
 const state: AppState = {
+  activeMode: "highlight",
   track: null,
   sourceUrl: null,
   exportedBlob: null,
   exportedUrl: null,
+  exportedFilename: "BeatCut_HW.mp4",
+  segments: [],
+  selectedSegmentIdx: -1,
   keepSegments: [],
   badSegments: [],
   gameAudio: null,
   musicAudio: null,
+  musicRawFile: null,
   musicScan: null,
   musicStartSec: 0,
   customLutContent: null,
   gpu: null,
+  splitGpu: null,
+  bypassColor: false,
   exportAbort: null,
   syncStopFn: null,
   musicAudioEl: null,
   deferredPrompt: null,
+  vaultTracks: [],
+  topBitmap: null,
+  bottomBitmap: null,
+  topTransform: { panX: 0, panY: 0, zoom: 1.0 },
+  bottomTransform: { panX: 0, panY: 0, zoom: 1.0 },
+  dualBeatTimes: [],
+  dualDropTime: 6.0,
+  dualDurationSec: 15.0,
+  dualCurrentTimeSec: 0,
+  dualPlay: null,
 };
+
+const forceFallbackAudio =
+  new URLSearchParams(window.location.search).get("forceFallbackAudio") === "1";
 
 function showToast(msg: string, isError = false): void {
   const box = $("toast-box");
@@ -87,6 +159,58 @@ function formatTime(sec: number): string {
   return `${String(m).padStart(2, "0")}:${r < 10 ? "0" : ""}${r.toFixed(2)}`;
 }
 
+async function acquireWakeLock(): Promise<WakeLockSentinel | null> {
+  try {
+    const nav = navigator as Navigator & {
+      wakeLock?: { request: (type: "screen") => Promise<WakeLockSentinel> };
+    };
+    if (nav.wakeLock && typeof nav.wakeLock.request === "function") {
+      return await nav.wakeLock.request("screen");
+    }
+  } catch {
+    // Wake Lock denied or unsupported — safe no-op
+  }
+  return null;
+}
+
+function releaseWakeLock(sentinel: WakeLockSentinel | null): void {
+  if (!sentinel) return;
+  try {
+    void sentinel.release().catch(() => {});
+  } catch {
+    // Safe no-op
+  }
+}
+
+function playExportDoneChime(): void {
+  try {
+    const AudioCtx =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+    if (!AudioCtx) return;
+    const ctx = new AudioCtx();
+    const now = ctx.currentTime;
+    const g = ctx.createGain();
+    g.gain.setValueAtTime(0.001, now);
+    g.gain.exponentialRampToValueAtTime(0.14, now + 0.02);
+    g.gain.exponentialRampToValueAtTime(0.0001, now + 0.35);
+    g.connect(ctx.destination);
+
+    const osc1 = ctx.createOscillator();
+    osc1.type = "sine";
+    osc1.frequency.setValueAtTime(880, now);
+    osc1.frequency.setValueAtTime(1174.66, now + 0.09);
+    osc1.connect(g);
+    osc1.start(now);
+    osc1.stop(now + 0.36);
+    setTimeout(() => {
+      void ctx.close().catch(() => {});
+    }, 500);
+  } catch {
+    // Audio playback blocked without gesture — harmless
+  }
+}
+
 function setupEnvironmentAndPWA(): void {
   const ua = navigator.userAgent || "";
   const isInAppWebView = /Zalo|FBAN|FBAV|Messenger|Instagram|Line|TikTok/i.test(ua);
@@ -101,7 +225,7 @@ function setupEnvironmentAndPWA(): void {
   });
 
   if ("serviceWorker" in navigator) {
-    navigator.serviceWorker.register("/sw.js").catch(() => {});
+    navigator.serviceWorker.register("/sw.js", { updateViaCache: "none" }).catch(() => {});
   }
 
   const isStandalone =
@@ -133,14 +257,15 @@ function setupEnvironmentAndPWA(): void {
   });
 }
 
-const forceFallbackAudio =
-  new URLSearchParams(window.location.search).get("forceFallbackAudio") === "1";
-
-function initGpuPreview(): void {
+function initGpuProcessors(): void {
   const canvas = $<HTMLCanvasElement>("preview-canvas");
+  const dualCanvas = $<HTMLCanvasElement>("dual-preview-canvas");
   try {
     state.gpu = new WebGL2ColorProcessor(canvas);
     state.gpu.resize(640, 360);
+    state.splitGpu = new SplitBlurProcessor(dualCanvas);
+    state.splitGpu.resize(540, 960);
+
     if (typeof VideoEncoder === "undefined") {
       $("gpu-badge").textContent = "WebGL2 OK (Thiếu WebCodecs)";
     } else {
@@ -156,7 +281,7 @@ function initGpuPreview(): void {
 
 function getPreviewTargetSize(srcW: number, srcH: number): { w: number; h: number } {
   const aspect = ($<HTMLSelectElement>("aspect-mode").value as AspectMode) || "original";
-  if (aspect === "9_16_tiktok") return { w: 450, h: 800 };
+  if (aspect === "9_16_tiktok" || aspect === "9_16_blur_bg") return { w: 450, h: 800 };
   const maxSide = 720;
   if (srcW >= srcH) {
     const h = Math.min(srcH, maxSide) & ~1;
@@ -178,7 +303,51 @@ function renderCurrentVideoFrame(): void {
     intensity: Number($<HTMLInputElement>("color-intensity").value) / 100,
     aspectMode: $<HTMLSelectElement>("aspect-mode").value as AspectMode,
     flipSourceY: true,
+    bypassColor: state.bypassColor,
+    panX: Number($<HTMLInputElement>("pan-x").value || 0) / 100,
   });
+}
+
+function renderDualPreviewFrame(tSec?: number): void {
+  if (!state.splitGpu) return;
+  const t = tSec !== undefined ? tSec : state.dualCurrentTimeSec;
+  state.dualCurrentTimeSec = t;
+  const fs = computeBlurPulseState(
+    t,
+    state.dualDurationSec,
+    state.dualBeatTimes,
+    state.dualDropTime
+  );
+  state.splitGpu.renderFrame({
+    topTransform: state.topTransform,
+    bottomTransform: state.bottomTransform,
+    frameState: fs,
+    preset: $<HTMLSelectElement>("dual-color-filter").value as ColorFilterId,
+    intensity: Number($<HTMLInputElement>("dual-color-intensity").value) / 100,
+    bypassColor: state.bypassColor,
+  });
+  if (state.activeMode === "dual" && !$("tab-exported").classList.contains("active")) {
+    $("timecode-text").textContent = formatTime(t);
+    $<HTMLInputElement>("dual-seek-bar").value = String(t);
+  }
+}
+
+function syncSegmentsToKeepBad(): void {
+  const { keepSegments, badSegments } = splitKeepAndBad(state.segments);
+  state.keepSegments = keepSegments;
+  state.badSegments = badSegments;
+}
+
+function updateSegmentEditorUI(): void {
+  const ed = $("segment-editor");
+  const idx = state.selectedSegmentIdx;
+  if (idx < 0 || idx >= state.segments.length) {
+    ed.classList.add("hidden");
+    return;
+  }
+  const s = state.segments[idx];
+  ed.classList.remove("hidden");
+  $("selected-seg-label").textContent = `Đoạn #${idx + 1} · ${s.keep ? "GIỮ" : "CẮT"} (${s.start.toFixed(1)}s - ${s.end.toFixed(1)}s)`;
 }
 
 function drawCutMap(): void {
@@ -192,22 +361,25 @@ function drawCutMap(): void {
   ctx.fillStyle = "#0a0c10";
   ctx.fillRect(0, 0, w, h);
 
-  for (const s of state.keepSegments) {
+  state.segments.forEach((s, idx) => {
     const x0 = (s.start / dur) * w;
     const x1 = (s.end / dur) * w;
-    ctx.fillStyle = "rgba(0, 229, 160, 0.35)";
-    ctx.strokeStyle = "#00e5a0";
-    ctx.fillRect(x0, 6, Math.max(2, x1 - x0), h - 12);
-    ctx.strokeRect(x0, 6, Math.max(2, x1 - x0), h - 12);
-  }
-  for (const b of state.badSegments) {
-    const x0 = (b.start / dur) * w;
-    const x1 = (b.end / dur) * w;
-    ctx.fillStyle = "rgba(255, 59, 92, 0.60)";
-    ctx.strokeStyle = "#ff3b5c";
-    ctx.fillRect(x0, 6, Math.max(3, x1 - x0), h - 12);
-    ctx.strokeRect(x0, 6, Math.max(3, x1 - x0), h - 12);
-  }
+    const bw = Math.max(4, x1 - x0);
+    if (s.keep) {
+      ctx.fillStyle = "rgba(0, 229, 160, 0.35)";
+      ctx.strokeStyle = "#00e5a0";
+    } else {
+      ctx.fillStyle = "rgba(255, 59, 92, 0.62)";
+      ctx.strokeStyle = "#ff3b5c";
+    }
+    ctx.lineWidth = idx === state.selectedSegmentIdx ? 2.5 : 1;
+    ctx.fillRect(x0, 6, bw, h - 12);
+    ctx.strokeRect(x0, 6, bw, h - 12);
+    if (idx === state.selectedSegmentIdx) {
+      ctx.strokeStyle = "#f5c542";
+      ctx.strokeRect(x0 + 1, 7, Math.max(2, bw - 2), h - 14);
+    }
+  });
 
   const video = $<HTMLVideoElement>("source-video");
   const px = (Math.min(dur, video.currentTime || 0) / dur) * w;
@@ -222,6 +394,7 @@ function drawCutMap(): void {
   $("cnt-bad").textContent = String(state.badSegments.length);
   const cleanSum = state.keepSegments.reduce((acc, s) => acc + (s.end - s.start), 0);
   $("dur-clean").textContent = state.keepSegments.length ? `Sạch: ${cleanSum.toFixed(1)}s` : "Sạch: --";
+  updateSegmentEditorUI();
 }
 
 function drawMusicWaveform(): void {
@@ -261,13 +434,272 @@ function drawMusicWaveform(): void {
   $("music-start-text").textContent = `Vào nhạc: ${state.musicStartSec.toFixed(1)}s / ${dur.toFixed(1)}s`;
 }
 
+function updateSafeZoneVisibility(): void {
+  const checked = $<HTMLInputElement>("toggle-safezone").checked;
+  const isLive = $("tab-live").classList.contains("active");
+  const aspect = $<HTMLSelectElement>("aspect-mode").value as AspectMode;
+  const show = checked && isLive && (state.activeMode === "dual" || aspect !== "original");
+  $("safezone-overlay").classList.toggle("hidden", !show);
+  $("pan-x-row").classList.toggle("hidden", aspect === "original");
+}
+
+function updateEmptyHint(): void {
+  if (state.activeMode === "highlight") {
+    $("empty-hint").classList.toggle("hidden", Boolean(state.track));
+    $("empty-hint-text").textContent = "Chọn Video Game để xem trước màu WebGL2 trực tiếp 60fps";
+  } else {
+    const hasPhotos = Boolean(state.topBitmap || state.bottomBitmap);
+    $("empty-hint").classList.toggle("hidden", hasPhotos);
+    $("empty-hint-text").textContent = "Chọn 2 Ảnh (Trên & Dưới) để ghép 9:16 Giật Mờ 60fps";
+  }
+}
+
+function stopDualPreview(): void {
+  const dp = state.dualPlay;
+  if (!dp) return;
+  cancelAnimationFrame(dp.rafId);
+  try {
+    dp.source?.stop();
+  } catch {
+    // Ignore stop on ended source
+  }
+  void dp.ctx?.close().catch(() => {});
+  state.dualPlay = null;
+  $("btn-dual-play").innerHTML = "&#9654; Xem trước 60fps";
+}
+
+function startDualPreview(): void {
+  if (state.dualPlay) {
+    stopDualPreview();
+    return;
+  }
+  if (!state.topBitmap && !state.bottomBitmap) {
+    showToast("Hãy chọn ít nhất 1 ảnh (hoặc đủ 2 ảnh) trước!", true);
+    return;
+  }
+  switchTab("live");
+
+  const startOffset = state.dualCurrentTimeSec >= state.dualDurationSec - 0.1 ? 0 : state.dualCurrentTimeSec;
+  let ctx: AudioContext | null = null;
+  let source: AudioBufferSourceNode | null = null;
+
+  if (state.musicAudio) {
+    try {
+      const AudioCtx =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+      ctx = new AudioCtx();
+      source = ctx.createBufferSource();
+      source.buffer = state.musicAudio;
+      source.loop = true;
+      const gain = ctx.createGain();
+      gain.gain.value = Math.min(1.5, Number($<HTMLInputElement>("dual-vol-music").value) / 100);
+      source.connect(gain);
+      gain.connect(ctx.destination);
+      const offsetInAudio = startOffset % Math.max(0.1, state.musicAudio.duration);
+      source.start(0, offsetInAudio);
+    } catch {
+      // Fallback visual-only preview if audio device blocked
+    }
+  }
+
+  $("btn-dual-play").textContent = "|| Tạm dừng";
+  const dp: DualPlaySession = {
+    rafId: 0,
+    ctx,
+    source,
+    startedAtPerf: performance.now(),
+    startOffsetSec: startOffset,
+  };
+  state.dualPlay = dp;
+
+  const tick = () => {
+    if (!state.dualPlay) return;
+    const elapsed = (performance.now() - dp.startedAtPerf) / 1000;
+    const cur = dp.startOffsetSec + elapsed;
+    if (cur >= state.dualDurationSec) {
+      renderDualPreviewFrame(state.dualDurationSec);
+      stopDualPreview();
+      state.dualCurrentTimeSec = 0;
+      renderDualPreviewFrame(0);
+      return;
+    }
+    renderDualPreviewFrame(cur);
+    dp.rafId = requestAnimationFrame(tick);
+  };
+  dp.rafId = requestAnimationFrame(tick);
+}
+
 function switchTab(tab: "live" | "exported"): void {
   const isLive = tab === "live";
   $("tab-live").classList.toggle("active", isLive);
   $("tab-exported").classList.toggle("active", !isLive);
-  $("preview-canvas").classList.toggle("hidden", !isLive);
-  $("play-bar").classList.toggle("hidden", !isLive);
   $("exported-video").classList.toggle("hidden", isLive);
+
+  if (state.activeMode === "highlight") {
+    $("preview-canvas").classList.toggle("hidden", !isLive);
+    $("dual-preview-canvas").classList.add("hidden");
+    $("play-bar").classList.toggle("hidden", !isLive);
+    $("dual-play-bar").classList.add("hidden");
+  } else {
+    $("preview-canvas").classList.add("hidden");
+    $("dual-preview-canvas").classList.toggle("hidden", !isLive);
+    $("play-bar").classList.add("hidden");
+    $("dual-play-bar").classList.toggle("hidden", !isLive);
+  }
+  updateSafeZoneVisibility();
+}
+
+function switchMode(mode: AppMode): void {
+  if (state.activeMode === mode) return;
+  stopDualPreview();
+  const srcVid = $<HTMLVideoElement>("source-video");
+  if (!srcVid.paused) srcVid.pause();
+
+  state.activeMode = mode;
+  const isHighlight = mode === "highlight";
+  $("mode-tab-highlight").classList.toggle("active", isHighlight);
+  $("mode-tab-dual").classList.toggle("active", !isHighlight);
+  $("panel-highlight").classList.toggle("hidden", !isHighlight);
+  $("panel-dual").classList.toggle("hidden", isHighlight);
+  $("cutmap-card").classList.toggle("hidden", !isHighlight);
+  $("btn-export").classList.toggle("hidden", !isHighlight);
+  $("btn-dual-export").classList.toggle("hidden", isHighlight);
+
+  switchTab("live");
+  updateEmptyHint();
+  if (!isHighlight) {
+    renderDualPreviewFrame(state.dualCurrentTimeSec);
+  } else {
+    renderCurrentVideoFrame();
+  }
+}
+
+function recomputeDualDurationAndBeats(): void {
+  const mode = $<HTMLSelectElement>("dual-duration").value as DualPhotoDurationMode;
+  const audioDur = state.musicAudio?.duration ?? 15;
+  const dur =
+    mode === "15"
+      ? 15
+      : mode === "20"
+        ? 20
+        : Math.min(30, Math.max(1.0, Number(audioDur.toFixed(2))));
+  state.dualDurationSec = dur;
+
+  const seek = $<HTMLInputElement>("dual-seek-bar");
+  seek.max = String(dur);
+  if (state.dualCurrentTimeSec > dur) state.dualCurrentTimeSec = 0;
+
+  const dropSlider = $<HTMLInputElement>("dual-drop-time");
+  dropSlider.max = String(Math.max(1, dur - 0.5).toFixed(1));
+
+  if (state.musicAudio) {
+    const mono = audioBufferToMono(state.musicAudio);
+    const choreo = analyzeBeatsAndDrop(mono, state.musicAudio.sampleRate, dur);
+    state.dualBeatTimes = choreo.beatTimes;
+    state.dualDropTime = Math.min(Number(dropSlider.max), choreo.dropTime);
+    dropSlider.value = state.dualDropTime.toFixed(1);
+    $("dual-drop-val").textContent = `${state.dualDropTime.toFixed(1)}s`;
+    $("dual-beat-info").textContent = `${choreo.beatTimes.length} nhịp giật mờ · Drop tự chấm ${state.dualDropTime.toFixed(1)}s`;
+  } else {
+    state.dualBeatTimes = [];
+    state.dualDropTime = Math.min(Number(dropSlider.max), Number((dur * 0.42).toFixed(1)));
+    dropSlider.value = state.dualDropTime.toFixed(1);
+    $("dual-drop-val").textContent = `${state.dualDropTime.toFixed(1)}s`;
+    $("dual-beat-info").textContent = `Chế độ ${dur.toFixed(1)}s · Chọn nhạc để tự bắt nhịp Blur-Pulse`;
+  }
+  renderDualPreviewFrame(state.dualCurrentTimeSec);
+}
+
+function syncAudioLoadedUI(name: string): void {
+  const dur = state.musicAudio?.duration ?? 0;
+  $("audio-dropzone").classList.add("loaded");
+  $("audio-label").textContent = name;
+  $("audio-meta").textContent = `Đã bắt đoạn sung tại ${state.musicStartSec.toFixed(1)}s (${dur.toFixed(1)}s)`;
+  $("dual-audio-dropzone").classList.add("loaded");
+  $("dual-audio-label").textContent = name;
+  $("dual-audio-meta").textContent = `Sẵn sàng (${dur.toFixed(1)}s) · Đã đồng bộ sang Kho & Tab 2`;
+  $("btn-save-vault").classList.toggle("hidden", !state.musicRawFile);
+  $("btn-dual-save-vault").classList.toggle("hidden", !state.musicRawFile);
+  $("music-box").classList.remove("hidden");
+  drawMusicWaveform();
+  recomputeDualDurationAndBeats();
+}
+
+async function decodeAndLoadMusicBuffer(name: string, rawArrayBuffer: ArrayBuffer, mimeType: string): Promise<void> {
+  const file = new File([rawArrayBuffer.slice(0)], name, { type: mimeType || "audio/mpeg" });
+  const buf = await decodeAudioFromFile(file);
+  if (!buf) throw new Error("Không tìm thấy track âm thanh hợp lệ.");
+  state.musicAudio = buf;
+  state.musicRawFile = { name, buffer: rawArrayBuffer.slice(0), mimeType: mimeType || "audio/mpeg" };
+  const mono = audioBufferToMono(buf);
+  const targetDur = state.track?.durationSec || 0;
+  state.musicScan = scanMusicPCM(mono, buf.sampleRate, targetDur);
+  state.musicStartSec = state.musicScan.hypeDropStartSec;
+  syncAudioLoadedUI(name);
+}
+
+async function refreshVaultUI(): Promise<void> {
+  try {
+    state.vaultTracks = await listFavoriteTracks();
+  } catch {
+    state.vaultTracks = [];
+  }
+  const renderInto = (containerId: string) => {
+    const box = $(containerId);
+    box.innerHTML = "";
+    if (state.vaultTracks.length === 0) {
+      const empty = document.createElement("span");
+      empty.className = "dz-sub";
+      empty.textContent = "Chưa có bài nào trong Kho tủ.";
+      box.appendChild(empty);
+      return;
+    }
+    for (const item of state.vaultTracks) {
+      const chip = document.createElement("div");
+      chip.className = "vault-chip";
+      const pick = document.createElement("button");
+      pick.type = "button";
+      pick.className = "vault-chip-pick";
+      pick.textContent = `${item.name} (${item.durationSec.toFixed(0)}s)`;
+      pick.addEventListener("click", async () => {
+        try {
+          const rec = await getFavoriteTrack(item.id);
+          if (!rec) {
+            showToast("Không tìm thấy dữ liệu bài nhạc trong Kho.", true);
+            return;
+          }
+          setProgress(20, `Đang nạp từ Kho: ${rec.name}...`);
+          await decodeAndLoadMusicBuffer(rec.name, rec.buffer, rec.mimeType);
+          setProgress(100, `Đã nạp ${rec.name} từ Kho tủ!`);
+          showToast(`Đã chọn bài "${rec.name}" từ Kho nhạc tủ!`);
+        } catch (err) {
+          showToast((err as Error).message, true);
+        }
+      });
+
+      const del = document.createElement("button");
+      del.type = "button";
+      del.className = "vault-chip-del";
+      del.title = "Xóa khỏi Kho";
+      del.textContent = "×";
+      del.addEventListener("click", async () => {
+        try {
+          await deleteFavoriteTrack(item.id);
+          await refreshVaultUI();
+          showToast(`Đã xóa "${item.name}" khỏi Kho nhạc tủ.`);
+        } catch (err) {
+          showToast((err as Error).message, true);
+        }
+      });
+
+      chip.appendChild(pick);
+      chip.appendChild(del);
+      box.appendChild(chip);
+    }
+  };
+  renderInto("music-vault-list");
+  renderInto("dual-vault-list");
 }
 
 async function handleVideoFile(file: File): Promise<void> {
@@ -277,6 +709,8 @@ async function handleVideoFile(file: File): Promise<void> {
     state.track = track;
     state.keepSegments = [{ start: 0, end: Math.max(0.25, track.durationSec - 0.001), label: "clean" }];
     state.badSegments = [];
+    state.segments = buildTimelineSegments(state.keepSegments, state.badSegments, track.durationSec);
+    state.selectedSegmentIdx = state.segments.length ? 0 : -1;
     state.exportedBlob = null;
     $("btn-save-album").classList.add("hidden");
     $("tab-exported").setAttribute("disabled", "true");
@@ -291,7 +725,7 @@ async function handleVideoFile(file: File): Promise<void> {
       video.onerror = () => resolve();
     });
 
-    $("empty-hint").classList.add("hidden");
+    updateEmptyHint();
     $("video-dropzone").classList.add("loaded");
     $("video-label").textContent = file.name;
     $("video-meta").textContent = `${track.width}x${track.height} @ ${track.fps.toFixed(1)}fps · ${track.durationSec.toFixed(1)}s`;
@@ -328,31 +762,97 @@ async function handleVideoFile(file: File): Promise<void> {
 async function handleAudioFile(file: File): Promise<void> {
   setProgress(10, `Đang giải mã nhạc ${file.name}...`);
   try {
-    const buf = await decodeAudioFromFile(file);
-    if (!buf) throw new Error("Không tìm thấy track âm thanh hợp lệ.");
-    state.musicAudio = buf;
-    const mono = audioBufferToMono(buf);
-    const targetDur = state.track?.durationSec || 0;
-    state.musicScan = scanMusicPCM(mono, buf.sampleRate, targetDur);
-    state.musicStartSec = state.musicScan.hypeDropStartSec;
-
-    $("audio-dropzone").classList.add("loaded");
-    $("audio-label").textContent = file.name;
-    $("audio-meta").textContent = `Đã bắt đoạn sung tại ${state.musicStartSec.toFixed(1)}s`;
-    $("music-box").classList.remove("hidden");
-    drawMusicWaveform();
-    setProgress(100, "Đã quét nhạc Smart Music Scanner xong!");
+    const raw = await file.arrayBuffer();
+    await decodeAndLoadMusicBuffer(file.name, raw, file.type || "audio/mpeg");
+    setProgress(100, "Đã quét nhạc Smart Music Scanner & Beat xong!");
   } catch (err) {
+    setProgress(0, "Lỗi đọc nhạc");
     showToast((err as Error).message, true);
   }
 }
 
+async function handleDualPhotoFile(slot: "top" | "bottom", file: File): Promise<void> {
+  try {
+    const bmp = await createImageBitmap(file);
+    if (slot === "top") {
+      state.topBitmap?.close();
+      state.topBitmap = bmp;
+      state.topTransform = { panX: 0, panY: 0, zoom: Number($<HTMLInputElement>("dual-top-zoom").value) / 100 };
+      state.splitGpu?.setTopImage(bmp, bmp.width, bmp.height);
+      $("photo-top-dropzone").classList.add("loaded");
+      $("photo-top-label").textContent = file.name;
+      $("photo-top-meta").textContent = `${bmp.width}x${bmp.height}`;
+    } else {
+      state.bottomBitmap?.close();
+      state.bottomBitmap = bmp;
+      state.bottomTransform = { panX: 0, panY: 0, zoom: Number($<HTMLInputElement>("dual-bottom-zoom").value) / 100 };
+      state.splitGpu?.setBottomImage(bmp, bmp.width, bmp.height);
+      $("photo-bottom-dropzone").classList.add("loaded");
+      $("photo-bottom-label").textContent = file.name;
+      $("photo-bottom-meta").textContent = `${bmp.width}x${bmp.height}`;
+    }
+    updateEmptyHint();
+    renderDualPreviewFrame(state.dualCurrentTimeSec);
+  } catch (err) {
+    showToast(`Không đọc được ảnh ${slot === "top" ? "trên" : "dưới"}: ${(err as Error).message}`, true);
+  }
+}
+
+function applyPersistedSettings(): void {
+  const s = loadUserSettings();
+  $<HTMLSelectElement>("color-filter").value = s.colorFilter;
+  $<HTMLInputElement>("color-intensity").value = String(s.colorIntensity);
+  $("color-intensity-val").textContent = `${s.colorIntensity}%`;
+
+  $<HTMLInputElement>("vol-game").value = String(s.gameVolume);
+  $("vol-game-val").textContent = `${s.gameVolume}%`;
+  $<HTMLInputElement>("vol-music").value = String(s.musicVolume);
+  $("vol-music-val").textContent = `${s.musicVolume}%`;
+  $<HTMLInputElement>("dual-vol-music").value = String(s.musicVolume);
+  $("dual-vol-music-val").textContent = `${s.musicVolume}%`;
+
+  $<HTMLInputElement>("loop-short-music").checked = s.loopShortMusic;
+  $<HTMLSelectElement>("quality-preset").value = s.quality;
+  $<HTMLSelectElement>("impact-mode").value = s.impactMode;
+  $<HTMLSelectElement>("aspect-mode").value = s.aspectMode;
+
+  $<HTMLSelectElement>("dual-color-filter").value = s.dualColorFilter;
+  $<HTMLInputElement>("dual-color-intensity").value = String(s.dualColorIntensity);
+  $("dual-color-intensity-val").textContent = `${s.dualColorIntensity}%`;
+  $<HTMLSelectElement>("dual-duration").value = s.dualDurationMode;
+  $<HTMLSelectElement>("dual-quality").value = s.dualQuality;
+  updateSafeZoneVisibility();
+}
+
+function persistCurrentSettings(): void {
+  saveUserSettings({
+    colorFilter: $<HTMLSelectElement>("color-filter").value as ColorFilterId,
+    colorIntensity: Number($<HTMLInputElement>("color-intensity").value),
+    gameVolume: Number($<HTMLInputElement>("vol-game").value),
+    musicVolume: Number($<HTMLInputElement>("vol-music").value),
+    loopShortMusic: $<HTMLInputElement>("loop-short-music").checked,
+    quality: $<HTMLSelectElement>("quality-preset").value as QualityPreset,
+    impactMode: $<HTMLSelectElement>("impact-mode").value as ImpactMode,
+    aspectMode: $<HTMLSelectElement>("aspect-mode").value as AspectMode,
+    dualColorFilter: $<HTMLSelectElement>("dual-color-filter").value as ColorFilterId,
+    dualColorIntensity: Number($<HTMLInputElement>("dual-color-intensity").value),
+    dualDurationMode: $<HTMLSelectElement>("dual-duration").value as DualPhotoDurationMode,
+    dualQuality: $<HTMLSelectElement>("dual-quality").value as DualPhotoQuality,
+  });
+}
+
 function wireEvents(): void {
-  // Populate WebGL2 filter presets (#1 = IG Hồng Mận Mờ)
-  const filterSel = $<HTMLSelectElement>("color-filter");
-  filterSel.innerHTML = COLOR_PRESETS.map(
-    (p, i) => `<option value="${p.id}"${i === 0 ? " selected" : ""}>${p.label}</option>`
+  const optionsHtml = COLOR_PRESETS.map(
+    (p) => `<option value="${p.id}">${p.label}</option>`
   ).join("");
+  const filterSel = $<HTMLSelectElement>("color-filter");
+  const dualFilterSel = $<HTMLSelectElement>("dual-color-filter");
+  filterSel.innerHTML = optionsHtml;
+  dualFilterSel.innerHTML = optionsHtml;
+  applyPersistedSettings();
+
+  $("mode-tab-highlight").addEventListener("click", () => switchMode("highlight"));
+  $("mode-tab-dual").addEventListener("click", () => switchMode("dual"));
 
   filterSel.addEventListener("change", () => {
     const meta = COLOR_PRESETS.find((p) => p.id === filterSel.value);
@@ -361,7 +861,18 @@ function wireEvents(): void {
       $("color-intensity-val").textContent = `${meta.defaultIntensity}%`;
     }
     $("custom-lut-row").classList.toggle("hidden", filterSel.value !== "custom_cube");
+    persistCurrentSettings();
     renderCurrentVideoFrame();
+  });
+
+  dualFilterSel.addEventListener("change", () => {
+    const meta = COLOR_PRESETS.find((p) => p.id === dualFilterSel.value);
+    if (meta) {
+      $<HTMLInputElement>("dual-color-intensity").value = String(meta.defaultIntensity);
+      $("dual-color-intensity-val").textContent = `${meta.defaultIntensity}%`;
+    }
+    persistCurrentSettings();
+    renderDualPreviewFrame();
   });
 
   $("btn-pick-lut").addEventListener("click", () => $("lut-input").click());
@@ -373,9 +884,11 @@ function wireEvents(): void {
       const parsed = parseCubeLut(txt);
       state.customLutContent = txt;
       state.gpu?.setCustomCubeLut(parsed);
+      state.splitGpu?.setCustomCubeLut(parsed);
       $("lut-filename").textContent = `${parsed.title} (${parsed.size}³)`;
       filterSel.value = "custom_cube";
       renderCurrentVideoFrame();
+      renderDualPreviewFrame();
       showToast(`Đã nạp 3D LUT ${file.name} lên GPU!`);
     } catch (err) {
       showToast((err as Error).message, true);
@@ -384,9 +897,31 @@ function wireEvents(): void {
 
   $("color-intensity").addEventListener("input", () => {
     $("color-intensity-val").textContent = `${$<HTMLInputElement>("color-intensity").value}%`;
+    persistCurrentSettings();
     renderCurrentVideoFrame();
   });
-  $("aspect-mode").addEventListener("change", renderCurrentVideoFrame);
+
+  $("dual-color-intensity").addEventListener("input", () => {
+    $("dual-color-intensity-val").textContent = `${$<HTMLInputElement>("dual-color-intensity").value}%`;
+    persistCurrentSettings();
+    renderDualPreviewFrame();
+  });
+
+  $("aspect-mode").addEventListener("change", () => {
+    updateSafeZoneVisibility();
+    persistCurrentSettings();
+    renderCurrentVideoFrame();
+  });
+
+  $("toggle-safezone").addEventListener("change", updateSafeZoneVisibility);
+  $("pan-x").addEventListener("input", () => {
+    $("pan-x-val").textContent = `${$<HTMLInputElement>("pan-x").value}%`;
+    renderCurrentVideoFrame();
+  });
+
+  $("impact-mode").addEventListener("change", persistCurrentSettings);
+  $("quality-preset").addEventListener("change", persistCurrentSettings);
+  $("loop-short-music").addEventListener("change", persistCurrentSettings);
 
   [
     ["vol-game", "vol-game-val", "%"],
@@ -394,8 +929,22 @@ function wireEvents(): void {
     ["game-offset-ms", "game-offset-ms-val", "ms"],
   ].forEach(([sid, vid, unit]) => {
     $(sid).addEventListener("input", () => {
-      $(vid).textContent = `${$<HTMLInputElement>(sid).value}${unit}`;
+      const val = $<HTMLInputElement>(sid).value;
+      $(vid).textContent = `${val}${unit}`;
+      if (sid === "vol-music") {
+        $<HTMLInputElement>("dual-vol-music").value = val;
+        $("dual-vol-music-val").textContent = `${val}%`;
+      }
+      persistCurrentSettings();
     });
+  });
+
+  $("dual-vol-music").addEventListener("input", () => {
+    const val = $<HTMLInputElement>("dual-vol-music").value;
+    $("dual-vol-music-val").textContent = `${val}%`;
+    $<HTMLInputElement>("vol-music").value = val;
+    $("vol-music-val").textContent = `${val}%`;
+    persistCurrentSettings();
   });
 
   document.querySelectorAll<HTMLButtonElement>(".offset-chip").forEach((chip) => {
@@ -415,15 +964,147 @@ function wireEvents(): void {
   });
 
   $("audio-dropzone").addEventListener("click", () => $("audio-input").click());
+  $("dual-audio-dropzone").addEventListener("click", () => $("audio-input").click());
   $("audio-input").addEventListener("change", (e) => {
     const f = (e.target as HTMLInputElement).files?.[0];
     if (f) void handleAudioFile(f);
   });
 
-  // Live WebGL2 playback loop
+  const saveVaultHandler = async () => {
+    if (!state.musicRawFile || !state.musicAudio) {
+      showToast("Hãy nạp một file nhạc trước khi lưu vào Kho.", true);
+      return;
+    }
+    try {
+      await saveFavoriteTrack(
+        state.musicRawFile.name,
+        state.musicRawFile.buffer,
+        state.musicAudio.duration,
+        state.musicRawFile.mimeType
+      );
+      await refreshVaultUI();
+      showToast(`Đã lưu "${state.musicRawFile.name}" vào Kho nhạc tủ!`);
+    } catch (err) {
+      showToast((err as Error).message, true);
+    }
+  };
+  $("btn-save-vault").addEventListener("click", () => void saveVaultHandler());
+  $("btn-dual-save-vault").addEventListener("click", () => void saveVaultHandler());
+
+  // Tab 2 Photo dropzones & controls
+  $("photo-top-dropzone").addEventListener("click", () => $("photo-top-input").click());
+  $("photo-top-input").addEventListener("change", (e) => {
+    const f = (e.target as HTMLInputElement).files?.[0];
+    if (f) void handleDualPhotoFile("top", f);
+  });
+  $("photo-bottom-dropzone").addEventListener("click", () => $("photo-bottom-input").click());
+  $("photo-bottom-input").addEventListener("change", (e) => {
+    const f = (e.target as HTMLInputElement).files?.[0];
+    if (f) void handleDualPhotoFile("bottom", f);
+  });
+
+  $("dual-top-zoom").addEventListener("input", () => {
+    const v = Number($<HTMLInputElement>("dual-top-zoom").value);
+    $("dual-top-zoom-val").textContent = `${v}%`;
+    state.topTransform.zoom = v / 100;
+    renderDualPreviewFrame();
+  });
+  $("dual-bottom-zoom").addEventListener("input", () => {
+    const v = Number($<HTMLInputElement>("dual-bottom-zoom").value);
+    $("dual-bottom-zoom-val").textContent = `${v}%`;
+    state.bottomTransform.zoom = v / 100;
+    renderDualPreviewFrame();
+  });
+  $("btn-dual-reset-xform").addEventListener("click", () => {
+    state.topTransform = { panX: 0, panY: 0, zoom: 1.0 };
+    state.bottomTransform = { panX: 0, panY: 0, zoom: 1.0 };
+    $<HTMLInputElement>("dual-top-zoom").value = "100";
+    $("dual-top-zoom-val").textContent = "100%";
+    $<HTMLInputElement>("dual-bottom-zoom").value = "100";
+    $("dual-bottom-zoom-val").textContent = "100%";
+    renderDualPreviewFrame();
+  });
+
+  $("dual-duration").addEventListener("change", () => {
+    persistCurrentSettings();
+    recomputeDualDurationAndBeats();
+  });
+  $("dual-quality").addEventListener("change", persistCurrentSettings);
+  $("dual-drop-time").addEventListener("input", () => {
+    state.dualDropTime = Number($<HTMLInputElement>("dual-drop-time").value);
+    $("dual-drop-val").textContent = `${state.dualDropTime.toFixed(1)}s`;
+    renderDualPreviewFrame(state.dualDropTime);
+  });
+
+  // Direct touch/pointer pan on top & bottom halves of #dual-preview-canvas
+  const dualCanvas = $<HTMLCanvasElement>("dual-preview-canvas");
+  let dragSlot: "top" | "bottom" | null = null;
+  let lastClientX = 0;
+  let lastClientY = 0;
+  dualCanvas.addEventListener("pointerdown", (e) => {
+    const rect = dualCanvas.getBoundingClientRect();
+    const relY = (e.clientY - rect.top) / Math.max(1, rect.height);
+    dragSlot = relY < 0.5 ? "top" : "bottom";
+    lastClientX = e.clientX;
+    lastClientY = e.clientY;
+    dualCanvas.setPointerCapture(e.pointerId);
+  });
+  dualCanvas.addEventListener("pointermove", (e) => {
+    if (!dragSlot) return;
+    const rect = dualCanvas.getBoundingClientRect();
+    const dx = (e.clientX - lastClientX) / Math.max(1, rect.width);
+    const dy = (e.clientY - lastClientY) / Math.max(1, rect.height * 0.5);
+    lastClientX = e.clientX;
+    lastClientY = e.clientY;
+    const target = dragSlot === "top" ? state.topTransform : state.bottomTransform;
+    target.panX = Math.max(-0.45, Math.min(0.45, target.panX + dx));
+    target.panY = Math.max(-0.45, Math.min(0.45, target.panY + dy));
+    renderDualPreviewFrame();
+  });
+  const endDualDrag = () => {
+    dragSlot = null;
+  };
+  dualCanvas.addEventListener("pointerup", endDualDrag);
+  dualCanvas.addEventListener("pointercancel", endDualDrag);
+
+  $("btn-dual-play").addEventListener("click", startDualPreview);
+  $<HTMLInputElement>("dual-seek-bar").addEventListener("input", () => {
+    stopDualPreview();
+    renderDualPreviewFrame(Number($<HTMLInputElement>("dual-seek-bar").value));
+  });
+
+  // Hold-to-Compare in Tab 1 (canvas) and Tab 2 (dedicated button)
+  const setCompare = (active: boolean) => {
+    state.bypassColor = active;
+    $("compare-badge").classList.toggle("hidden", !active);
+    if (state.activeMode === "highlight") {
+      renderCurrentVideoFrame();
+    } else {
+      renderDualPreviewFrame();
+    }
+  };
+  const previewCanvas = $<HTMLCanvasElement>("preview-canvas");
+  previewCanvas.addEventListener("pointerdown", () => {
+    if (state.track) setCompare(true);
+  });
+  ["pointerup", "pointerleave", "pointercancel"].forEach((evt) => {
+    previewCanvas.addEventListener(evt, () => {
+      if (state.bypassColor) setCompare(false);
+    });
+  });
+
+  const btnDualCmp = $("btn-dual-compare");
+  btnDualCmp.addEventListener("pointerdown", () => setCompare(true));
+  ["pointerup", "pointerleave", "pointercancel"].forEach((evt) => {
+    btnDualCmp.addEventListener(evt, () => {
+      if (state.bypassColor) setCompare(false);
+    });
+  });
+
+  // Live WebGL2 playback loop for Highlight Tab
   const video = $<HTMLVideoElement>("source-video");
   const loop = () => {
-    if (!video.paused && !video.ended) {
+    if (!video.paused && !video.ended && state.activeMode === "highlight") {
       renderCurrentVideoFrame();
       $<HTMLInputElement>("seek-bar").value = String(video.currentTime);
       $("timecode-text").textContent = formatTime(video.currentTime);
@@ -455,13 +1136,49 @@ function wireEvents(): void {
     video.currentTime = Number($<HTMLInputElement>("seek-bar").value);
   });
 
+  // Interactive Cut-Map (click toggles Keep/Cut & selects segment for -0.2s/+0.2s nudging)
   $("cutmap-canvas").addEventListener("click", (e) => {
     if (!state.track) return;
     const rect = $("cutmap-canvas").getBoundingClientRect();
     const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
-    video.currentTime = ratio * state.track.durationSec;
+    const clickTime = ratio * state.track.durationSec;
+    video.currentTime = clickTime;
     switchTab("live");
+
+    const hitIdx = state.segments.findIndex((s) => clickTime >= s.start && clickTime <= s.end);
+    if (hitIdx >= 0) {
+      state.selectedSegmentIdx = hitIdx;
+      // Avoid toggling away the sole remaining kept segment if there is only 1 segment total
+      if (state.segments.length > 1) {
+        state.segments = toggleSegmentKeep(state.segments, hitIdx);
+        syncSegmentsToKeepBad();
+      }
+      drawCutMap();
+    }
   });
+
+  $("btn-seg-toggle").addEventListener("click", () => {
+    if (state.selectedSegmentIdx < 0) return;
+    state.segments = toggleSegmentKeep(state.segments, state.selectedSegmentIdx);
+    syncSegmentsToKeepBad();
+    drawCutMap();
+  });
+  const applyEdgeNudge = (edge: "start" | "end", delta: number) => {
+    if (!state.track || state.selectedSegmentIdx < 0) return;
+    state.segments = nudgeSegmentEdge(
+      state.segments,
+      state.selectedSegmentIdx,
+      edge,
+      delta,
+      state.track.durationSec
+    );
+    syncSegmentsToKeepBad();
+    drawCutMap();
+  };
+  $("btn-seg-start-minus").addEventListener("click", () => applyEdgeNudge("start", -0.2));
+  $("btn-seg-start-plus").addEventListener("click", () => applyEdgeNudge("start", 0.2));
+  $("btn-seg-end-minus").addEventListener("click", () => applyEdgeNudge("end", -0.2));
+  $("btn-seg-end-plus").addEventListener("click", () => applyEdgeNudge("end", 0.2));
 
   $("music-canvas").addEventListener("click", (e) => {
     if (!state.musicScan) return;
@@ -472,14 +1189,14 @@ function wireEvents(): void {
   });
 
   $("btn-preview-music").addEventListener("click", () => {
-    const audioInput = $<HTMLInputElement>("audio-input").files?.[0];
-    if (!audioInput) return;
+    if (!state.musicRawFile) return;
     if (state.musicAudioEl && !state.musicAudioEl.paused) {
       state.musicAudioEl.pause();
       $("btn-preview-music").textContent = "Nghe thử 5s";
       return;
     }
-    const url = URL.createObjectURL(audioInput);
+    const blob = new Blob([state.musicRawFile.buffer.slice(0)], { type: state.musicRawFile.mimeType });
+    const url = URL.createObjectURL(blob);
     const a = new Audio(url);
     a.currentTime = state.musicStartSec;
     a.volume = Math.min(1, Number($<HTMLInputElement>("vol-music").value) / 100);
@@ -493,7 +1210,6 @@ function wireEvents(): void {
     }, 5000);
   });
 
-  // Scan banners on GPU
   $("btn-scan-banners").addEventListener("click", async () => {
     if (!state.track) {
       showToast("Hãy chọn Video Game trước!", true);
@@ -505,6 +1221,8 @@ function wireEvents(): void {
       const res = await scanBannersHardware(state.track, (pct, msg) => setProgress(pct, msg));
       state.badSegments = res.badSegments;
       state.keepSegments = res.keepSegments;
+      state.segments = buildTimelineSegments(res.keepSegments, res.badSegments, state.track.durationSec);
+      state.selectedSegmentIdx = state.segments.length ? 0 : -1;
       drawCutMap();
       showToast(`Xong! Giữ ${res.keepSegments.length} đoạn sạch, loại ${res.badSegments.length} banner.`);
     } catch (err) {
@@ -514,7 +1232,6 @@ function wireEvents(): void {
     }
   });
 
-  // Auto-Sync
   $("btn-auto-sync").addEventListener("click", async () => {
     if (!state.track) {
       showToast("Hãy chọn Video Game trước!", true);
@@ -540,7 +1257,6 @@ function wireEvents(): void {
     }
   });
 
-  // Instant 5s Web Audio sync test
   $("btn-sync-5s").addEventListener("click", () => {
     if (!state.track) {
       showToast("Hãy chọn Video Game trước!", true);
@@ -564,26 +1280,84 @@ function wireEvents(): void {
     }, 5200);
   });
 
-  // Export Hardware MP4
-  $("btn-export").addEventListener("click", async () => {
-    if (!state.track) {
-      showToast("Hãy chọn Video Game trước!", true);
-      return;
-    }
-    const btnExport = $<HTMLButtonElement>("btn-export");
+  const handleExportResult = (result: Awaited<ReturnType<typeof exportHardwareMp4>>, filename: string) => {
+    state.exportedBlob = result.blob;
+    state.exportedFilename = filename;
+    if (state.exportedUrl) URL.revokeObjectURL(state.exportedUrl);
+    state.exportedUrl = URL.createObjectURL(result.blob);
+
+    const expVideo = $<HTMLVideoElement>("exported-video");
+    expVideo.src = state.exportedUrl;
+    $("tab-exported").removeAttribute("disabled");
+    switchTab("exported");
+    $("btn-save-album").classList.remove("hidden");
+
+    const diagEl = $("audio-diag");
+    const pktCount = (result.audioPacketCount ?? 0).toLocaleString("vi-VN");
+    diagEl.textContent =
+      result.audioCodec === "aac"
+        ? `Audio: ${result.audioEngineLabel || "AAC"} · ${pktCount} gói`
+        : `Audio: Không có track tiếng`;
+    diagEl.classList.remove("hidden", "error");
+
+    playExportDoneChime();
+    if (result.warning) showToast(result.warning);
+    showToast(`Xuất xong ${result.width}x${result.height} @ ${result.fps}fps (${(result.blob.size / 1048576).toFixed(1)}MB)!`);
+  };
+
+  const runWithExportLock = async (
+    task: (signal: AbortSignal) => Promise<{ res: Awaited<ReturnType<typeof exportHardwareMp4>>; filename: string }>
+  ) => {
+    const btnHighlight = $<HTMLButtonElement>("btn-export");
+    const btnDual = $<HTMLButtonElement>("btn-dual-export");
     const btnCancel = $<HTMLButtonElement>("btn-cancel");
-    btnExport.disabled = true;
+    btnHighlight.disabled = true;
+    btnDual.disabled = true;
     btnCancel.classList.remove("hidden");
+
     const ac = new AbortController();
     state.exportAbort = ac;
     const diagEl = $("audio-diag");
     diagEl.classList.add("hidden");
     diagEl.classList.remove("error");
 
+    const wakeLock = await acquireWakeLock();
     try {
-      const result = await exportHardwareMp4({
-        track: state.track,
+      const { res, filename } = await task(ac.signal);
+      handleExportResult(res, filename);
+    } catch (err) {
+      const msg = (err as Error).message;
+      diagEl.textContent = `Lỗi Audio/Export: ${msg}`;
+      diagEl.classList.add("error");
+      diagEl.classList.remove("hidden");
+      setProgress(0, msg);
+      showToast(msg, true);
+    } finally {
+      releaseWakeLock(wakeLock);
+      btnHighlight.disabled = false;
+      btnDual.disabled = false;
+      btnCancel.classList.add("hidden");
+      state.exportAbort = null;
+    }
+  };
+
+  // Export Tab 1 Highlight Video
+  $("btn-export").addEventListener("click", () => {
+    if (!state.track) {
+      showToast("Hãy chọn Video Game trước!", true);
+      return;
+    }
+    if (!state.keepSegments.length) {
+      showToast("Tất cả các đoạn đang bị Cắt (Đỏ) — hãy giữ ít nhất 1 đoạn Xanh!", true);
+      return;
+    }
+    void runWithExportLock(async (signal) => {
+      const res = await exportHardwareMp4({
+        track: state.track!,
         keepSegments: state.keepSegments,
+        cutTimestamps: computeCutTimestamps(state.keepSegments),
+        impactMode: $<HTMLSelectElement>("impact-mode").value as ImpactMode,
+        panX: Number($<HTMLInputElement>("pan-x").value || 0) / 100,
         gameAudio: state.gameAudio,
         musicAudio: state.musicAudio,
         musicStartSec: state.musicStartSec,
@@ -597,41 +1371,43 @@ function wireEvents(): void {
         colorFilter: filterSel.value as ColorFilterId,
         colorIntensity: Number($<HTMLInputElement>("color-intensity").value) / 100,
         customLutContent: state.customLutContent,
-        signal: ac.signal,
+        signal,
         onProgress: (p) => setProgress(p.percent, p.message, p.speedX),
       });
+      return { res, filename: "BeatCut_Highlight_HW.mp4" };
+    });
+  });
 
-      state.exportedBlob = result.blob;
-      if (state.exportedUrl) URL.revokeObjectURL(state.exportedUrl);
-      state.exportedUrl = URL.createObjectURL(result.blob);
-
-      const expVideo = $<HTMLVideoElement>("exported-video");
-      expVideo.src = state.exportedUrl;
-      $("tab-exported").removeAttribute("disabled");
-      switchTab("exported");
-      $("btn-save-album").classList.remove("hidden");
-
-      const pktCount = (result.audioPacketCount ?? 0).toLocaleString("vi-VN");
-      diagEl.textContent =
-        result.audioCodec === "aac"
-          ? `Audio: ${result.audioEngineLabel || "AAC"} · ${pktCount} gói`
-          : `Audio: Không có track tiếng`;
-      diagEl.classList.remove("hidden");
-
-      if (result.warning) showToast(result.warning);
-      showToast(`Xuất xong ${result.width}x${result.height} @ ${result.fps}fps (${(result.blob.size / 1048576).toFixed(1)}MB)!`);
-    } catch (err) {
-      const msg = (err as Error).message;
-      diagEl.textContent = `Lỗi Audio/Export: ${msg}`;
-      diagEl.classList.add("error");
-      diagEl.classList.remove("hidden");
-      setProgress(0, msg);
-      showToast(msg, true);
-    } finally {
-      btnExport.disabled = false;
-      btnCancel.classList.add("hidden");
-      state.exportAbort = null;
+  // Export Tab 2 Dual-Photo Split Blur-Pulse
+  $("btn-dual-export").addEventListener("click", () => {
+    if (!state.topBitmap || !state.bottomBitmap) {
+      showToast("Hãy chọn đủ cả Ảnh Trên và Ảnh Dưới trước!", true);
+      return;
     }
+    stopDualPreview();
+    void runWithExportLock(async (signal) => {
+      const res = await exportDualPhotoVideo({
+        topImage: state.topBitmap!,
+        bottomImage: state.bottomBitmap!,
+        topTransform: { ...state.topTransform },
+        bottomTransform: { ...state.bottomTransform },
+        musicAudio: state.musicAudio,
+        musicStartSec: 0,
+        musicVolume: Number($<HTMLInputElement>("dual-vol-music").value) / 100,
+        loopShortMusic: true,
+        forceFallbackAudio,
+        durationSec: state.dualDurationSec,
+        beatTimes: state.dualBeatTimes,
+        dropTime: state.dualDropTime,
+        quality: $<HTMLSelectElement>("dual-quality").value as DualPhotoQuality,
+        colorFilter: dualFilterSel.value as ColorFilterId,
+        colorIntensity: Number($<HTMLInputElement>("dual-color-intensity").value) / 100,
+        customLutContent: state.customLutContent,
+        signal,
+        onProgress: (p) => setProgress(p.percent, p.message, p.speedX),
+      });
+      return { res, filename: "BeatCut_2AnhGiatMo.mp4" };
+    });
   });
 
   $("btn-cancel").addEventListener("click", () => {
@@ -640,7 +1416,7 @@ function wireEvents(): void {
 
   $("btn-save-album").addEventListener("click", async () => {
     if (!state.exportedBlob || !state.exportedUrl) return;
-    const file = new File([state.exportedBlob], "BeatCut_HW.mp4", { type: "video/mp4" });
+    const file = new File([state.exportedBlob], state.exportedFilename, { type: "video/mp4" });
     const isMobile = /Android|iPhone|iPad|iPod/i.test(navigator.userAgent);
     if (isMobile && navigator.share && navigator.canShare?.({ files: [file] })) {
       try {
@@ -652,7 +1428,7 @@ function wireEvents(): void {
     }
     const a = document.createElement("a");
     a.href = state.exportedUrl;
-    a.download = "BeatCut_HW.mp4";
+    a.download = state.exportedFilename;
     document.body.appendChild(a);
     a.click();
     a.remove();
@@ -663,6 +1439,7 @@ function wireEvents(): void {
 }
 
 setupEnvironmentAndPWA();
-initGpuPreview();
+initGpuProcessors();
 wireEvents();
 drawCutMap();
+void refreshVaultUI();

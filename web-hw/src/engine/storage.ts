@@ -1,0 +1,228 @@
+import type {
+  AspectMode,
+  ColorFilterId,
+  DualPhotoDurationMode,
+  DualPhotoQuality,
+  FavoriteTrackMeta,
+  FavoriteTrackRecord,
+  ImpactMode,
+  QualityPreset,
+  UserSettings,
+} from "./types";
+
+const SETTINGS_KEY = "beatcut_hw_settings_v1";
+const DB_NAME = "beatcut-hw-vault";
+const DB_VERSION = 1;
+const STORE_NAME = "tracks";
+export const MAX_FAVORITE_TRACKS = 5;
+
+export const DEFAULT_USER_SETTINGS: UserSettings = {
+  colorFilter: "ig_plum_rose_matte",
+  colorIntensity: 85,
+  gameVolume: 35,
+  musicVolume: 100,
+  loopShortMusic: true,
+  quality: "720p_fast",
+  impactMode: "none",
+  aspectMode: "original",
+  dualColorFilter: "film_vintage_sharp",
+  dualColorIntensity: 85,
+  dualDurationMode: "15",
+  dualQuality: "1080p60",
+};
+
+const VALID_FILTERS = new Set<ColorFilterId>([
+  "ig_plum_rose_matte",
+  "film_vintage_sharp",
+  "none",
+  "ig_mist_pink",
+  "ig_dark_ff",
+  "ig_vintage_film",
+  "custom_cube",
+]);
+const VALID_ASPECTS = new Set<AspectMode>(["original", "9_16_tiktok", "9_16_blur_bg"]);
+const VALID_QUALITIES = new Set<QualityPreset>(["720p_fast", "1080p_original"]);
+const VALID_IMPACTS = new Set<ImpactMode>(["none", "zoom_punch", "soft_flash"]);
+const VALID_DUAL_DURS = new Set<DualPhotoDurationMode>(["15", "20", "full"]);
+const VALID_DUAL_QUALS = new Set<DualPhotoQuality>(["1080p60", "720p30"]);
+
+function clampNum(v: unknown, min: number, max: number, fallback: number): number {
+  const n = typeof v === "number" ? v : Number(v);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(min, Math.min(max, n));
+}
+
+export function sanitizeUserSettings(raw: Partial<UserSettings> | null | undefined): UserSettings {
+  const d = DEFAULT_USER_SETTINGS;
+  if (!raw || typeof raw !== "object") return { ...d };
+  const colorFilter = VALID_FILTERS.has(raw.colorFilter as ColorFilterId)
+    ? (raw.colorFilter as ColorFilterId)
+    : d.colorFilter;
+  const dualColorFilter = VALID_FILTERS.has(raw.dualColorFilter as ColorFilterId)
+    ? (raw.dualColorFilter as ColorFilterId)
+    : d.dualColorFilter;
+
+  return {
+    colorFilter: colorFilter === "custom_cube" ? d.colorFilter : colorFilter,
+    colorIntensity: Math.round(clampNum(raw.colorIntensity, 0, 100, d.colorIntensity)),
+    gameVolume: Math.round(clampNum(raw.gameVolume, 0, 150, d.gameVolume)),
+    musicVolume: Math.round(clampNum(raw.musicVolume, 0, 150, d.musicVolume)),
+    loopShortMusic: typeof raw.loopShortMusic === "boolean" ? raw.loopShortMusic : d.loopShortMusic,
+    quality: VALID_QUALITIES.has(raw.quality as QualityPreset) ? (raw.quality as QualityPreset) : d.quality,
+    impactMode: VALID_IMPACTS.has(raw.impactMode as ImpactMode) ? (raw.impactMode as ImpactMode) : d.impactMode,
+    aspectMode: VALID_ASPECTS.has(raw.aspectMode as AspectMode) ? (raw.aspectMode as AspectMode) : d.aspectMode,
+    dualColorFilter: dualColorFilter === "custom_cube" ? d.dualColorFilter : dualColorFilter,
+    dualColorIntensity: Math.round(clampNum(raw.dualColorIntensity, 0, 100, d.dualColorIntensity)),
+    dualDurationMode: VALID_DUAL_DURS.has(raw.dualDurationMode as DualPhotoDurationMode)
+      ? (raw.dualDurationMode as DualPhotoDurationMode)
+      : d.dualDurationMode,
+    dualQuality: VALID_DUAL_QUALS.has(raw.dualQuality as DualPhotoQuality)
+      ? (raw.dualQuality as DualPhotoQuality)
+      : d.dualQuality,
+  };
+}
+
+export function loadUserSettings(storageObj?: Pick<Storage, "getItem"> | null): UserSettings {
+  try {
+    const store = storageObj !== undefined ? storageObj : typeof localStorage !== "undefined" ? localStorage : null;
+    if (!store) return { ...DEFAULT_USER_SETTINGS };
+    const raw = store.getItem(SETTINGS_KEY);
+    if (!raw) return { ...DEFAULT_USER_SETTINGS };
+    return sanitizeUserSettings(JSON.parse(raw) as Partial<UserSettings>);
+  } catch {
+    return { ...DEFAULT_USER_SETTINGS };
+  }
+}
+
+export function saveUserSettings(
+  partial: Partial<UserSettings>,
+  storageObj?: Pick<Storage, "getItem" | "setItem"> | null
+): UserSettings {
+  const merged = sanitizeUserSettings({ ...loadUserSettings(storageObj), ...partial });
+  try {
+    const store = storageObj !== undefined ? storageObj : typeof localStorage !== "undefined" ? localStorage : null;
+    if (store) {
+      store.setItem(SETTINGS_KEY, JSON.stringify(merged));
+    }
+  } catch {
+    // Ignore storage quota errors cleanly
+  }
+  return merged;
+}
+
+function openVaultDB(): Promise<IDBDatabase> {
+  return new Promise((resolve, reject) => {
+    if (typeof indexedDB === "undefined") {
+      reject(new Error("Trình duyệt không hỗ trợ IndexedDB cho Kho nhạc tủ."));
+      return;
+    }
+    const req = indexedDB.open(DB_NAME, DB_VERSION);
+    req.onupgradeneeded = () => {
+      const db = req.result;
+      if (!db.objectStoreNames.contains(STORE_NAME)) {
+        db.createObjectStore(STORE_NAME, { keyPath: "id" });
+      }
+    };
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error || new Error("Không mở được Kho nhạc IndexedDB."));
+  });
+}
+
+function toMeta(rec: FavoriteTrackRecord): FavoriteTrackMeta {
+  return {
+    id: rec.id,
+    name: rec.name,
+    durationSec: rec.durationSec,
+    mimeType: rec.mimeType,
+    savedAt: rec.savedAt,
+  };
+}
+
+export async function listFavoriteTracks(): Promise<FavoriteTrackMeta[]> {
+  const db = await openVaultDB();
+  try {
+    return await new Promise<FavoriteTrackMeta[]>((resolve, reject) => {
+      const tx = db.transaction(STORE_NAME, "readonly");
+      const req = tx.objectStore(STORE_NAME).getAll();
+      req.onsuccess = () => {
+        const list = ((req.result as FavoriteTrackRecord[]) || []).map(toMeta);
+        list.sort((a, b) => b.savedAt - a.savedAt);
+        resolve(list);
+      };
+      req.onerror = () => reject(req.error || new Error("Lỗi đọc danh sách Kho nhạc tủ."));
+    });
+  } finally {
+    db.close();
+  }
+}
+
+export async function saveFavoriteTrack(
+  name: string,
+  buffer: ArrayBuffer,
+  durationSec: number,
+  mimeType: string
+): Promise<FavoriteTrackMeta> {
+  const cleanName = (name || "Nhac_yeu_thich.mp3").trim();
+  const safeCopy = buffer.slice(0);
+  const db = await openVaultDB();
+  try {
+    const existing = await new Promise<FavoriteTrackRecord[]>((resolve, reject) => {
+      const tx = db.transaction(STORE_NAME, "readonly");
+      const req = tx.objectStore(STORE_NAME).getAll();
+      req.onsuccess = () => resolve((req.result as FavoriteTrackRecord[]) || []);
+      req.onerror = () => reject(req.error || new Error("Lỗi kiểm tra Kho nhạc tủ."));
+    });
+
+    const duplicate = existing.find((t) => t.name === cleanName);
+    if (!duplicate && existing.length >= MAX_FAVORITE_TRACKS) {
+      throw new Error(`Kho nhạc tủ tối đa ${MAX_FAVORITE_TRACKS} bài — hãy xóa bớt 1 bài trước khi lưu mới.`);
+    }
+
+    const rec: FavoriteTrackRecord = {
+      id: duplicate ? duplicate.id : `trk_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+      name: cleanName,
+      durationSec: Math.max(0, Number.isFinite(durationSec) ? durationSec : 0),
+      mimeType: mimeType || "audio/mpeg",
+      savedAt: Date.now(),
+      buffer: safeCopy,
+    };
+
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(STORE_NAME, "readwrite");
+      tx.objectStore(STORE_NAME).put(rec);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error || new Error("Không lưu được bài nhạc vào Kho tủ."));
+    });
+    return toMeta(rec);
+  } finally {
+    db.close();
+  }
+}
+
+export async function getFavoriteTrack(id: string): Promise<FavoriteTrackRecord | null> {
+  const db = await openVaultDB();
+  try {
+    return await new Promise<FavoriteTrackRecord | null>((resolve, reject) => {
+      const tx = db.transaction(STORE_NAME, "readonly");
+      const req = tx.objectStore(STORE_NAME).get(id);
+      req.onsuccess = () => resolve((req.result as FavoriteTrackRecord) || null);
+      req.onerror = () => reject(req.error || new Error("Không đọc được file nhạc trong Kho tủ."));
+    });
+  } finally {
+    db.close();
+  }
+}
+
+export async function deleteFavoriteTrack(id: string): Promise<void> {
+  const db = await openVaultDB();
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(STORE_NAME, "readwrite");
+      tx.objectStore(STORE_NAME).delete(id);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error || new Error("Không xóa được bài nhạc trong Kho tủ."));
+    });
+  } finally {
+    db.close();
+  }
+}

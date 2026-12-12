@@ -1,4 +1,4 @@
-const CACHE_NAME = "beatcut-hw-v5";
+const CACHE_NAME = "beatcut-hw-v6";
 const CORE_ASSETS = ["/", "/index.html", "/manifest.json", "/icon-192.png", "/icon-512.png"];
 
 self.addEventListener("install", (event) => {
@@ -24,10 +24,10 @@ self.addEventListener("fetch", (event) => {
   if (url.origin !== self.location.origin) return;
   if (url.protocol === "blob:" || url.protocol === "data:") return;
 
-  // Network-first for HTML/navigation so new Vercel deploys never load stale asset hashes
+  // Network-first (bypass HTTP cache) for HTML/navigation so new deploys never load stale asset hashes
   if (req.mode === "navigate" || url.pathname === "/" || url.pathname.endsWith(".html")) {
     event.respondWith(
-      fetch(req)
+      fetch(req, { cache: "no-store" })
         .then((res) => {
           if (res.ok) {
             const clone = res.clone();

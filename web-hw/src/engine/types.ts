@@ -6,15 +6,78 @@ export interface TimeInterval {
 
 export type ColorFilterId =
   | "ig_plum_rose_matte"
+  | "film_vintage_sharp"
   | "none"
   | "ig_mist_pink"
   | "ig_dark_ff"
   | "ig_vintage_film"
   | "custom_cube";
 
-export type AspectMode = "original" | "9_16_tiktok";
+export type AspectMode = "original" | "9_16_tiktok" | "9_16_blur_bg";
 
 export type QualityPreset = "720p_fast" | "1080p_original";
+
+export type ImpactMode = "none" | "zoom_punch" | "soft_flash";
+
+export interface CutSegment {
+  start: number;
+  end: number;
+  keep: boolean;
+  label: "clean" | "banner";
+}
+
+export interface PhotoTransform {
+  panX: number; // -0.5 .. 0.5
+  panY: number; // -0.5 .. 0.5
+  zoom: number; // 1.0 .. 2.2
+}
+
+export type DualPhotoDurationMode = "15" | "20" | "full";
+
+export type DualPhotoQuality = "1080p60" | "720p30";
+
+export interface UserSettings {
+  colorFilter: ColorFilterId;
+  colorIntensity: number;
+  gameVolume: number;
+  musicVolume: number;
+  loopShortMusic: boolean;
+  quality: QualityPreset;
+  impactMode: ImpactMode;
+  aspectMode: AspectMode;
+  dualColorFilter: ColorFilterId;
+  dualColorIntensity: number;
+  dualDurationMode: DualPhotoDurationMode;
+  dualQuality: DualPhotoQuality;
+}
+
+export interface FavoriteTrackMeta {
+  id: string;
+  name: string;
+  durationSec: number;
+  mimeType: string;
+  savedAt: number;
+}
+
+export interface FavoriteTrackRecord extends FavoriteTrackMeta {
+  buffer: ArrayBuffer;
+}
+
+export interface BeatChoreography {
+  durationSec: number;
+  beatTimes: number[];
+  dropTime: number;
+}
+
+export interface BlurPulseFrameState {
+  fadeDark: number;
+  fadeBlur: number;
+  pulseAmount: number;
+  preDropDip: number;
+  dropAmount: number;
+  lightLeakBoost: number;
+  timeSec: number;
+}
 
 export interface DemuxedSample {
   data: Uint8Array;
@@ -80,6 +143,9 @@ export interface ExportProgress {
 export interface ExportOptions {
   track: DemuxedVideoTrack;
   keepSegments: TimeInterval[];
+  cutTimestamps?: number[];
+  impactMode?: ImpactMode;
+  panX?: number;
   gameAudio: AudioBuffer | null;
   musicAudio: AudioBuffer | null;
   musicStartSec: number;
@@ -92,6 +158,27 @@ export interface ExportOptions {
   quality: QualityPreset;
   colorFilter: ColorFilterId;
   colorIntensity: number; // 0..1
+  customLutContent?: string | null;
+  signal?: AbortSignal;
+  onProgress?: (p: ExportProgress) => void;
+}
+
+export interface DualPhotoExportOptions {
+  topImage: ImageBitmap;
+  bottomImage: ImageBitmap;
+  topTransform: PhotoTransform;
+  bottomTransform: PhotoTransform;
+  musicAudio: AudioBuffer | null;
+  musicStartSec: number;
+  musicVolume: number;
+  loopShortMusic: boolean;
+  forceFallbackAudio?: boolean;
+  durationSec: number;
+  beatTimes: number[];
+  dropTime: number;
+  quality: DualPhotoQuality;
+  colorFilter: ColorFilterId;
+  colorIntensity: number;
   customLutContent?: string | null;
   signal?: AbortSignal;
   onProgress?: (p: ExportProgress) => void;

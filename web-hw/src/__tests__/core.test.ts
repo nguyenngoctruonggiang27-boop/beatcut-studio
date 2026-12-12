@@ -10,6 +10,16 @@ import {
 } from "../engine/bannerDetector";
 import { buildAacAudioSpecificConfig, stripAdtsHeaderIfPresent } from "../engine/aacUtils";
 import {
+  analyzeBeatsAndDrop,
+  buildTimelineSegments,
+  computeBlurPulseState,
+  computeCutTimestamps,
+  nudgeSegmentEdge,
+  splitKeepAndBad,
+  toggleSegmentKeep,
+} from "../engine/beatChoreographer";
+import { DEFAULT_USER_SETTINGS, loadUserSettings, saveUserSettings } from "../engine/storage";
+import {
   computeGameAudioTrimWindow,
   estimateAVOffsetFromSignals,
   mixStereoAudioPCM,
@@ -262,5 +272,93 @@ describe("BeatCut Hardware Edition Core Engine", () => {
     // 9-byte ADTS header with CRC (protection_absent=0 -> 0xFF 0xF0 ...)
     const withAdts9 = new Uint8Array([0xff, 0xf0, 0x4c, 0x80, 0x02, 0x00, 0xfc, 0xaa, 0xbb, 0x21, 0x99]);
     expect(Array.from(stripAdtsHeaderIfPresent(withAdts9))).toEqual([0x21, 0x99]);
+  });
+
+  it("analyzes beats + drop in 25%-70% window and drives Blur-Pulse & Drop choreography", () => {
+    const sr = 16000;
+    const dur = 12;
+    const pcm = new Float32Array(sr * dur);
+    // Steady quiet kicks at 1s, 2s, 3s, 4s
+    for (const sec of [1.0, 2.0, 3.0, 4.0]) {
+      const i0 = Math.floor(sec * sr);
+      for (let k = 0; k < Math.floor(0.15 * sr); k++) {
+        pcm[i0 + k] = 0.22 * Math.sin((2 * Math.PI * 85 * k) / sr) * Math.exp(-k / 1200);
+      }
+    }
+    // Huge bass drop starting at 6.0s (50% of 12s -> well within 25%..70%)
+    for (let sec = 6.0; sec < 11.5; sec += 0.5) {
+      const i0 = Math.floor(sec * sr);
+      for (let k = 0; k < Math.floor(0.25 * sr) && i0 + k < pcm.length; k++) {
+        pcm[i0 + k] = 0.92 * Math.sin((2 * Math.PI * 70 * k) / sr) * Math.exp(-k / 2400);
+      }
+    }
+
+    const res = analyzeBeatsAndDrop(pcm, sr, 12);
+    expect(res.durationSec).toBe(12);
+    expect(res.beatTimes.length).toBeGreaterThanOrEqual(4);
+    expect(res.dropTime).toBeGreaterThanOrEqual(12 * 0.25);
+    expect(res.dropTime).toBeLessThanOrEqual(12 * 0.70 + 0.15);
+
+    const stIntro = computeBlurPulseState(0.0, 12, res.beatTimes, 6.0);
+    expect(stIntro.fadeBlur).toBeGreaterThan(0.9);
+    expect(stIntro.fadeDark).toBeGreaterThan(0.8);
+
+    const stPreDrop = computeBlurPulseState(5.95, 12, res.beatTimes, 6.0);
+    expect(stPreDrop.preDropDip).toBeGreaterThan(0.5);
+
+    const stDrop = computeBlurPulseState(6.03, 12, res.beatTimes, 6.0);
+    expect(stDrop.dropAmount).toBeGreaterThan(0.7);
+
+    const stBeat = computeBlurPulseState(2.03, 12, [2.0], 6.0);
+    expect(stBeat.pulseAmount).toBeGreaterThan(0.7);
+  });
+
+  it("toggles Keep/Cut segments, nudges edges safely, and computes cut transition timestamps", () => {
+    const timeline = buildTimelineSegments(
+      [
+        { start: 0, end: 3.0, label: "clean" },
+        { start: 4.5, end: 8.0, label: "clean" },
+      ],
+      [{ start: 3.0, end: 4.5, label: "banner" }],
+      8.0
+    );
+    expect(timeline.length).toBe(3);
+    expect(timeline.map((s) => s.keep)).toEqual([true, false, true]);
+
+    const toggled = toggleSegmentKeep(timeline, 1);
+    expect(toggled[1].keep).toBe(true);
+    const split = splitKeepAndBad(toggled);
+    expect(split.keepSegments.length).toBe(3);
+    expect(split.badSegments.length).toBe(0);
+
+    const nudged = nudgeSegmentEdge(timeline, 0, "end", 0.4, 8.0);
+    expect(nudged[0].end).toBeCloseTo(3.4, 2);
+    expect(nudged[1].start).toBeCloseTo(3.4, 2);
+
+    const cuts = computeCutTimestamps([
+      { start: 0, end: 3.0, label: "clean" },
+      { start: 4.5, end: 8.0, label: "clean" },
+    ]);
+    expect(cuts).toEqual([3.0]);
+  });
+
+  it("loads and persists user settings safely without localStorage failures", () => {
+    const mem = new Map<string, string>();
+    const fakeStore = {
+      getItem: (k: string) => mem.get(k) ?? null,
+      setItem: (k: string, v: string) => void mem.set(k, v),
+    };
+    const init = loadUserSettings(fakeStore);
+    expect(init.colorFilter).toBe(DEFAULT_USER_SETTINGS.colorFilter);
+    expect(init.dualColorFilter).toBe("film_vintage_sharp");
+
+    const updated = saveUserSettings(
+      { colorFilter: "ig_mist_pink", impactMode: "zoom_punch", colorIntensity: 120 },
+      fakeStore
+    );
+    expect(updated.colorFilter).toBe("ig_mist_pink");
+    expect(updated.impactMode).toBe("zoom_punch");
+    expect(updated.colorIntensity).toBe(100);
+    expect(loadUserSettings(fakeStore).impactMode).toBe("zoom_punch");
   });
 });
