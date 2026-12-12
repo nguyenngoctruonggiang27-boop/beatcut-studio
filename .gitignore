@@ -11,6 +11,7 @@ drop_zone/
 reference/
 tmp_ref/
 .beatcut_trash/
+.agent-trash/
 bin/
 .agent-task.md
 .agent-state.json

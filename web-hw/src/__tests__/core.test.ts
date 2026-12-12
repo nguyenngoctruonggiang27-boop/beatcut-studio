@@ -299,25 +299,40 @@ describe("BeatCut Hardware Edition Core Engine", () => {
     expect(res.dropTime).toBeGreaterThanOrEqual(12 * 0.25);
     expect(res.dropTime).toBeLessThanOrEqual(12 * 0.70 + 0.15);
 
-    const stIntro = computeBlurPulseState(0.0, 12, res.beatTimes, 6.0);
-    expect(stIntro.fadeBlur).toBeGreaterThan(0.9);
-    expect(stIntro.fadeDark).toBeGreaterThan(0.8);
+    const stIntro0 = computeBlurPulseState(0.05, 12, res.beatTimes, 6.0);
+    expect(stIntro0.activePhoto).toBe(0);
+    expect(stIntro0.fadeDark).toBeGreaterThan(0.5);
+    expect(stIntro0.fadeBlur).toBeGreaterThan(0.2);
 
-    const stPreDrop = computeBlurPulseState(5.95, 12, res.beatTimes, 6.0);
-    expect(stPreDrop.preDropDip).toBeGreaterThan(0.5);
+    const stAfterFade = computeBlurPulseState(0.33, 12, res.beatTimes, 6.0);
+    expect(stAfterFade.fadeDark).toBe(0);
 
-    const stDrop = computeBlurPulseState(6.05, 12, res.beatTimes, 6.0);
-    expect(stDrop.dropAmount).toBeGreaterThan(0.7);
+    // Photo 1 (t < dropTime): smooth orthogonal Plus (+) motion
+    const stPlus = computeBlurPulseState(2.2, 12, [2.0, 8.0], 6.0);
+    expect(stPlus.activePhoto).toBe(0);
+    expect(Math.abs(stPlus.swayX) < 1e-6 || Math.abs(stPlus.swayY) < 1e-6).toBe(true);
+    expect(Math.max(Math.abs(stPlus.swayX), Math.abs(stPlus.swayY))).toBeLessThanOrEqual(0.016);
 
-    const stBeat = computeBlurPulseState(2.03, 12, [2.0], 6.0);
-    expect(stBeat.pulseAmount).toBeGreaterThan(0.7);
-    expect(stBeat.beatGlow).toBeGreaterThan(0.1);
-    expect(stBeat.breathZoom).not.toBe(1.0);
+    // Cut at dropTime: switches to Photo 2 with short 0.17s transition blur
+    const stCut = computeBlurPulseState(6.03, 12, [2.0, 8.0], 6.0);
+    expect(stCut.activePhoto).toBe(1);
+    expect(stCut.transitionBlur).toBeGreaterThan(0.4);
 
-    const stLight = computeBlurPulseState(2.03, 12, [2.0], 6.0, "light");
-    const stStrong = computeBlurPulseState(2.03, 12, [2.0], 6.0, "strong");
-    expect(stLight.pulseAmount).toBeLessThan(stBeat.pulseAmount);
-    expect(stStrong.pulseAmount).toBeGreaterThan(stBeat.pulseAmount);
+    // Beat inside Photo 2: subtle ~10-unit upward kick (swayY < 0), zoom <= 1.5%, bounded strength scaling
+    const stLight = computeBlurPulseState(8.035, 12, [2.0, 8.0], 6.0, "light");
+    const stMed = computeBlurPulseState(8.035, 12, [2.0, 8.0], 6.0, "medium");
+    const stStrong = computeBlurPulseState(8.035, 12, [2.0, 8.0], 6.0, "strong");
+    expect(stMed.activePhoto).toBe(1);
+    expect(stMed.swayY).toBeLessThan(-0.003);
+    expect(stMed.breathZoom).toBeGreaterThan(1.0);
+    expect(stMed.breathZoom).toBeLessThanOrEqual(1.03);
+    expect(Math.abs(stLight.swayY)).toBeLessThan(Math.abs(stMed.swayY));
+    expect(Math.abs(stMed.swayY)).toBeLessThan(Math.abs(stStrong.swayY));
+    expect(stStrong.breathZoom).toBeLessThanOrEqual(1.035);
+
+    // Ending 0.40s smooth fade-out
+    const stOutro = computeBlurPulseState(11.95, 12, [2.0, 8.0], 6.0);
+    expect(stOutro.fadeDark).toBeGreaterThan(0.5);
 
     // Ambient steady vocal tone without bass kicks should not spam false beat pulses
     const ambient = new Float32Array(sr * 6);

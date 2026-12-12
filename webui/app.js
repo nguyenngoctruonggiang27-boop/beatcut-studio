@@ -394,13 +394,13 @@
       appState.dualDropTime = Math.min(Number(dropSlider.max), choreo.dropTime);
       dropSlider.value = appState.dualDropTime.toFixed(1);
       $("dual-drop-val").textContent = `${appState.dualDropTime.toFixed(1)}s`;
-      $("dual-beat-info").textContent = `${choreo.beatTimes.length} nhịp giật mờ · Drop tự chấm ${appState.dualDropTime.toFixed(1)}s`;
+      $("dual-beat-info").textContent = `${choreo.beatTimes.length} nhịp beat · Drop chuyển Ảnh 2: ${appState.dualDropTime.toFixed(1)}s`;
     } else {
       appState.dualBeatTimes = [];
       appState.dualDropTime = Math.min(Number(dropSlider.max), Number((dur * 0.42).toFixed(1)));
       dropSlider.value = appState.dualDropTime.toFixed(1);
       $("dual-drop-val").textContent = `${appState.dualDropTime.toFixed(1)}s`;
-      $("dual-beat-info").textContent = `Chế độ ${dur.toFixed(1)}s · Chọn nhạc để tự bắt nhịp Blur-Pulse`;
+      $("dual-beat-info").textContent = `Chế độ ${dur.toFixed(1)}s · Chọn nhạc để tự bắt nhịp & Drop`;
     }
     renderDualPreviewFrame(appState.dualCurrentTimeSec);
   }
@@ -428,6 +428,19 @@
       $("timecode-display").textContent = formatTC(t);
       $("dual-seek-bar").value = String(t);
     }
+    const isPhoto1 = t < appState.dualDropTime;
+    $("btn-focus-photo-1")?.classList.toggle("active", isPhoto1);
+    $("btn-focus-photo-2")?.classList.toggle("active", !isPhoto1);
+  }
+
+  function focusDualPhoto(slot) {
+    stopDualPreview();
+    const dur = Math.max(1.0, appState.dualDurationSec);
+    const cutT = Math.max(0.4, Math.min(dur - 0.3, appState.dualDropTime));
+    const t = slot === 1
+      ? Math.max(0.38, Math.min(cutT * 0.5, cutT - 0.08))
+      : Math.min(Math.max(0.5, dur - 0.45), cutT + 0.25);
+    renderDualPreviewFrame(t);
   }
 
   function stopDualPreview() {
@@ -682,7 +695,7 @@
     } else {
       const hasAny = Boolean(appState.topBitmap || appState.bottomBitmap);
       $("empty-stage").classList.toggle("hidden", hasAny);
-      $("empty-stage-text").textContent = "Chọn 2 Ảnh (Trên & Dưới) để ghép dọc 9:16 Giật Mờ 60fps";
+      $("empty-stage-text").textContent = "Chọn 2 Ảnh để ghép nối tiếp 9:16 Theo Nhịp 60fps";
     }
   }
 
@@ -751,7 +764,7 @@
       return;
     }
     const baseName = appState.activeMode === "dual"
-      ? "BeatCut_2AnhGiatMo"
+      ? "BeatCut_2AnhTheoNhip"
       : ($("project-name").value || "BeatCut_Highlight").replace(/[^\w\-]+/g, "_");
     const cleanName = `${baseName}.mp4`;
     const isMobile = /Android|iPhone|iPad|iPod/i.test(navigator.userAgent);
@@ -929,7 +942,7 @@
 
   async function exportDualPhotoPC() {
     if (!appState.topFile || !appState.bottomFile || !appState.topBitmap || !appState.bottomBitmap) {
-      showToast("Hãy chọn đủ cả Ảnh Trên và Ảnh Dưới trước!", true);
+      showToast("Hãy chọn đủ cả Ảnh 1 và Ảnh 2 trước!", true);
       return;
     }
     stopDualPreview();
@@ -1001,7 +1014,7 @@
       }
 
       if (!resultData) {
-        $("progress-msg").textContent = "Đang render FFmpeg PC 2 Ảnh Giật Mờ...";
+        $("progress-msg").textContent = "Đang render FFmpeg PC 2 Ảnh Theo Nhịp...";
         $("progress-pct").textContent = "10%";
         $("progress-fill").style.width = "10%";
         const fd = new FormData();
@@ -1046,13 +1059,13 @@
       appState.previewUrl = `${resultData.preview_url}?t=${Date.now()}`;
       appState.downloadUrl = resultData.download_url || `${resultData.preview_url}?download=1`;
       $("tab-preview").disabled = false;
-      $("progress-msg").textContent = "Hoàn tất xuất MP4 2 Ảnh Giật Mờ!";
+      $("progress-msg").textContent = "Hoàn tất xuất MP4 2 Ảnh Theo Nhịp!";
       $("progress-pct").textContent = "100%";
       $("progress-fill").style.width = "100%";
       switchStageTab("preview", { forceReload: true, autoPlay: true });
       revealSaveButtons();
       playExportChime();
-      showToast("Đã xuất xong MP4 2 Ảnh Giật Mờ!");
+      showToast("Đã xuất xong MP4 2 Ảnh Theo Nhịp!");
     } catch (err) {
       const msg = err?.message || String(err);
       diagEl.textContent = `Lỗi xuất 2 Ảnh: ${msg}`;
@@ -1324,9 +1337,9 @@
           $("photo-bottom-meta").textContent = `${bmp.width}x${bmp.height}`;
         }
         updateEmptyStageHint();
-        renderDualPreviewFrame(appState.dualCurrentTimeSec);
+        focusDualPhoto(slot === "top" ? 1 : 2);
       } catch (err) {
-        showToast(`Lỗi đọc ảnh ${slot}: ${err.message}`, true);
+        showToast(`Lỗi đọc Ảnh ${slot === "top" ? "1" : "2"}: ${err.message}`, true);
       }
     };
 
@@ -1354,6 +1367,8 @@
       appState.bottomTransform.zoom = v / 100;
       renderDualPreviewFrame();
     });
+    $("btn-focus-photo-1")?.addEventListener("click", () => focusDualPhoto(1));
+    $("btn-focus-photo-2")?.addEventListener("click", () => focusDualPhoto(2));
     $("btn-dual-reset-xform").addEventListener("click", () => {
       appState.topTransform = { panX: 0, panY: 0, zoom: 1.0 };
       appState.bottomTransform = { panX: 0, panY: 0, zoom: 1.0 };
@@ -1364,15 +1379,14 @@
       renderDualPreviewFrame();
     });
 
-    // Pointer-drag directly on #dual-preview-canvas (top half pans top photo, bottom half pans bottom photo)
+    // Pointer-drag directly on #dual-preview-canvas (pans the active full-screen photo)
     const dualCanvas = $("dual-preview-canvas");
     let dragSlot = null;
     let lastX = 0;
     let lastY = 0;
     dualCanvas.addEventListener("pointerdown", (e) => {
-      const rect = dualCanvas.getBoundingClientRect();
-      const relY = (e.clientY - rect.top) / Math.max(1, rect.height);
-      dragSlot = relY < 0.5 ? "top" : "bottom";
+      stopDualPreview();
+      dragSlot = appState.dualCurrentTimeSec < appState.dualDropTime ? "top" : "bottom";
       lastX = e.clientX;
       lastY = e.clientY;
       dualCanvas.setPointerCapture(e.pointerId);
@@ -1381,7 +1395,7 @@
       if (!dragSlot) return;
       const rect = dualCanvas.getBoundingClientRect();
       const dx = (e.clientX - lastX) / Math.max(1, rect.width);
-      const dy = (e.clientY - lastY) / Math.max(1, rect.height * 0.5);
+      const dy = (e.clientY - lastY) / Math.max(1, rect.height);
       lastX = e.clientX;
       lastY = e.clientY;
       const xf = dragSlot === "top" ? appState.topTransform : appState.bottomTransform;

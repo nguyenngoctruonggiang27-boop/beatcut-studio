@@ -512,7 +512,7 @@ export async function exportDualPhotoVideo(opts: DualPhotoExportOptions): Promis
         onProgress({
           percent: pct,
           speedX: Number((tSec / elapsedSec).toFixed(2)),
-          message: `Đang render 2 Ảnh Giật Mờ (${pct.toFixed(0)}%)...`,
+          message: `Đang render 2 Ảnh Theo Nhịp (${pct.toFixed(0)}%)...`,
         });
       }
     }

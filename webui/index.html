@@ -7,7 +7,7 @@
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
   <meta name="apple-mobile-web-app-title" content="BeatCut Studio" />
-  <title>BeatCut Studio — Highlight 1.0x &amp; 2 Ảnh Giật Mờ</title>
+  <title>BeatCut Studio — Highlight 1.0x &amp; 2 Ảnh Theo Nhịp</title>
   <link rel="manifest" href="/manifest.json" />
   <link rel="apple-touch-icon" href="/static/static/icon-192.png" />
   <link rel="icon" href="/favicon.ico" />
@@ -30,14 +30,14 @@
         <div class="brand-badge">BC</div>
         <div>
           <div class="brand-title">BEATCUT STUDIO</div>
-          <div class="brand-sub">Highlight 1.0x &bull; 2 Ảnh Giật Mờ &bull; CapCut PC</div>
+          <div class="brand-sub">Highlight 1.0x &bull; 2 Ảnh Theo Nhịp &bull; CapCut PC</div>
         </div>
       </div>
 
       <!-- 2-MODE DESKTOP SWITCHER -->
       <div class="style-pills pc-mode-tabs" role="tablist" aria-label="Chế độ dựng video">
         <button class="pill active" id="pc-tab-highlight" type="button" role="tab" aria-selected="true">Highlight Video (1.0x)</button>
-        <button class="pill" id="pc-tab-dual" type="button" role="tab" aria-selected="false">2 Ảnh Giật Mờ</button>
+        <button class="pill" id="pc-tab-dual" type="button" role="tab" aria-selected="false">2 Ảnh Theo Nhịp</button>
       </div>
 
       <div class="topbar-actions">
@@ -196,38 +196,42 @@
           </section>
         </div>
 
-        <!-- ==================== TAB 2: 2 ẢNH GIẬT MỜ ==================== -->
+        <!-- ==================== TAB 2: 2 ẢNH THEO NHỊP ==================== -->
         <div id="pc-panel-dual" class="sidebar-stack hidden">
           <section class="panel">
-            <h2 class="panel-title">1. Chọn 2 Ảnh (Trên &amp; Dưới)</h2>
+            <h2 class="panel-title">1. Chọn 2 Ảnh Nối Tiếp (Full 9:16)</h2>
             <div class="dual-photo-grid">
               <div class="dropzone" id="photo-top-dropzone">
                 <input type="file" id="photo-top-input" accept="image/*,.png,.jpg,.jpeg,.webp" hidden />
-                <div class="dz-text" id="photo-top-label">Ảnh Trên (50%)</div>
-                <div class="dz-meta" id="photo-top-meta">Chạm chọn ảnh</div>
+                <div class="dz-text" id="photo-top-label">Ảnh 1 (Đoạn đầu - Dấu +)</div>
+                <div class="dz-meta" id="photo-top-meta">0s &rarr; Drop · Full 9:16</div>
               </div>
               <div class="dropzone" id="photo-bottom-dropzone">
                 <input type="file" id="photo-bottom-input" accept="image/*,.png,.jpg,.jpeg,.webp" hidden />
-                <div class="dz-text" id="photo-bottom-label">Ảnh Dưới (50%)</div>
-                <div class="dz-meta" id="photo-bottom-meta">Chạm chọn ảnh</div>
+                <div class="dz-text" id="photo-bottom-label">Ảnh 2 (Sau Drop - Giật nhẹ)</div>
+                <div class="dz-meta" id="photo-bottom-meta">Drop &rarr; Hết · Full 9:16</div>
               </div>
             </div>
 
             <div class="weights-box">
               <div class="weight-row">
-                <span>Zoom Trên</span>
+                <span>Zoom Ảnh 1</span>
                 <input type="range" id="dual-top-zoom" min="100" max="220" value="100" />
                 <span id="dual-top-zoom-val">100%</span>
               </div>
               <div class="weight-row">
-                <span>Zoom Dưới</span>
+                <span>Zoom Ảnh 2</span>
                 <input type="range" id="dual-bottom-zoom" min="100" max="220" value="100" />
                 <span id="dual-bottom-zoom-val">100%</span>
               </div>
               <div class="vault-head">
-                <span class="dz-meta">Kéo nửa trên/dưới ở khung 9:16 để căn mặt</span>
-                <button class="btn btn-ghost btn-xs" id="btn-dual-reset-xform" type="button">Căn giữa</button>
+                <div class="seg-btn-group">
+                  <button class="btn btn-ghost btn-xs active" id="btn-focus-photo-1" type="button">Căn Ảnh 1</button>
+                  <button class="btn btn-ghost btn-xs" id="btn-focus-photo-2" type="button">Căn Ảnh 2</button>
+                  <button class="btn btn-ghost btn-xs" id="btn-dual-reset-xform" type="button">Căn giữa</button>
+                </div>
               </div>
+              <div class="dz-meta">Kéo trực tiếp trên khung 9:16 để căn ảnh đang chọn</div>
             </div>
           </section>
 
@@ -235,7 +239,7 @@
             <h2 class="panel-title">2. Nhạc, Điểm Drop &amp; Xuất MP4</h2>
             <div class="dropzone" id="dual-audio-dropzone">
               <div class="dz-text" id="dual-audio-label">Chạm chọn Nhạc hoặc Kho tủ</div>
-              <div class="dz-meta" id="dual-audio-meta">Tự bắt nhịp Blur-Pulse &amp; cú nổ Drop RGB</div>
+              <div class="dz-meta" id="dual-audio-meta">Tự chấm Drop chuyển Ảnh 2 &amp; nhích ~10 đv theo beat</div>
             </div>
 
             <div class="vault-bar">
@@ -280,9 +284,9 @@
               <div class="weight-row">
                 <span>Cường độ giật</span>
                 <select id="dual-pulse-strength" class="input-select" style="flex:1">
-                  <option value="light">Nhẹ (Mượt dịu)</option>
-                  <option value="medium" selected>Vừa (Chuẩn mẫu)</option>
-                  <option value="strong">Mạnh (Giật gắt)</option>
+                  <option value="light">Nhẹ (~6 đv · Zoom 0.8%)</option>
+                  <option value="medium" selected>Vừa (~10 đv · Zoom 1.5% - Chuẩn mẫu)</option>
+                  <option value="strong">Mạnh (~16 đv · Zoom 2.5%)</option>
                 </select>
               </div>
               <div class="weight-row">
@@ -310,7 +314,7 @@
               </div>
             </div>
 
-            <button class="btn btn-accent btn-full btn-cta" id="btn-dual-export" type="button">Xuất MP4 2 Ảnh Giật Mờ</button>
+            <button class="btn btn-accent btn-full btn-cta" id="btn-dual-export" type="button">Xuất MP4 2 Ảnh Theo Nhịp</button>
             <div class="audio-diag hidden" id="dual-export-diag"></div>
           </section>
         </div>

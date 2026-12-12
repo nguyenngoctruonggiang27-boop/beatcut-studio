@@ -73,15 +73,16 @@ export interface BeatChoreography {
 }
 
 export interface BlurPulseFrameState {
+  activePhoto: 0 | 1;
   fadeDark: number;
   fadeBlur: number;
+  transitionBlur: number;
+  verticalBlur: number;
   pulseAmount: number;
   beatGlow: number;
   breathZoom: number;
   swayX: number;
   swayY: number;
-  preDropDip: number;
-  dropAmount: number;
   dropFlash: number;
   lightLeakBoost: number;
   timeSec: number;

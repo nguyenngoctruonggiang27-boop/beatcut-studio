@@ -332,6 +332,20 @@ function renderDualPreviewFrame(tSec?: number): void {
     $("timecode-text").textContent = formatTime(t);
     $<HTMLInputElement>("dual-seek-bar").value = String(t);
   }
+  const isPhoto1 = t < state.dualDropTime;
+  $("btn-focus-photo-1").classList.toggle("active", isPhoto1);
+  $("btn-focus-photo-2").classList.toggle("active", !isPhoto1);
+}
+
+function focusDualPhoto(slot: 1 | 2): void {
+  stopDualPreview();
+  const dur = Math.max(1.0, state.dualDurationSec);
+  const cutT = Math.max(0.4, Math.min(dur - 0.3, state.dualDropTime));
+  const t =
+    slot === 1
+      ? Math.max(0.38, Math.min(cutT * 0.5, cutT - 0.08))
+      : Math.min(Math.max(0.5, dur - 0.45), cutT + 0.25);
+  renderDualPreviewFrame(t);
 }
 
 function syncSegmentsToKeepBad(): void {
@@ -452,7 +466,7 @@ function updateEmptyHint(): void {
   } else {
     const hasPhotos = Boolean(state.topBitmap || state.bottomBitmap);
     $("empty-hint").classList.toggle("hidden", hasPhotos);
-    $("empty-hint-text").textContent = "Chọn 2 Ảnh (Trên & Dưới) để ghép 9:16 Giật Mờ 60fps";
+    $("empty-hint-text").textContent = "Chọn 2 Ảnh để ghép nối tiếp 9:16 Theo Nhịp 60fps";
   }
 }
 
@@ -602,13 +616,13 @@ function recomputeDualDurationAndBeats(): void {
     state.dualDropTime = Math.min(Number(dropSlider.max), choreo.dropTime);
     dropSlider.value = state.dualDropTime.toFixed(1);
     $("dual-drop-val").textContent = `${state.dualDropTime.toFixed(1)}s`;
-    $("dual-beat-info").textContent = `${choreo.beatTimes.length} nhịp giật mờ · Drop tự chấm ${state.dualDropTime.toFixed(1)}s`;
+    $("dual-beat-info").textContent = `${choreo.beatTimes.length} nhịp beat · Drop chuyển Ảnh 2: ${state.dualDropTime.toFixed(1)}s`;
   } else {
     state.dualBeatTimes = [];
     state.dualDropTime = Math.min(Number(dropSlider.max), Number((dur * 0.42).toFixed(1)));
     dropSlider.value = state.dualDropTime.toFixed(1);
     $("dual-drop-val").textContent = `${state.dualDropTime.toFixed(1)}s`;
-    $("dual-beat-info").textContent = `Chế độ ${dur.toFixed(1)}s · Chọn nhạc để tự bắt nhịp Blur-Pulse`;
+    $("dual-beat-info").textContent = `Chế độ ${dur.toFixed(1)}s · Chọn nhạc để tự bắt nhịp & Drop`;
   }
   renderDualPreviewFrame(state.dualCurrentTimeSec);
 }
@@ -794,9 +808,9 @@ async function handleDualPhotoFile(slot: "top" | "bottom", file: File): Promise<
       $("photo-bottom-meta").textContent = `${bmp.width}x${bmp.height}`;
     }
     updateEmptyHint();
-    renderDualPreviewFrame(state.dualCurrentTimeSec);
+    focusDualPhoto(slot === "top" ? 1 : 2);
   } catch (err) {
-    showToast(`Không đọc được ảnh ${slot === "top" ? "trên" : "dưới"}: ${(err as Error).message}`, true);
+    showToast(`Không đọc được Ảnh ${slot === "top" ? "1" : "2"}: ${(err as Error).message}`, true);
   }
 }
 
@@ -1019,6 +1033,8 @@ function wireEvents(): void {
     state.bottomTransform.zoom = v / 100;
     renderDualPreviewFrame();
   });
+  $("btn-focus-photo-1").addEventListener("click", () => focusDualPhoto(1));
+  $("btn-focus-photo-2").addEventListener("click", () => focusDualPhoto(2));
   $("btn-dual-reset-xform").addEventListener("click", () => {
     state.topTransform = { panX: 0, panY: 0, zoom: 1.0 };
     state.bottomTransform = { panX: 0, panY: 0, zoom: 1.0 };
@@ -1044,15 +1060,14 @@ function wireEvents(): void {
     renderDualPreviewFrame(state.dualDropTime);
   });
 
-  // Direct touch/pointer pan on top & bottom halves of #dual-preview-canvas
+  // Direct touch/pointer pan on full-screen active photo in #dual-preview-canvas
   const dualCanvas = $<HTMLCanvasElement>("dual-preview-canvas");
   let dragSlot: "top" | "bottom" | null = null;
   let lastClientX = 0;
   let lastClientY = 0;
   dualCanvas.addEventListener("pointerdown", (e) => {
-    const rect = dualCanvas.getBoundingClientRect();
-    const relY = (e.clientY - rect.top) / Math.max(1, rect.height);
-    dragSlot = relY < 0.5 ? "top" : "bottom";
+    stopDualPreview();
+    dragSlot = state.dualCurrentTimeSec < state.dualDropTime ? "top" : "bottom";
     lastClientX = e.clientX;
     lastClientY = e.clientY;
     dualCanvas.setPointerCapture(e.pointerId);
@@ -1061,7 +1076,7 @@ function wireEvents(): void {
     if (!dragSlot) return;
     const rect = dualCanvas.getBoundingClientRect();
     const dx = (e.clientX - lastClientX) / Math.max(1, rect.width);
-    const dy = (e.clientY - lastClientY) / Math.max(1, rect.height * 0.5);
+    const dy = (e.clientY - lastClientY) / Math.max(1, rect.height);
     lastClientX = e.clientX;
     lastClientY = e.clientY;
     const target = dragSlot === "top" ? state.topTransform : state.bottomTransform;
@@ -1386,10 +1401,10 @@ function wireEvents(): void {
     });
   });
 
-  // Export Tab 2 Dual-Photo Split Blur-Pulse
+  // Export Tab 2 Sequential 2-Photo
   $("btn-dual-export").addEventListener("click", () => {
     if (!state.topBitmap || !state.bottomBitmap) {
-      showToast("Hãy chọn đủ cả Ảnh Trên và Ảnh Dưới trước!", true);
+      showToast("Hãy chọn đủ cả Ảnh 1 và Ảnh 2 trước!", true);
       return;
     }
     stopDualPreview();
@@ -1415,7 +1430,7 @@ function wireEvents(): void {
         signal,
         onProgress: (p) => setProgress(p.percent, p.message, p.speedX),
       });
-      return { res, filename: "BeatCut_2AnhGiatMo.mp4" };
+      return { res, filename: "BeatCut_2AnhTheoNhip.mp4" };
     });
   });
 

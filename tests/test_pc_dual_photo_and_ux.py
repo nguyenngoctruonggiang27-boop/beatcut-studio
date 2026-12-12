@@ -39,22 +39,31 @@ def _make_wav(path: Path, dur: float = 2.0, sr: int = 44100) -> None:
 
 
 def test_blur_pulse_state_and_film_vintage_sharp_filter():
-    st0 = compute_blur_pulse_state(0.0, 10.0, [2.0, 4.0], 5.0)
-    assert st0["fadeBlur"] > 0.9
-    assert st0["fadeDark"] > 0.8
+    st0 = compute_blur_pulse_state(0.05, 10.0, [2.0, 7.0], 5.0)
+    assert st0["activePhoto"] == 0.0
+    assert st0["fadeDark"] > 0.5
+    assert st0["fadeBlur"] > 0.2
 
-    st_pre = compute_blur_pulse_state(4.95, 10.0, [2.0], 5.0)
-    assert st_pre["preDropDip"] > 0.5
+    st_fade_done = compute_blur_pulse_state(0.33, 10.0, [2.0, 7.0], 5.0)
+    assert st_fade_done["fadeDark"] == 0.0
 
-    st_drop = compute_blur_pulse_state(5.05, 10.0, [2.0], 5.0)
-    assert st_drop["dropAmount"] > 0.7
-    assert st_drop["dropFlash"] > 0.1
+    st_plus = compute_blur_pulse_state(2.2, 10.0, [2.0, 7.0], 5.0)
+    assert st_plus["activePhoto"] == 0.0
+    assert abs(st_plus["swayX"]) < 1e-6 or abs(st_plus["swayY"]) < 1e-6
 
-    st_light = compute_blur_pulse_state(2.03, 10.0, [2.0], 5.0, pulse_strength="light")
-    st_med = compute_blur_pulse_state(2.03, 10.0, [2.0], 5.0, pulse_strength="medium")
-    st_strong = compute_blur_pulse_state(2.03, 10.0, [2.0], 5.0, pulse_strength="strong")
-    assert st_light["pulseAmount"] < st_med["pulseAmount"] < st_strong["pulseAmount"]
-    assert st_med["beatGlow"] > 0.1
+    st_cut = compute_blur_pulse_state(5.03, 10.0, [2.0, 7.0], 5.0)
+    assert st_cut["activePhoto"] == 1.0
+    assert st_cut["transitionBlur"] > 0.4
+
+    st_light = compute_blur_pulse_state(7.035, 10.0, [2.0, 7.0], 5.0, pulse_strength="light")
+    st_med = compute_blur_pulse_state(7.035, 10.0, [2.0, 7.0], 5.0, pulse_strength="medium")
+    st_strong = compute_blur_pulse_state(7.035, 10.0, [2.0, 7.0], 5.0, pulse_strength="strong")
+    assert st_med["swayY"] < -0.003
+    assert 1.0 < st_med["breathZoom"] <= 1.03
+    assert abs(st_light["swayY"]) < abs(st_med["swayY"]) < abs(st_strong["swayY"])
+
+    st_out = compute_blur_pulse_state(9.95, 10.0, [2.0, 7.0], 5.0)
+    assert st_out["fadeDark"] > 0.5
 
     chain = build_color_filter_chain("film_vintage_sharp", 0.85)
     assert "curves=" in chain
@@ -114,8 +123,8 @@ def test_render_dual_photo_mp4_produces_valid_h264_and_aac(tmp_path: Path):
     wav_file = tmp_path / "music.wav"
     out_mp4 = tmp_path / "dual_out.mp4"
 
-    Image.new("RGB", (400, 400), (200, 80, 90)).save(top_img)
-    Image.new("RGB", (400, 400), (50, 120, 210)).save(bot_img)
+    Image.new("RGB", (400, 400), (220, 120, 45)).save(top_img)
+    Image.new("RGB", (400, 400), (40, 130, 225)).save(bot_img)
     _make_wav(wav_file, dur=2.2)
 
     render_dual_photo_mp4(
@@ -129,8 +138,8 @@ def test_render_dual_photo_mp4_produces_valid_h264_and_aac(tmp_path: Path):
         beat_times=[0.8, 1.4],
         drop_time=1.0,
         quality="720p30",
-        color_filter="film_vintage_sharp",
-        color_intensity=0.85,
+        color_filter="none",
+        color_intensity=0.0,
         music_volume=1.0,
     )
     assert out_mp4.is_file() and out_mp4.stat().st_size > 10_000
@@ -143,6 +152,18 @@ def test_render_dual_photo_mp4_produces_valid_h264_and_aac(tmp_path: Path):
     vd = subprocess.run([ffmpeg, "-i", str(out_mp4), "-af", "volumedetect", "-f", "null", "-"], capture_output=True, text=True)
     m = re.search(r"mean_volume:\s*([-\d.]+)\s*dB", vd.stderr)
     assert m is not None and float(m.group(1)) > -55.0
+
+    # Verify full-screen sequential frames (zero 50/50 split): 0.5s = Photo 1 orange everywhere; 1.4s = Photo 2 blue everywhere
+    f1_png = tmp_path / "f1.png"
+    f2_png = tmp_path / "f2.png"
+    subprocess.run([ffmpeg, "-y", "-hide_banner", "-loglevel", "error", "-ss", "0.50", "-i", str(out_mp4), "-frames:v", "1", str(f1_png)], check=True)
+    subprocess.run([ffmpeg, "-y", "-hide_banner", "-loglevel", "error", "-ss", "1.40", "-i", str(out_mp4), "-frames:v", "1", str(f2_png)], check=True)
+    a1 = np.asarray(Image.open(f1_png), dtype=np.float32)
+    a2 = np.asarray(Image.open(f2_png), dtype=np.float32)
+    assert a1[:500].mean(axis=(0, 1))[0] > a1[:500].mean(axis=(0, 1))[2] + 40
+    assert a1[780:].mean(axis=(0, 1))[0] > a1[780:].mean(axis=(0, 1))[2] + 40
+    assert a2[:500].mean(axis=(0, 1))[2] > a2[:500].mean(axis=(0, 1))[0] + 40
+    assert a2[780:].mean(axis=(0, 1))[2] > a2[780:].mean(axis=(0, 1))[0] + 40
 
 
 def test_api_dual_photo_export_endpoint(tmp_path: Path):

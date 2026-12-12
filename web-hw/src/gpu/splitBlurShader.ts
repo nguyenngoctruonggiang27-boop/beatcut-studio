@@ -19,6 +19,9 @@ void main() {
   gl_Position = vec4(a_pos, 0.0, 1.0);
 }`;
 
+// Sequential Full-Screen 9:16 Composite:
+// Photo 1 (u_activePhoto == 0) fills 100% when t < dropTime; Photo 2 (u_activePhoto == 1) fills 100% when t >= dropTime.
+// Guaranteed >= 1.075x overscan + screen-space shift clamp -> ZERO black borders or edge smear.
 const SPLIT_COMPOSITE_FRAG = `#version 300 es
 precision highp float;
 
@@ -30,40 +33,43 @@ uniform vec2 u_topSize;
 uniform vec2 u_botSize;
 uniform vec3 u_topXform; // panX, panY, zoom
 uniform vec3 u_botXform; // panX, panY, zoom
+uniform int u_activePhoto;
 uniform float u_breathZoom;
 uniform vec2 u_swayOffset;
 out vec4 fragColor;
 
-vec2 computeSlotUv(vec2 slotLocalUv, vec2 imgSize, vec2 slotRes, vec3 xform) {
-  float slotAspect = max(0.01, slotRes.x / max(1.0, slotRes.y));
+vec2 computeFullUv(vec2 imgLocal, vec2 imgSize, vec2 frameRes, vec3 xform) {
+  float frameAspect = max(0.01, frameRes.x / max(1.0, frameRes.y));
   float imgAspect = max(0.01, imgSize.x / max(1.0, imgSize.y));
-  vec2 coverScale = imgAspect > slotAspect
-    ? vec2(slotAspect / imgAspect, 1.0)
-    : vec2(1.0, imgAspect / slotAspect);
+  vec2 coverScale = imgAspect > frameAspect
+    ? vec2(frameAspect / imgAspect, 1.0)
+    : vec2(1.0, imgAspect / frameAspect);
 
-  // Overscan (1.09x) + continuous breathing zoom + beat sway guarantees zero black borders
-  float z = max(1.0, xform.z) * 1.09 * max(1.0, u_breathZoom);
-  vec2 uv = 0.5 + (slotLocalUv - 0.5) * (coverScale / z) - vec2(xform.x, xform.y) - u_swayOffset;
+  // Strict >= 1.075x base overscan + dynamic zoom
+  float z = max(1.0, xform.z) * 1.075 * max(1.0, u_breathZoom);
+  vec2 maxTotalShift = max(vec2(0.0), 0.498 * (z / coverScale) - 0.5);
+  vec2 maxUserShift = max(vec2(0.0), maxTotalShift - vec2(0.020));
+  vec2 userShift = clamp(vec2(xform.x, xform.y), -maxUserShift, maxUserShift);
+  vec2 totalShift = clamp(userShift + u_swayOffset, -maxTotalShift, maxTotalShift);
+
+  vec2 uv = 0.5 + (imgLocal - 0.5 - totalShift) * (coverScale / z);
   return clamp(uv, 0.002, 0.998);
 }
 
 void main() {
-  vec2 slotRes = vec2(u_resolution.x, u_resolution.y * 0.5);
-  vec2 topLocal = vec2(v_uv.x, 1.0 - (v_uv.y - 0.5) * 2.0);
-  vec2 botLocal = vec2(v_uv.x, 1.0 - v_uv.y * 2.0);
+  // UNPACK_FLIP_Y_WEBGL=0 => row 0 (top) is uv.y=0; v_uv.y is bottom-to-top -> flip Y
+  vec2 imgLocal = vec2(v_uv.x, 1.0 - v_uv.y);
 
-  vec3 topCol = texture(u_texTop, computeSlotUv(topLocal, u_topSize, slotRes, u_topXform)).rgb;
-  vec3 botCol = texture(u_texBottom, computeSlotUv(botLocal, u_botSize, slotRes, u_botXform)).rgb;
-
-  // Soft wide feathered center seam (~20px at 1280px height)
-  float seamHalf = 10.0 / max(1.0, u_resolution.y);
-  float wTop = smoothstep(0.5 - seamHalf, 0.5 + seamHalf, v_uv.y);
-  vec3 merged = mix(botCol, topCol, wTop);
-
-  fragColor = vec4(merged, 1.0);
+  vec3 col;
+  if (u_activePhoto == 0) {
+    col = texture(u_texTop, computeFullUv(imgLocal, u_topSize, u_resolution, u_topXform)).rgb;
+  } else {
+    col = texture(u_texBottom, computeFullUv(imgLocal, u_botSize, u_resolution, u_botXform)).rgb;
+  }
+  fragColor = vec4(col, 1.0);
 }`;
 
-// Separable 13-tap Gaussian Blur for genuinely silky CapCut-style bokeh without grid artifacts
+// Separable 13-tap Gaussian Blur (supports pure vertical motion blur when horizontal u_stepUv == 0)
 const SPLIT_BLUR_FRAG = `#version 300 es
 precision highp float;
 
@@ -98,9 +104,8 @@ uniform float u_lutSize;
 uniform float u_time;
 uniform float u_fadeDark;
 uniform float u_blurMix;
+uniform float u_verticalBlur;
 uniform float u_beatGlow;
-uniform float u_preDropDip;
-uniform float u_dropAmount;
 uniform float u_dropFlash;
 uniform float u_lightLeakBoost;
 out vec4 fragColor;
@@ -113,87 +118,58 @@ float hash21(vec2 p) {
   return fract(p.x * p.y);
 }
 
-// Pin-point 1-2px crisp analog dust specks applied AFTER blur (matching 0890e4c8)
+// Sparse delicate 1px analog dust specks composited AFTER blur
 float filmDustPinpoints(vec2 uv, float t) {
-  float aspect = u_resolution.x / max(1.0, u_resolution.y);
   vec2 pxSpace = uv * u_resolution;
-  vec2 cellA = floor((pxSpace + vec2(t * 22.0, -t * 36.0)) / 72.0);
-  vec2 localA = fract((pxSpace + vec2(t * 22.0, -t * 36.0)) / 72.0);
+  vec2 cellA = floor((pxSpace + vec2(t * 18.0, -t * 30.0)) / 92.0);
+  vec2 localA = fract((pxSpace + vec2(t * 18.0, -t * 30.0)) / 92.0);
   float hA = hash21(cellA);
-  float dA = length((localA - vec2(fract(hA * 19.7), fract(hA * 47.3))) * 72.0);
-  float speckA = step(0.92, hA) * smoothstep(1.8, 0.4, dA);
-
-  vec2 cellB = floor((pxSpace + vec2(-t * 15.0, t * 28.0)) / 108.0);
-  vec2 localB = fract((pxSpace + vec2(-t * 15.0, t * 28.0)) / 108.0);
-  float hB = hash21(cellB + 11.4);
-  float dB = length((localB - vec2(fract(hB * 23.1), fract(hB * 59.9))) * 108.0);
-  float speckB = step(0.94, hB) * smoothstep(1.4, 0.3, dB);
-  float edgeMask = aspect > 0.0 ? 1.0 : 1.0;
-
-  return clamp((speckA * 0.28 + speckB * 0.22) * edgeMask, 0.0, 0.32);
-}
-
-// Radial zoom + diagonal motion sweep on Drop (matching 0890e4c8 drop_013.png)
-vec3 sampleDropRadialStreak(vec2 uv, float dropAmt) {
-  vec2 toEdge = uv - vec2(0.5);
-  float radialDist = length(toEdge);
-  vec2 radialDir = radialDist > 1e-4 ? toEdge / radialDist : vec2(0.7, 0.6);
-  vec2 diagBias = normalize(mix(vec2(0.55, 0.83), radialDir, 0.68));
-  float strength = dropAmt * (0.012 + 0.055 * radialDist);
-  vec2 rgbShift = diagBias * (dropAmt * (3.5 + 4.5 * radialDist)) / max(vec2(1.0), u_resolution);
-
-  vec3 acc = vec3(0.0);
-  for (int i = -5; i <= 5; i++) {
-    float k = float(i) / 5.0;
-    vec2 su = clamp(uv - diagBias * strength * k, 0.002, 0.998);
-    float r = texture(u_sceneTex, clamp(su + rgbShift, 0.002, 0.998)).r;
-    float g = texture(u_sceneTex, su).g;
-    float b = texture(u_sceneTex, clamp(su - rgbShift, 0.002, 0.998)).b;
-    acc += vec3(r, g, b);
-  }
-  return mix(acc / 11.0, texture(u_blurTex, uv).rgb, 0.22 * dropAmt);
+  float dA = length((localA - vec2(fract(hA * 19.7), fract(hA * 47.3))) * 92.0);
+  float speckA = step(0.962, hA) * smoothstep(1.5, 0.35, dA);
+  return clamp(speckA * 0.18, 0.0, 0.18);
 }
 
 void main() {
   vec3 sharp = texture(u_sceneTex, v_uv).rgb;
   vec3 blurry = texture(u_blurTex, v_uv).rgb;
-  vec3 col = mix(sharp, blurry, clamp(u_blurMix, 0.0, 1.0));
+  vec3 col = mix(sharp, blurry, clamp(u_blurMix, 0.0, 0.88));
 
-  if (u_dropAmount > 0.01) {
-    vec3 dropCol = sampleDropRadialStreak(v_uv, clamp(u_dropAmount, 0.0, 1.0));
-    col = mix(col, dropCol, clamp(u_dropAmount * 1.15, 0.0, 1.0));
+  // Delicate vertical directional motion sweep on Photo 2 beat kicks
+  if (u_verticalBlur > 0.005) {
+    float ry = clamp(u_verticalBlur, 0.0, 1.5) * 0.0026;
+    vec3 vAcc = col * 0.28;
+    vAcc += (texture(u_sceneTex, clamp(v_uv + vec2(0.0, ry * 0.5), 0.002, 0.998)).rgb
+          + texture(u_sceneTex, clamp(v_uv - vec2(0.0, ry * 0.5), 0.002, 0.998)).rgb) * 0.22;
+    vAcc += (texture(u_sceneTex, clamp(v_uv + vec2(0.0, ry), 0.002, 0.998)).rgb
+          + texture(u_sceneTex, clamp(v_uv - vec2(0.0, ry), 0.002, 0.998)).rgb) * 0.14;
+    col = mix(col, vAcc, clamp(u_verticalBlur * 0.45, 0.0, 0.55));
   }
 
   // Smooth film color grading (zero oversharpen, creamy highlight roll-off)
   col = applyColorPreset(col, u_mode, u_intensity, u_lut, u_lutSize);
 
-  // Beat exposure glow wave (luma pops smoothly on kick and breathes down)
-  col *= (1.0 + clamp(u_beatGlow, 0.0, 0.22));
+  // Whisper-light exposure pop on beat & gentle cut transition flash (no blowout)
+  col *= (1.0 + clamp(u_beatGlow, 0.0, 0.06));
+  col = mix(col, vec3(1.0, 0.96, 0.92), 0.05 * clamp(u_dropFlash, 0.0, 1.0));
 
-  // Pre-drop rapid dip & warm drop bloom flash
-  col *= (1.0 - 0.68 * clamp(u_preDropDip, 0.0, 1.0));
-  col = mix(col, vec3(1.0, 0.93, 0.85), 0.24 * clamp(u_dropFlash, 0.0, 1.0));
+  // Smooth 0.33s opening & 0.40s closing black fade
+  col *= (1.0 - clamp(u_fadeDark, 0.0, 1.0));
 
-  // Intro / outro film fade-to-dark
-  col *= (1.0 - 0.92 * clamp(u_fadeDark, 0.0, 1.0));
-
-  // Subtle top-left Warm Light Leak calibrated to ov_004.png (gentle amber glow)
+  // Soft understated top-left Warm Light Leak
   float aspect = u_resolution.x / max(1.0, u_resolution.y);
   vec2 leakVec = (v_uv - vec2(0.05, 0.94)) * vec2(aspect, 1.0);
-  float leakCore = exp(-dot(leakVec, leakVec) * 3.8);
-  vec2 trailVec = (v_uv - vec2(0.26, 0.80)) * vec2(aspect, 1.0);
-  float leakTrail = exp(-dot(trailVec, trailVec) * 2.1);
-  float leakGain = 0.05 + 0.24 * clamp(u_lightLeakBoost, 0.0, 1.0);
-  vec3 leakCol = (vec3(0.98, 0.48, 0.14) * leakCore + vec3(0.88, 0.30, 0.10) * leakTrail * 0.5) * leakGain;
-  col = 1.0 - (1.0 - col) * (1.0 - clamp(leakCol, 0.0, 0.35));
+  float leakCore = exp(-dot(leakVec, leakVec) * 4.2);
+  float leakGain = 0.015 + 0.075 * clamp(u_lightLeakBoost, 0.0, 1.0);
+  vec3 leakCol = vec3(0.98, 0.50, 0.16) * leakCore * leakGain;
+  col = 1.0 - (1.0 - col) * (1.0 - clamp(leakCol, 0.0, 0.14));
 
-  // Soft 4-corner & subtle vertical edge vignette
+  // Gentle 4-corner vignette
   vec2 centered = (v_uv - 0.5) * vec2(aspect, 1.0);
   float vigD = length(centered) / max(0.01, length(vec2(0.5 * aspect, 0.5)));
-  float vig = 1.0 - 0.24 * pow(clamp(vigD, 0.0, 1.0), 1.9);
+  float vig = 1.0 - 0.18 * pow(clamp(vigD, 0.0, 1.0), 2.0);
   col *= vig;
 
-  // Crisp 1-2px floating dust pin-points composited AFTER blur (zero blur smudge)
+  // Sparse crisp 1px analog dust AFTER blur
   float dust = filmDustPinpoints(v_uv, u_time);
   col = mix(col, vec3(0.95, 0.93, 0.90), dust);
 
@@ -243,7 +219,7 @@ export class SplitBlurProcessor {
       preserveDrawingBuffer: true,
     }) as WebGL2RenderingContext | null;
     if (!gl) {
-      throw new Error("Trình duyệt không hỗ trợ WebGL2 cho chế độ 2 Ảnh Giật Mờ.");
+      throw new Error("Trình duyệt không hỗ trợ WebGL2 cho chế độ 2 Ảnh Theo Nhịp.");
     }
     this.gl = gl;
 
@@ -383,7 +359,7 @@ export class SplitBlurProcessor {
 
     gl.bindVertexArray(this.vao);
 
-    // Pass 1: 50/50 split + feathered 20px seam + living breathing zoom & micro-sway -> sceneTarget
+    // Pass 1: Sequential full-screen active photo + safe overscan + Plus motion / beat kick -> sceneTarget
     gl.bindFramebuffer(gl.FRAMEBUFFER, scene.fbo);
     gl.viewport(0, 0, scene.w, scene.h);
     gl.useProgram(this.splitProg);
@@ -408,15 +384,18 @@ export class SplitBlurProcessor {
       opts.bottomTransform.panY,
       opts.bottomTransform.zoom
     );
+    gl.uniform1i(gl.getUniformLocation(this.splitProg, "u_activePhoto"), st.activePhoto);
     gl.uniform1f(gl.getUniformLocation(this.splitProg, "u_breathZoom"), st.breathZoom);
     gl.uniform2f(gl.getUniformLocation(this.splitProg, "u_swayOffset"), st.swayX, st.swayY);
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
 
-    // Pass 2: Silky separable 13-tap Gaussian blur only when needed (beat pulse / intro-outro / drop)
-    const blurAmt = Math.min(1.45, st.fadeBlur * 1.15 + st.pulseAmount * 0.90 + st.dropAmount * 0.50);
-    const blurMix = blurAmt > 0.01 ? Math.min(1.0, blurAmt) : 0.0;
+    // Pass 2: Soft blur ONLY on intro/outro/cut-transition or thin vertical motion blur on beats
+    const isoBlur = Math.min(1.0, st.fadeBlur * 0.85 + st.transitionBlur * 0.72 + st.pulseAmount * 0.25);
+    const blurMix = Math.min(0.88, Math.max(isoBlur * 0.90, st.verticalBlur * 0.45));
     if (blurMix > 0.01) {
-      const stepScale = 0.8 + blurAmt * 2.2;
+      const stepX = isoBlur > 0.01 ? (0.5 + isoBlur * 1.4) : 0.0;
+      const stepY = (0.5 + isoBlur * 1.4) + st.verticalBlur * 0.95;
+
       gl.useProgram(this.blurProg);
       gl.uniform1i(gl.getUniformLocation(this.blurProg, "u_tex"), 0);
 
@@ -424,17 +403,17 @@ export class SplitBlurProcessor {
       gl.viewport(0, 0, ba.w, ba.h);
       gl.activeTexture(gl.TEXTURE0);
       gl.bindTexture(gl.TEXTURE_2D, scene.tex);
-      gl.uniform2f(gl.getUniformLocation(this.blurProg, "u_stepUv"), stepScale / ba.w, 0.0);
+      gl.uniform2f(gl.getUniformLocation(this.blurProg, "u_stepUv"), stepX / ba.w, 0.0);
       gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
 
       gl.bindFramebuffer(gl.FRAMEBUFFER, bb.fbo);
       gl.viewport(0, 0, bb.w, bb.h);
       gl.bindTexture(gl.TEXTURE_2D, ba.tex);
-      gl.uniform2f(gl.getUniformLocation(this.blurProg, "u_stepUv"), 0.0, stepScale / bb.h);
+      gl.uniform2f(gl.getUniformLocation(this.blurProg, "u_stepUv"), 0.0, stepY / bb.h);
       gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
     }
 
-    // Pass 3: Composite silky blur, Drop radial streak+RGB, filmic grade, beat glow, light leak, vignette & crisp pin-point dust
+    // Pass 3: Subtle film color grade, beat vertical motion blur, 0.33s/0.40s fades, light leak, vignette & sparse dust
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
     gl.viewport(0, 0, this.width, this.height);
     gl.useProgram(this.fxProg);
@@ -455,9 +434,8 @@ export class SplitBlurProcessor {
     gl.uniform1f(gl.getUniformLocation(this.fxProg, "u_time"), st.timeSec);
     gl.uniform1f(gl.getUniformLocation(this.fxProg, "u_fadeDark"), st.fadeDark);
     gl.uniform1f(gl.getUniformLocation(this.fxProg, "u_blurMix"), blurMix);
+    gl.uniform1f(gl.getUniformLocation(this.fxProg, "u_verticalBlur"), st.verticalBlur);
     gl.uniform1f(gl.getUniformLocation(this.fxProg, "u_beatGlow"), st.beatGlow);
-    gl.uniform1f(gl.getUniformLocation(this.fxProg, "u_preDropDip"), st.preDropDip);
-    gl.uniform1f(gl.getUniformLocation(this.fxProg, "u_dropAmount"), st.dropAmount);
     gl.uniform1f(gl.getUniformLocation(this.fxProg, "u_dropFlash"), st.dropFlash);
     gl.uniform1f(gl.getUniformLocation(this.fxProg, "u_lightLeakBoost"), st.lightLeakBoost);
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);

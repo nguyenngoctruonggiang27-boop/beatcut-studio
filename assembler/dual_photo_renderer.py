@@ -132,112 +132,201 @@ def compute_blur_pulse_state(
     drop_time: float,
     pulse_strength: PulseStrength = "medium",
 ) -> dict[str, float]:
-    """Calibrated Python match of beatChoreographer.ts computeBlurPulseState."""
+    """Calibrated Python match of beatChoreographer.ts sequential 9:16 2-Photo choreographer."""
     dur = max(1.0, float(duration_sec))
     t = max(0.0, min(dur, float(t_sec)))
-    mult = 0.62 if pulse_strength == "light" else (1.38 if pulse_strength == "strong" else 1.0)
+    cut_t = max(0.4, min(dur - 0.3, float(drop_time)))
+    active_photo = 0.0 if t < cut_t else 1.0
 
-    fade_in = 1.0 - _out_cubic(t / 1.1) if t < 1.1 else 0.0
+    lift_amp = 0.0045 if pulse_strength == "light" else (0.0120 if pulse_strength == "strong" else 0.0075)
+    zoom_amp = 0.0080 if pulse_strength == "light" else (0.0250 if pulse_strength == "strong" else 0.0150)
+    v_blur_scale = 0.55 if pulse_strength == "light" else (1.40 if pulse_strength == "strong" else 1.00)
+    glow_scale = 0.025 if pulse_strength == "light" else (0.055 if pulse_strength == "strong" else 0.040)
+
+    fade_in_dark = 1.0 - _out_cubic(t / 0.33) if t < 0.33 else 0.0
+    fade_in_blur = (1.0 - _out_cubic(t / 0.36)) * 0.65 if t < 0.36 else 0.0
     rem = dur - t
-    fade_out = 1.0 - _out_cubic(rem / 1.0) if rem < 1.0 else 0.0
-    fade_blur = max(0.0, min(1.0, max(fade_in, fade_out)))
-    fade_dark = max(0.0, min(1.0, max(fade_in * 0.88, fade_out * 0.92)))
+    fade_out_prog = 1.0 - _out_cubic(rem / 0.40) if rem < 0.40 else 0.0
+    fade_dark = max(0.0, min(1.0, max(fade_in_dark, fade_out_prog * 0.96)))
+    fade_blur = max(0.0, min(1.0, max(fade_in_blur, fade_out_prog * 0.55)))
 
-    last_beat_idx = -1
-    for i in range(len(beat_times) - 1, -1, -1):
-        if float(beat_times[i]) <= t:
-            last_beat_idx = i
-            break
-    dt_beat = t - float(beat_times[last_beat_idx]) if last_beat_idx >= 0 else 99.0
-
+    transition_blur = 0.0
+    vertical_blur = 0.0
     pulse_amount = 0.0
-    if 0.0 <= dt_beat <= 0.165:
-        p = dt_beat / 0.165
-        raw = p / 0.16 if p < 0.16 else 1.0 - _out_cubic((p - 0.16) / 0.84)
-        pulse_amount = min(1.45, raw * mult)
-
     beat_glow = 0.0
-    if 0.0 <= dt_beat <= 0.38:
-        p = dt_beat / 0.38
-        env = p / 0.10 if p < 0.10 else max(0.0, 1.0 - (p - 0.10) / 0.90) ** 1.65
-        beat_glow = max(0.0, min(1.0, env * 0.16 * mult))
-
-    breath_zoom = 1.015 + 0.014 * math.sin(t * 0.95) + 0.028 * min(1.3, pulse_amount)
-    sway_x = 0.0028 * math.sin(t * 0.85)
-    sway_y = 0.0022 * math.cos(t * 0.72)
-    if last_beat_idx >= 0 and dt_beat < 0.34:
-        sx = 1.0 if last_beat_idx % 2 == 0 else -1.0
-        sy = -1.0 if last_beat_idx % 3 == 0 else 1.0
-        env = math.exp(-dt_beat * 11.0) * min(1.3, mult)
-        sway_x += sx * 0.0045 * env
-        sway_y += sy * 0.0032 * env
-
-    pre_drop_dip = 0.0
-    dt_to_drop = float(drop_time) - t
-    if 0.0 < dt_to_drop <= 0.14:
-        pre_drop_dip = 1.0 - dt_to_drop / 0.14
-
-    drop_amount = 0.0
+    breath_zoom = 1.0
+    sway_x = 0.0
+    sway_y = 0.0
     drop_flash = 0.0
-    dt_after = t - float(drop_time)
-    if 0.0 <= dt_after <= 0.42:
-        p = dt_after / 0.42
-        drop_amount = p / 0.12 if p < 0.12 else 1.0 - _out_cubic((p - 0.12) / 0.88)
-        pf = dt_after / 0.36
-        if pf <= 1.0:
-            drop_flash = pf / 0.12 if pf < 0.12 else max(0.0, 1.0 - (pf - 0.12) / 0.88) ** 1.8
 
-    intro_leak = (1.0 - _out_cubic(t / 1.6)) * 0.65 + 0.25 * math.sin((t / 1.6) * math.pi) if t < 1.6 else 0.0
-    drop_leak = math.sin(max(0.0, min(1.0, dt_after / 0.75)) * math.pi) * 0.75 if 0.0 <= dt_after <= 0.75 else 0.0
-    ambient_leak = 0.14 + 0.08 * math.sin(t * 1.15)
-    light_leak_boost = max(0.0, min(1.0, ambient_leak + intro_leak + drop_leak))
+    if active_photo == 0.0:
+        cycle_sec = 3.2
+        if len(beat_times) >= 3:
+            diffs = [float(beat_times[i]) - float(beat_times[i - 1]) for i in range(1, len(beat_times))]
+            diffs = sorted(d for d in diffs if 0.25 < d < 1.5)
+            if diffs:
+                med_dt = diffs[len(diffs) // 2]
+                cycle_sec = max(2.4, min(4.0, med_dt * 4.0))
+
+        phase = ((t % cycle_sec) / cycle_sec) * 4.0
+        branch = int(math.floor(phase)) % 4
+        u = phase - math.floor(phase)
+        arm = 0.5 * (1.0 - math.cos(2.0 * math.pi * u))
+        plus_amp = 0.015
+
+        if branch == 0:
+            sway_y = -plus_amp * arm
+        elif branch == 1:
+            sway_x = plus_amp * arm
+        elif branch == 2:
+            sway_y = plus_amp * arm
+        else:
+            sway_x = -plus_amp * arm
+
+        breath_zoom = 1.0 + 0.004 * math.sin(t * 0.9)
+
+        last_b1 = -1.0
+        for b in reversed(beat_times):
+            bf = float(b)
+            if bf <= t and bf < cut_t - 0.05:
+                last_b1 = bf
+                break
+        if last_b1 >= 0.0 and t > 0.35:
+            dt_b = t - last_b1
+            if 0.0 <= dt_b <= 0.14:
+                raw = dt_b / 0.025 if dt_b < 0.025 else 1.0 - _out_cubic((dt_b - 0.025) / 0.115)
+                pulse_amount = max(0.0, min(1.0, raw * 0.16 * v_blur_scale))
+                beat_glow = pulse_amount * 0.12
+    else:
+        dt_after_cut = t - cut_t
+        if 0.0 <= dt_after_cut <= 0.17:
+            transition_blur = 1.0 - _out_cubic(dt_after_cut / 0.17)
+            drop_flash = transition_blur
+
+        last_kick = cut_t
+        for b in reversed(beat_times):
+            bf = float(b)
+            if cut_t + 0.14 <= bf <= t:
+                last_kick = bf
+                break
+        dt_kick = max(0.0, t - last_kick)
+
+        if dt_kick <= 0.036:
+            kick_env = _out_cubic(dt_kick / 0.036)
+        elif dt_kick <= 0.21:
+            pr = (dt_kick - 0.036) / (0.21 - 0.036)
+            one_m = max(0.0, 1.0 - pr)
+            kick_env = 0.5 * (one_m ** 3 + one_m ** 4)
+        else:
+            kick_env = 0.0
+
+        if dt_kick <= 0.032:
+            zoom_env = _out_cubic(dt_kick / 0.032)
+        elif dt_kick <= 0.18:
+            pr = (dt_kick - 0.032) / (0.18 - 0.032)
+            one_m = max(0.0, 1.0 - pr)
+            zoom_env = 0.5 * (one_m ** 3 + one_m ** 4)
+        else:
+            zoom_env = 0.0
+
+        if dt_kick <= 0.024:
+            v_blur_env = _out_cubic(dt_kick / 0.024)
+        elif dt_kick <= 0.135:
+            v_blur_env = 1.0 - _out_cubic((dt_kick - 0.024) / (0.135 - 0.024))
+        else:
+            v_blur_env = 0.0
+
+        sway_x = 0.001 * math.sin(t * 0.8)
+        sway_y = -lift_amp * kick_env + 0.001 * math.cos(t * 0.7)
+        breath_zoom = 1.0 + 0.015 * transition_blur + zoom_amp * zoom_env
+        vertical_blur = v_blur_env * v_blur_scale
+        pulse_amount = v_blur_env * 0.14 * v_blur_scale
+        beat_glow = kick_env * glow_scale
+
+    dt_cut_all = t - cut_t
+    intro_leak = (1.0 - _out_cubic(t / 1.2)) * 0.35 if t < 1.2 else 0.0
+    cut_leak = math.sin(max(0.0, min(1.0, dt_cut_all / 0.45)) * math.pi) * 0.30 if 0.0 <= dt_cut_all <= 0.45 else 0.0
+    ambient_leak = 0.12 + 0.06 * math.sin(t * 1.1)
+    light_leak_boost = max(0.0, min(1.0, ambient_leak + intro_leak + cut_leak))
 
     return {
+        "activePhoto": active_photo,
         "fadeDark": fade_dark,
         "fadeBlur": fade_blur,
+        "transitionBlur": transition_blur,
+        "verticalBlur": vertical_blur,
         "pulseAmount": pulse_amount,
         "beatGlow": beat_glow,
         "breathZoom": breath_zoom,
         "swayX": sway_x,
         "swayY": sway_y,
-        "preDropDip": pre_drop_dip,
-        "dropAmount": drop_amount,
         "dropFlash": drop_flash,
         "lightLeakBoost": light_leak_boost,
         "timeSec": t,
     }
 
 
-def _load_slot_overscan_source(
+def _prepare_graded_fullscreen_source(
     path: Path,
-    slot_w: int,
-    slot_h: int,
-    pan_x: float,
-    pan_y: float,
-    zoom: float,
+    target_w: int,
+    target_h: int,
+    color_filter: ColorFilterId,
+    color_intensity: float,
 ) -> np.ndarray:
-    """Load slot image with cover-fit + pan/zoom at base scale (overscan applied smoothly per frame)."""
+    """Load and pre-grade photo at clean cover resolution for zero-blur sub-pixel warpAffine."""
     with Image.open(path) as im:
         im = ImageOps.exif_transpose(im).convert("RGB")
         iw, ih = im.size
-        src = np.asarray(im, dtype=np.uint8)
+        min_fit = max(target_w, target_h)
+        scale_down = min(1.0, (min_fit * 1.65) / max(1, min(iw, ih)))
+        if scale_down < 0.99:
+            nw = max(target_w, int(round(iw * scale_down)))
+            nh = max(target_h, int(round(ih * scale_down)))
+            im = im.resize((nw, nh), Image.Resampling.LANCZOS)
+        src = np.asarray(im, dtype=np.float32) / 255.0
+    return _apply_static_color_grade(src, color_filter, color_intensity)
 
-    slot_aspect = slot_w / max(1, slot_h)
-    img_aspect = iw / max(1, ih)
-    cover_x = slot_aspect / img_aspect if img_aspect > slot_aspect else 1.0
-    cover_y = 1.0 if img_aspect > slot_aspect else img_aspect / slot_aspect
 
-    z = max(1.0, float(zoom)) * 1.04
-    px = max(-0.45, min(0.45, float(pan_x)))
-    py = max(-0.45, min(0.45, float(pan_y)))
+def _sample_fullscreen_affine(
+    graded_src: np.ndarray,
+    w: int,
+    h: int,
+    xform: dict[str, float],
+    dyn_zoom: float,
+    sway_x: float,
+    sway_y: float,
+) -> np.ndarray:
+    """Match GLSL computeFullUv math bit-for-bit using sub-pixel warpAffine."""
+    ih, iw = graded_src.shape[:2]
+    frame_aspect = w / max(1.0, float(h))
+    img_aspect = iw / max(1.0, float(ih))
+    cover_x = frame_aspect / img_aspect if img_aspect > frame_aspect else 1.0
+    cover_y = 1.0 if img_aspect > frame_aspect else img_aspect / frame_aspect
 
-    gx = np.linspace(0.0, 1.0, slot_w, dtype=np.float32)
-    gy = np.linspace(0.0, 1.0, slot_h, dtype=np.float32)
-    u = np.clip(0.5 + (gx - 0.5) * (cover_x / z) - px, 0.002, 0.998) * (iw - 1)
-    v = np.clip(0.5 + (gy - 0.5) * (cover_y / z) - py, 0.002, 0.998) * (ih - 1)
-    map_x, map_y = np.meshgrid(u, v)
-    sampled = cv2.remap(src, map_x, map_y, interpolation=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
-    return sampled.astype(np.float32) / 255.0
+    z = max(1.0, float(xform.get("zoom", 1.0))) * 1.075 * max(1.0, dyn_zoom)
+    max_total_x = max(0.0, 0.498 * (z / cover_x) - 0.5)
+    max_total_y = max(0.0, 0.498 * (z / cover_y) - 0.5)
+    max_user_x = max(0.0, max_total_x - 0.020)
+    max_user_y = max(0.0, max_total_y - 0.020)
+
+    ux = max(-max_user_x, min(max_user_x, float(xform.get("panX", 0.0))))
+    uy = max(-max_user_y, min(max_user_y, float(xform.get("panY", 0.0))))
+    tx = max(-max_total_x, min(max_total_x, ux + sway_x))
+    ty = max(-max_total_y, min(max_total_y, uy + sway_y))
+
+    fx = ((iw - 1) * cover_x) / (w * z)
+    fy = ((ih - 1) * cover_y) / (h * z)
+    ox = (iw - 1) * (0.5 - (0.5 + tx) * cover_x / z)
+    oy = (ih - 1) * (0.5 - (0.5 + ty) * cover_y / z)
+
+    m_inv = np.array([[fx, 0.0, ox], [0.0, fy, oy]], dtype=np.float32)
+    return cv2.warpAffine(
+        graded_src,
+        m_inv,
+        (w, h),
+        flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP,
+        borderMode=cv2.BORDER_REPLICATE,
+    )
 
 
 def _quad_curve(x: np.ndarray, y0: float, y5: float, y1: float) -> np.ndarray:
@@ -402,37 +491,31 @@ def render_dual_photo_mp4(
     if progress_cb:
         progress_cb(5.0, f"Đang chuẩn bị ảnh & bộ lọc {w}x{h} ({fps}fps)...")
 
-    base = _compose_split_base(
-        Path(top_image_path),
-        Path(bottom_image_path),
-        w,
-        h,
-        top_transform or {},
-        bottom_transform or {},
-        color_filter,
-        color_intensity,
+    photo1_src = _prepare_graded_fullscreen_source(
+        Path(top_image_path), w, h, color_filter, color_intensity
     )
+    photo2_src = _prepare_graded_fullscreen_source(
+        Path(bottom_image_path), w, h, color_filter, color_intensity
+    )
+    xform1 = top_transform or {}
+    xform2 = bottom_transform or {}
 
     xs = np.linspace(0.0, 1.0, w, dtype=np.float32)[None, :]
     ys = np.linspace(1.0, 0.0, h, dtype=np.float32)[:, None]
     aspect = w / max(1, h)
     leak_dist2 = ((xs - 0.05) * aspect) ** 2 + (ys - 0.94) ** 2
-    leak_trail2 = ((xs - 0.26) * aspect) ** 2 + (ys - 0.80) ** 2
-    leak_pattern = (
-        np.exp(-leak_dist2 * 3.8)[..., None] * np.array([0.98, 0.48, 0.14], dtype=np.float32)
-        + np.exp(-leak_trail2 * 2.1)[..., None] * np.array([0.88, 0.30, 0.10], dtype=np.float32) * 0.5
-    )
+    leak_pattern = np.exp(-leak_dist2 * 4.2)[..., None] * np.array([0.98, 0.50, 0.16], dtype=np.float32)
 
     vig_d = np.sqrt(((xs - 0.5) * aspect) ** 2 + (ys - 0.5) ** 2) / math.hypot(0.5 * aspect, 0.5)
-    vignette = (1.0 - 0.24 * (np.clip(vig_d, 0.0, 1.0) ** 1.9))[..., None].astype(np.float32)
+    vignette = (1.0 - 0.18 * (np.clip(vig_d, 0.0, 1.0) ** 2.0))[..., None].astype(np.float32)
 
-    # Fine pin-point 1-2px analog dust specks
+    # Sparse delicate 1px analog dust specks
     rng = np.random.default_rng(42)
-    n_dust = 22
+    n_dust = 10
     dust_x = rng.uniform(0.0, w, size=n_dust)
     dust_y = rng.uniform(0.0, h, size=n_dust)
-    dust_vx = rng.uniform(-16.0, 20.0, size=n_dust)
-    dust_vy = rng.uniform(22.0, 48.0, size=n_dust)
+    dust_vx = rng.uniform(-14.0, 18.0, size=n_dust)
+    dust_vy = rng.uniform(18.0, 38.0, size=n_dust)
 
     cmd: list[str] = [
         ffmpeg_bin,
@@ -530,7 +613,6 @@ def render_dual_photo_mp4(
     t_err.start()
 
     px_scale = max(0.5, h / 1280.0)
-    ca_max = max(2, int(round(5.0 * px_scale)))
 
     try:
         assert proc.stdin is not None
@@ -538,62 +620,49 @@ def render_dual_photo_mp4(
             t_sec = f / fps
             st = compute_blur_pulse_state(t_sec, dur, beats, drop_time, pulse_strength)
 
-            # Continuous breathing zoom + beat micro-sway
-            zoom = max(1.005, st["breathZoom"])
-            cw = max(2, int(round(w / zoom)))
-            ch = max(2, int(round(h / zoom)))
-            cx = int(round((w - cw) * 0.5 - st["swayX"] * w))
-            cy = int(round((h - ch) * 0.5 - st["swayY"] * h))
-            cx = max(0, min(w - cw, cx))
-            cy = max(0, min(h - ch, cy))
-            frame = cv2.resize(base[cy : cy + ch, cx : cx + cw], (w, h), interpolation=cv2.INTER_LINEAR)
+            src_buf = photo1_src if st["activePhoto"] == 0.0 else photo2_src
+            xf_active = xform1 if st["activePhoto"] == 0.0 else xform2
+            frame = _sample_fullscreen_affine(
+                src_buf,
+                w,
+                h,
+                xf_active,
+                st["breathZoom"],
+                st["swayX"],
+                st["swayY"],
+            )
 
-            iso_sigma = (st["fadeBlur"] * 10.5 + st["pulseAmount"] * 5.2) * px_scale
+            iso_sigma = (st["fadeBlur"] * 7.0 + st["transitionBlur"] * 6.0 + st["pulseAmount"] * 2.2) * px_scale
             if iso_sigma > 0.35:
                 k = int(max(3, (round(iso_sigma * 2.2) // 2) * 2 + 1))
                 frame = cv2.GaussianBlur(frame, (k, k), sigmaX=iso_sigma, borderType=cv2.BORDER_REPLICATE)
 
-            drop_amt = st["dropAmount"]
-            if drop_amt > 0.01:
-                # Radial zoom blur blend (center anchored, outer rays streak) + refined diagonal RGB split
-                r_scales = [1.0 + drop_amt * s for s in (-0.035, -0.018, 0.018, 0.035)]
-                acc = frame * 0.28
-                for sc in r_scales:
-                    if sc >= 1.0:
-                        rw, rh = max(2, int(w / sc)), max(2, int(h / sc))
-                        rx, ry = (w - rw) // 2, (h - rh) // 2
-                        layer = cv2.resize(frame[ry : ry + rh, rx : rx + rw], (w, h), interpolation=cv2.INTER_LINEAR)
-                    else:
-                        pw, ph = max(2, int(w * sc)), max(2, int(h * sc))
-                        pad_x, pad_y = (w - pw) // 2, (h - ph) // 2
-                        layer = cv2.resize(frame, (pw, ph), interpolation=cv2.INTER_LINEAR)
-                        layer = cv2.copyMakeBorder(layer, pad_y, h - ph - pad_y, pad_x, w - pw - pad_x, cv2.BORDER_REPLICATE)
-                    acc += layer * 0.18
-                frame = acc
-                ca = max(1, int(round(ca_max * drop_amt)))
-                frame[..., 0] = np.roll(frame[..., 0], shift=(ca, ca), axis=(0, 1))
-                frame[..., 2] = np.roll(frame[..., 2], shift=(-ca, -ca), axis=(0, 1))
+            if st["verticalBlur"] > 0.005:
+                v_sig = st["verticalBlur"] * 2.8 * px_scale
+                if v_sig > 0.30:
+                    ky = int(max(3, (round(v_sig * 2.4) // 2) * 2 + 1))
+                    blurred_v = cv2.GaussianBlur(frame, (1, ky), sigmaX=0.0, sigmaY=v_sig, borderType=cv2.BORDER_REPLICATE)
+                    alpha_v = min(0.55, st["verticalBlur"] * 0.45)
+                    frame = frame * (1.0 - alpha_v) + blurred_v * alpha_v
 
             if st["beatGlow"] > 0.001:
-                frame = np.clip(frame * (1.0 + st["beatGlow"]), 0.0, 1.0)
-            if st["preDropDip"] > 0.001:
-                frame *= 1.0 - 0.68 * st["preDropDip"]
+                frame = np.clip(frame * (1.0 + min(0.06, st["beatGlow"])), 0.0, 1.0)
             if st["dropFlash"] > 0.001:
-                fl = 0.24 * st["dropFlash"]
-                frame = frame * (1.0 - fl) + np.array([1.0, 0.93, 0.85], dtype=np.float32) * fl
+                fl = 0.05 * st["dropFlash"]
+                frame = frame * (1.0 - fl) + np.array([1.0, 0.96, 0.92], dtype=np.float32) * fl
             if st["fadeDark"] > 0.001:
-                frame *= 1.0 - 0.92 * st["fadeDark"]
+                frame *= 1.0 - st["fadeDark"]
 
-            leak_gain = 0.05 + 0.24 * st["lightLeakBoost"]
-            leak_rgb = np.clip(leak_pattern * leak_gain, 0.0, 0.35)
+            leak_gain = 0.015 + 0.075 * st["lightLeakBoost"]
+            leak_rgb = np.clip(leak_pattern * leak_gain, 0.0, 0.14)
             frame = 1.0 - (1.0 - frame) * (1.0 - leak_rgb)
             frame *= vignette
 
-            # Crisp 1px pin-point floating dust AFTER blur
+            # Sparse crisp 1px floating dust AFTER blur
             for idx_d in range(n_dust):
                 cx_d = int((dust_x[idx_d] + dust_vx[idx_d] * t_sec) % w)
                 cy_d = int((dust_y[idx_d] + dust_vy[idx_d] * t_sec) % h)
-                frame[cy_d, cx_d] = frame[cy_d, cx_d] * 0.72 + 0.28
+                frame[cy_d, cx_d] = frame[cy_d, cx_d] * 0.82 + 0.18
 
             out_u8 = np.clip(frame * 255.0, 0.0, 255.0).astype(np.uint8)
             proc.stdin.write(out_u8.tobytes())

@@ -217,10 +217,11 @@ export function analyzeBeatsAndDrop(
 }
 
 /**
- * Calibrated frame choreographer matching reference `0890e4c8`:
- * - Continuous slow breathing zoom + gentle drift (never frozen static between kicks)
- * - Bass-kick synced Blur-Pulse (~160ms smooth bokeh) + Beat Glow breathing wave (~380ms) + damped micro-sway
- * - Drop explosion (-0.14s compression dip -> 0..0.42s radial+diagonal sweep + RGB + warm bloom flash)
+ * Sequential Full-Screen 9:16 2-Photo Choreographer (CapCut style):
+ * - Photo 1 (t < dropTime): 0.33s smooth black/blur intro fade + smooth Ease-In-Out Sine Plus (+) drift
+ * - At dropTime: crisp cut to Photo 2 with short 0.17s transition blur (no harsh blackout/RGB split)
+ * - Photo 2 (t >= dropTime): subtle ~10-unit upward beat kick + max 1.5% micro-zoom (Medium) + thin vertical motion blur
+ * - Ending (last 0.40s): smooth fade-out
  */
 export function computeBlurPulseState(
   tSec: number,
@@ -231,93 +232,157 @@ export function computeBlurPulseState(
 ): BlurPulseFrameState {
   const dur = Math.max(1.0, durationSec);
   const t = Math.max(0, Math.min(dur, tSec));
-  const mult = pulseStrength === "light" ? 0.62 : pulseStrength === "strong" ? 1.38 : 1.0;
+  const cutT = Math.max(0.4, Math.min(dur - 0.3, dropTime));
+  const activePhoto: 0 | 1 = t < cutT ? 0 : 1;
 
-  // Intro (0..1.1s) & outro (last 1.0s) film blur + dark fade
-  const fadeIn = t < 1.1 ? 1.0 - outCubic(t / 1.1) : 0.0;
+  // Strength multipliers strictly bounded to prevent harsh jitter
+  const liftAmp = pulseStrength === "light" ? 0.0045 : pulseStrength === "strong" ? 0.0120 : 0.0075; // ~6 / ~10 / ~16 CapCut units
+  const zoomAmp = pulseStrength === "light" ? 0.0080 : pulseStrength === "strong" ? 0.0250 : 0.0150; // 0.8% / 1.5% / 2.5%
+  const vBlurScale = pulseStrength === "light" ? 0.55 : pulseStrength === "strong" ? 1.40 : 1.00;
+  const glowScale = pulseStrength === "light" ? 0.025 : pulseStrength === "strong" ? 0.055 : 0.040;
+
+  // Opening 0.33s dark fade + 0.36s soft blur release, and ending 0.40s fade
+  const fadeInDark = t < 0.33 ? 1.0 - outCubic(t / 0.33) : 0.0;
+  const fadeInBlur = t < 0.36 ? (1.0 - outCubic(t / 0.36)) * 0.65 : 0.0;
   const rem = dur - t;
-  const fadeOut = rem < 1.0 ? 1.0 - outCubic(rem / 1.0) : 0.0;
-  const fadeBlur = clamp01(Math.max(fadeIn, fadeOut));
-  const fadeDark = clamp01(Math.max(fadeIn * 0.88, fadeOut * 0.92));
+  const fadeOutProg = rem < 0.40 ? 1.0 - outCubic(rem / 0.40) : 0.0;
+  const fadeDark = clamp01(Math.max(fadeInDark, fadeOutProg * 0.96));
+  const fadeBlur = clamp01(Math.max(fadeInBlur, fadeOutProg * 0.55));
 
-  // Find most recent bass-kick beat <= t
-  let lastBeatIdx = -1;
-  for (let i = beatTimes.length - 1; i >= 0; i--) {
-    if (beatTimes[i] <= t) {
-      lastBeatIdx = i;
-      break;
-    }
-  }
-  const dtBeat = lastBeatIdx >= 0 ? t - beatTimes[lastBeatIdx] : 99.0;
-
-  // Blur-Pulse envelope (~160ms): smooth 25ms attack -> 135ms Out-Cubic focus pull
+  let transitionBlur = 0.0;
+  let verticalBlur = 0.0;
   let pulseAmount = 0.0;
-  const pulseWin = 0.165;
-  if (dtBeat >= 0 && dtBeat <= pulseWin) {
-    const p = dtBeat / pulseWin;
-    const raw = p < 0.16 ? p / 0.16 : 1.0 - outCubic((p - 0.16) / 0.84);
-    pulseAmount = Math.min(1.45, raw * mult);
-  }
-
-  // Exposure glow wave matching reference luma pop (83 -> 98 -> 83 over ~380ms)
   let beatGlow = 0.0;
-  const glowWin = 0.38;
-  if (dtBeat >= 0 && dtBeat <= glowWin) {
-    const p = dtBeat / glowWin;
-    const env = p < 0.10 ? p / 0.10 : Math.pow(Math.max(0, 1.0 - (p - 0.10) / 0.90), 1.65);
-    beatGlow = clamp01(env * 0.16 * mult);
-  }
-
-  // Continuous living breathing zoom + beat-damped subtle camera sway
-  const baseBreath = 1.015 + 0.014 * Math.sin(t * 0.95);
-  const pulseZoom = 0.028 * Math.min(1.3, pulseAmount);
-  const breathZoom = baseBreath + pulseZoom;
-
-  let swayX = 0.0028 * Math.sin(t * 0.85);
-  let swayY = 0.0022 * Math.cos(t * 0.72);
-  if (lastBeatIdx >= 0 && dtBeat < 0.34) {
-    const signX = lastBeatIdx % 2 === 0 ? 1 : -1;
-    const signY = lastBeatIdx % 3 === 0 ? -1 : 1;
-    const swayEnv = Math.exp(-dtBeat * 11.0) * Math.min(1.3, mult);
-    swayX += signX * 0.0045 * swayEnv;
-    swayY += signY * 0.0032 * swayEnv;
-  }
-
-  // Cinematic Drop: pre-drop dark dip (-0.14s..0) & sweeping radial/diagonal burst (0..+0.42s)
-  let preDropDip = 0.0;
-  const dtToDrop = dropTime - t;
-  if (dtToDrop > 0 && dtToDrop <= 0.14) {
-    preDropDip = 1.0 - dtToDrop / 0.14;
-  }
-
-  let dropAmount = 0.0;
+  let breathZoom = 1.0;
+  let swayX = 0.0;
+  let swayY = 0.0;
   let dropFlash = 0.0;
-  const dtAfterDrop = t - dropTime;
-  if (dtAfterDrop >= 0 && dtAfterDrop <= 0.42) {
-    const p = dtAfterDrop / 0.42;
-    dropAmount = p < 0.12 ? p / 0.12 : 1.0 - outCubic((p - 0.12) / 0.88);
-    const pf = dtAfterDrop / 0.36;
-    if (pf <= 1.0) {
-      dropFlash = pf < 0.12 ? pf / 0.12 : Math.pow(Math.max(0, 1.0 - (pf - 0.12) / 0.88), 1.8);
+
+  if (activePhoto === 0) {
+    // Photo 1: smooth Plus (+) trajectory: Center -> Up -> Center -> Right -> Center -> Down -> Center -> Left -> Center
+    let cycleSec = 3.2;
+    if (beatTimes.length >= 3) {
+      const diffs: number[] = [];
+      for (let i = 1; i < beatTimes.length; i++) {
+        const d = beatTimes[i] - beatTimes[i - 1];
+        if (d > 0.25 && d < 1.5) diffs.push(d);
+      }
+      if (diffs.length > 0) {
+        diffs.sort((a, b) => a - b);
+        const medDt = diffs[Math.floor(diffs.length / 2)];
+        cycleSec = Math.max(2.4, Math.min(4.0, medDt * 4.0));
+      }
     }
+
+    const phase = ((t % cycleSec) / cycleSec) * 4.0;
+    const branch = Math.floor(phase) % 4;
+    const u = phase - Math.floor(phase);
+    // Ease-In-Out Sine out-and-back: 0 -> 1 -> 0 with C1 continuity at turns
+    const arm = 0.5 * (1.0 - Math.cos(2.0 * Math.PI * u));
+    const plusAmp = 0.015; // 1.5% frame width/height
+
+    if (branch === 0) {
+      swayY = -plusAmp * arm;
+    } else if (branch === 1) {
+      swayX = plusAmp * arm;
+    } else if (branch === 2) {
+      swayY = plusAmp * arm;
+    } else {
+      swayX = -plusAmp * arm;
+    }
+
+    breathZoom = 1.0 + 0.004 * Math.sin(t * 0.9);
+
+    // Whisper-thin beat cushion for beats strictly inside Photo 1 after intro
+    let lastBeat1 = -1;
+    for (let i = beatTimes.length - 1; i >= 0; i--) {
+      if (beatTimes[i] <= t && beatTimes[i] < cutT - 0.05) {
+        lastBeat1 = beatTimes[i];
+        break;
+      }
+    }
+    if (lastBeat1 >= 0 && t > 0.35) {
+      const dtB = t - lastBeat1;
+      if (dtB >= 0 && dtB <= 0.14) {
+        const raw = dtB < 0.025 ? dtB / 0.025 : 1.0 - outCubic((dtB - 0.025) / 0.115);
+        pulseAmount = clamp01(raw * 0.16 * vBlurScale);
+        beatGlow = pulseAmount * 0.12;
+      }
+    }
+  } else {
+    // Photo 2: crisp cut transition blur (0.17s) + upward beat kicks (~10 CapCut units)
+    const dtAfterCut = t - cutT;
+    if (dtAfterCut >= 0 && dtAfterCut <= 0.17) {
+      transitionBlur = 1.0 - outCubic(dtAfterCut / 0.17);
+      dropFlash = transitionBlur;
+    }
+
+    // Collect kicks strictly belonging to Photo 2 (cutT landing + beats >= cutT + 0.14)
+    let lastKickT = cutT;
+    for (let i = beatTimes.length - 1; i >= 0; i--) {
+      const bt = beatTimes[i];
+      if (bt <= t && bt >= cutT + 0.14) {
+        lastKickT = bt;
+        break;
+      }
+    }
+    const dtKick = Math.max(0, t - lastKickT);
+
+    // Upward Y lift envelope: 0..0.036s attack -> 0.036..0.21s Ease-Out Cubic/Quart return
+    let kickEnv = 0.0;
+    if (dtKick <= 0.036) {
+      kickEnv = outCubic(dtKick / 0.036);
+    } else if (dtKick <= 0.21) {
+      const pR = (dtKick - 0.036) / (0.21 - 0.036);
+      const oneMinus = Math.max(0, 1.0 - pR);
+      kickEnv = 0.5 * (Math.pow(oneMinus, 3) + Math.pow(oneMinus, 4));
+    }
+
+    // Subtle zoom envelope: 0..0.032s -> 0.18s
+    let zoomEnv = 0.0;
+    if (dtKick <= 0.032) {
+      zoomEnv = outCubic(dtKick / 0.032);
+    } else if (dtKick <= 0.18) {
+      const pR = (dtKick - 0.032) / (0.18 - 0.032);
+      const oneMinus = Math.max(0, 1.0 - pR);
+      zoomEnv = 0.5 * (Math.pow(oneMinus, 3) + Math.pow(oneMinus, 4));
+    }
+
+    // Thin vertical motion blur envelope: 0..0.024s -> 0.135s
+    let vBlurEnv = 0.0;
+    if (dtKick <= 0.024) {
+      vBlurEnv = outCubic(dtKick / 0.024);
+    } else if (dtKick <= 0.135) {
+      const pR = (dtKick - 0.024) / (0.135 - 0.024);
+      vBlurEnv = 1.0 - outCubic(pR);
+    }
+
+    swayX = 0.001 * Math.sin(t * 0.8);
+    swayY = -liftAmp * kickEnv + 0.001 * Math.cos(t * 0.7);
+    breathZoom = 1.0 + 0.015 * transitionBlur + zoomAmp * zoomEnv;
+    verticalBlur = vBlurEnv * vBlurScale;
+    pulseAmount = vBlurEnv * 0.14 * vBlurScale;
+    beatGlow = kickEnv * glowScale;
   }
 
-  // Subtle top-left Warm Light Leak: stronger softly during intro (0..1.6s) & on Drop, subtle otherwise
-  const introLeak = t < 1.6 ? (1.0 - outCubic(t / 1.6)) * 0.65 + 0.25 * Math.sin((t / 1.6) * Math.PI) : 0.0;
-  const dropLeak = dtAfterDrop >= 0 && dtAfterDrop <= 0.75 ? Math.sin(clamp01(dtAfterDrop / 0.75) * Math.PI) * 0.75 : 0.0;
-  const ambientLeak = 0.14 + 0.08 * Math.sin(t * 1.15);
-  const lightLeakBoost = clamp01(ambientLeak + introLeak + dropLeak);
+  // Soft understated Warm Light Leak (gentle during intro/cut, never loud)
+  const dtAfterCutAll = t - cutT;
+  const introLeak = t < 1.2 ? (1.0 - outCubic(t / 1.2)) * 0.35 : 0.0;
+  const cutLeak = dtAfterCutAll >= 0 && dtAfterCutAll <= 0.45 ? Math.sin(clamp01(dtAfterCutAll / 0.45) * Math.PI) * 0.30 : 0.0;
+  const ambientLeak = 0.12 + 0.06 * Math.sin(t * 1.1);
+  const lightLeakBoost = clamp01(ambientLeak + introLeak + cutLeak);
 
   return {
+    activePhoto,
     fadeDark,
     fadeBlur,
+    transitionBlur,
+    verticalBlur,
     pulseAmount,
     beatGlow,
     breathZoom,
     swayX,
     swayY,
-    preDropDip,
-    dropAmount,
     dropFlash,
     lightLeakBoost,
     timeSec: t,
