@@ -556,6 +556,9 @@ function wireEvents(): void {
     btnCancel.classList.remove("hidden");
     const ac = new AbortController();
     state.exportAbort = ac;
+    const diagEl = $("audio-diag");
+    diagEl.classList.add("hidden");
+    diagEl.classList.remove("error");
 
     try {
       const result = await exportHardwareMp4({
@@ -587,10 +590,20 @@ function wireEvents(): void {
       switchTab("exported");
       $("btn-save-album").classList.remove("hidden");
 
+      const pktCount = (result.audioPacketCount ?? 0).toLocaleString("vi-VN");
+      diagEl.textContent =
+        result.audioCodec === "aac"
+          ? `Audio: ${result.audioEngineLabel || "AAC"} · ${pktCount} gói`
+          : `Audio: Không có track tiếng`;
+      diagEl.classList.remove("hidden");
+
       if (result.warning) showToast(result.warning);
       showToast(`Xuất xong ${result.width}x${result.height} @ ${result.fps}fps (${(result.blob.size / 1048576).toFixed(1)}MB)!`);
     } catch (err) {
       const msg = (err as Error).message;
+      diagEl.textContent = `Lỗi Audio/Export: ${msg}`;
+      diagEl.classList.add("error");
+      diagEl.classList.remove("hidden");
       setProgress(0, msg);
       showToast(msg, true);
     } finally {

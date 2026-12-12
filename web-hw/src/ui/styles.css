@@ -370,6 +370,23 @@ html, body {
   gap: 8px;
 }
 
+.audio-diag {
+  font-family: Consolas, monospace;
+  font-size: 11px;
+  color: var(--green);
+  background: rgba(0, 229, 160, 0.08);
+  border: 1px solid rgba(0, 229, 160, 0.25);
+  border-radius: 6px;
+  padding: 6px 8px;
+  word-break: break-word;
+}
+
+.audio-diag.error {
+  color: #ff8aa0;
+  background: rgba(255, 59, 92, 0.12);
+  border-color: rgba(255, 59, 92, 0.35);
+}
+
 .stage-col {
   display: flex;
   flex-direction: column;

@@ -8,6 +8,7 @@ import {
   mergeBadHits,
   validateKeepSegments,
 } from "../engine/bannerDetector";
+import { buildAacAudioSpecificConfig, stripAdtsHeaderIfPresent } from "../engine/aacUtils";
 import {
   computeGameAudioTrimWindow,
   estimateAVOffsetFromSignals,
@@ -245,5 +246,21 @@ describe("BeatCut Hardware Edition Core Engine", () => {
     }
     expect(nonFinite).toBe(0);
     expect(sanitizeSample(Number.POSITIVE_INFINITY)).toBe(0);
+  });
+
+  it("synthesizes 2-byte AAC-LC AudioSpecificConfig and strips ADTS headers cleanly", () => {
+    expect(Array.from(buildAacAudioSpecificConfig(48000, 2))).toEqual([0x11, 0x90]);
+    expect(Array.from(buildAacAudioSpecificConfig(44100, 2))).toEqual([0x12, 0x10]);
+
+    const rawAac = new Uint8Array([0x21, 0x10, 0x05, 0x80]);
+    expect(Array.from(stripAdtsHeaderIfPresent(rawAac))).toEqual([0x21, 0x10, 0x05, 0x80]);
+
+    // 7-byte ADTS header (protection_absent=1 -> 0xFF 0xF1 ...)
+    const withAdts7 = new Uint8Array([0xff, 0xf1, 0x4c, 0x80, 0x02, 0x00, 0xfc, 0x21, 0x10, 0x05]);
+    expect(Array.from(stripAdtsHeaderIfPresent(withAdts7))).toEqual([0x21, 0x10, 0x05]);
+
+    // 9-byte ADTS header with CRC (protection_absent=0 -> 0xFF 0xF0 ...)
+    const withAdts9 = new Uint8Array([0xff, 0xf0, 0x4c, 0x80, 0x02, 0x00, 0xfc, 0xaa, 0xbb, 0x21, 0x99]);
+    expect(Array.from(stripAdtsHeaderIfPresent(withAdts9))).toEqual([0x21, 0x99]);
   });
 });

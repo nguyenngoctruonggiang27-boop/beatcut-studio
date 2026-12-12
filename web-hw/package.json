@@ -10,6 +10,8 @@
     "test": "vitest run"
   },
   "dependencies": {
+    "@mediabunny/aac-encoder": "^1.66.7",
+    "mediabunny": "^1.66.7",
     "mp4-muxer": "^5.1.4",
     "mp4box": "^0.5.2"
   },

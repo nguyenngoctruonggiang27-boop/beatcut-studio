@@ -104,5 +104,7 @@ export interface ExportResult {
   fps: number;
   videoCodec: string;
   audioCodec: string;
+  audioEngineLabel?: string;
+  audioPacketCount?: number;
   warning?: string;
 }

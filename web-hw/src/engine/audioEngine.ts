@@ -468,9 +468,19 @@ export async function decodeAudioFromFile(file: File): Promise<AudioBuffer | nul
   if (!AudioCtx) throw new Error("Trình duyệt không hỗ trợ Web Audio API.");
   const ctx = new AudioCtx();
   try {
-    const buf = await file.arrayBuffer();
+    const rawBuf = await file.arrayBuffer();
+    const freshCopy = rawBuf.slice(0);
     try {
-      return await ctx.decodeAudioData(buf);
+      return await new Promise<AudioBuffer>((resolve, reject) => {
+        const res = ctx.decodeAudioData(
+          freshCopy,
+          (decoded) => resolve(decoded),
+          (err) => reject(err || new Error("decodeAudioData failed"))
+        );
+        if (res && typeof res.then === "function") {
+          res.then(resolve, reject);
+        }
+      });
     } catch {
       return null;
     }
