@@ -472,6 +472,7 @@ export async function exportDualPhotoVideo(opts: DualPhotoExportOptions): Promis
     flashIntensity: opts.flashIntensity ?? 1.0,
     photo2KeepOriginalColor: opts.photo2KeepOriginalColor ?? true,
     photo2SmoothTilt: opts.photo2SmoothTilt ?? true,
+    vignetteEnabled: opts.vignetteEnabled ?? true,
   });
 
   let encError: Error | null = null;

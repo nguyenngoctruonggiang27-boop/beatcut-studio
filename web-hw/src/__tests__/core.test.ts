@@ -382,52 +382,68 @@ describe("BeatCut Hardware Edition Core Engine", () => {
       photo2BeatTimes: p2Manual,
       photo2KeepOriginalColor: false,
       photo2SmoothTilt: false,
+      vignetteEnabled: false,
     });
 
     const stIntro0 = evaluateDualPhotoFrame(tlMed, 0.0);
     expect(stIntro0.activePhoto).toBe(1);
     expect(stIntro0.applyPhoto1Filter).toBe(true);
+    expect(stIntro0.vignetteEnabled).toBe(true);
     expect(stIntro0.fadeAlpha).toBe(0);
     expect(stIntro0.blurAmount).toBeCloseTo(0.012, 3);
     const stIntroDone = evaluateDualPhotoFrame(tlMed, 0.33);
     expect(stIntroDone.fadeAlpha).toBe(1);
     expect(stIntroDone.blurAmount).toBeCloseTo(0, 4);
 
-    // Plus (+) keyframes: Left (-0.032), Right (+0.032), Up (+0.028), Down (-0.028); subtle 0.12 Black Flash
+    // 1) Photo 1 Ease-Out CapCut curve + (+) pattern + Full-Interval Black Overlay Fade-Out (default 24%)
+    const stP1U25 = evaluateDualPhotoFrame(tlMed, 0.45 + 0.25 * 0.45);
+    const movedRatio = Math.abs((stP1U25.offsetX - (-0.032)) / 0.032);
+    expect(movedRatio).toBeGreaterThan(0.45); // Ease-Out moves fast at start (>45% by u=0.25)
+
     expect(evaluateDualPhotoFrame(tlMed, 0.45).offsetX).toBeCloseTo(-0.032, 4);
-    expect(evaluateDualPhotoFrame(tlMed, 0.45).blackFlashAlpha).toBeGreaterThanOrEqual(0.08);
-    expect(evaluateDualPhotoFrame(tlMed, 0.45).blackFlashAlpha).toBeLessThanOrEqual(0.20);
-    expect(evaluateDualPhotoFrame(tlMed, 0.56).blackFlashAlpha).toBeLessThan(0.02);
+    expect(evaluateDualPhotoFrame(tlMed, 0.45 + 0.01 * 0.45).blackFlashAlpha).toBeGreaterThanOrEqual(0.22);
+    expect(evaluateDualPhotoFrame(tlMed, 0.45 + 0.01 * 0.45).blackFlashAlpha).toBeLessThanOrEqual(0.25);
+    expect(evaluateDualPhotoFrame(tlMed, 0.45 + 0.50 * 0.45).blackFlashAlpha).toBeGreaterThan(0.08);
+    expect(evaluateDualPhotoFrame(tlMed, 0.45 + 0.99 * 0.45).blackFlashAlpha).toBeLessThan(0.01);
     expect(evaluateDualPhotoFrame(tlMed, 0.90).offsetX).toBeCloseTo(0, 4);
     expect(evaluateDualPhotoFrame(tlMed, 1.35).offsetX).toBeCloseTo(0.032, 4);
     expect(evaluateDualPhotoFrame(tlMed, 2.25).offsetY).toBeCloseTo(0.028, 4);
     expect(evaluateDualPhotoFrame(tlMed, 3.15).offsetY).toBeCloseTo(-0.028, 4);
     expect(evaluateDualPhotoFrame(tlMed, 3.55).rgbSplit).toBeGreaterThan(0.002);
-    expect(evaluateDualPhotoFrame(tlMed, 3.59).blackFlashAlpha).toBeGreaterThan(0.30);
+    expect(evaluateDualPhotoFrame(tlMed, 3.59).blackFlashAlpha).toBeGreaterThan(0.25);
 
-    // Drop transition & Photo 2 unfiltered color switch + blur >= 0.02 & rgbSplit >= 0.005 decaying by +0.40s
+    // 2) Drop transition & Photo 2 unfiltered color switch + Global Vignette stays active on BOTH photos
     const stCut = evaluateDualPhotoFrame(tlMed, 3.60);
     expect(stCut.activePhoto).toBe(2);
     expect(stCut.applyPhoto1Filter).toBe(false);
+    expect(stCut.vignetteEnabled).toBe(true);
     expect(evaluateDualPhotoFrame(tlFilteredP2, 3.60).applyPhoto1Filter).toBe(true);
+    expect(evaluateDualPhotoFrame(tlFilteredP2, 3.60).vignetteEnabled).toBe(false);
     expect(stCut.blurAmount).toBeGreaterThanOrEqual(0.02);
     expect(stCut.rgbSplit).toBeGreaterThanOrEqual(0.005);
+    expect(stCut.visualZoom).toBeCloseTo(1.10, 3);
     expect(stCut.rotationRad).toBeCloseTo(0, 5);
     const stSettled = evaluateDualPhotoFrame(tlMed, 4.00);
     expect(stSettled.blurAmount).toBe(0);
     expect(stSettled.rgbSplit).toBe(0);
 
-    // Smooth half-tilt curve: 0 deg at 3.60, ~2.8 deg at midpoint 7.80, 0 deg at 12.00; zero beat-to-beat jump
+    // 3) Photo 2 Zoom 110% -> 105% -> 100% + Smooth Tilt 0 -> +2 -> -2 deg; safeBaseScale >= 1.07
     const T2 = 12 - 3.60;
     const stHalf = evaluateDualPhotoFrame(tlMed, 3.60 + 0.5 * T2);
+    const stThreeQ = evaluateDualPhotoFrame(tlMed, 3.60 + 0.75 * T2);
+    const stEnd = evaluateDualPhotoFrame(tlMed, 12.0);
     const stBefore = evaluateDualPhotoFrame(tlMed, 4.499);
     const stAfter = evaluateDualPhotoFrame(tlMed, 4.501);
-    expect((stHalf.rotationRad * 180) / Math.PI).toBeCloseTo(2.8, 1);
+    expect(stHalf.visualZoom).toBeCloseTo(1.05, 3);
+    expect((stHalf.rotationRad * 180) / Math.PI).toBeCloseTo(2.0, 1);
+    expect(Math.abs((stThreeQ.rotationRad * 180) / Math.PI)).toBeLessThan(0.05);
+    expect(stEnd.visualZoom).toBeCloseTo(1.00, 3);
+    expect((stEnd.rotationRad * 180) / Math.PI).toBeCloseTo(-2.0, 1);
+    expect(stEnd.scale).toBeGreaterThanOrEqual(1.07);
     expect(Math.abs(stAfter.rotationRad - stBefore.rotationRad)).toBeLessThan(0.001);
-    expect(evaluateDualPhotoFrame(tlMed, 12.0).rotationRad).toBeCloseTo(0, 5);
     expect(evaluateDualPhotoFrame(tlFilteredP2, 7.8).rotationRad).toBe(0);
 
-    // Mid-keyframe Y-lift: 0 at kfPhoto2[i], +liftY at midpoint (kf[i] + kf[i+1])/2, offsetX == 0
+    // 4) Mid-keyframe Y-lift: 0 at kfPhoto2[i], +0.0052 (Y=5) at midpoint (kf[i]+kf[i+1])/2, offsetX == 0
     for (const kf of p2Manual) {
       expect(evaluateDualPhotoFrame(tlMed, kf).offsetY).toBeCloseTo(0, 5);
     }
@@ -436,15 +452,18 @@ describe("BeatCut Hardware Edition Core Engine", () => {
     const stMidM = evaluateDualPhotoFrame(tlMed, midBeat);
     const stMidS = evaluateDualPhotoFrame(tlStrong, midBeat);
     expect(stMidM.offsetX).toBe(0);
-    expect(stMidM.offsetY).toBeCloseTo(0.0085, 4);
+    expect(stMidM.offsetY).toBeCloseTo(0.0052, 4);
     expect(stMidL.offsetY).toBeLessThan(stMidM.offsetY);
     expect(stMidM.offsetY).toBeLessThan(stMidS.offsetY);
 
-    // Photo 2 subtle repeating Black Flash in 0.08..0.20, 0 when flashIntensity=0
-    const stFlash2 = evaluateDualPhotoFrame(tlMed, p2Manual[2]);
-    expect(stFlash2.blackFlashAlpha).toBeGreaterThanOrEqual(0.08);
-    expect(stFlash2.blackFlashAlpha).toBeLessThanOrEqual(0.20);
-    expect(evaluateDualPhotoFrame(tlNoFlash, p2Manual[2]).blackFlashAlpha).toBe(0);
+    // 5) Photo 2 Full-Interval Black Overlay Fade-Out (~24% start, >8% mid, ~0% end), 0 when flashIntensity=0
+    const b0 = p2Manual[2];
+    const bSpan = p2Manual[3] - p2Manual[2];
+    expect(evaluateDualPhotoFrame(tlMed, b0 + 0.01 * bSpan).blackFlashAlpha).toBeGreaterThanOrEqual(0.22);
+    expect(evaluateDualPhotoFrame(tlMed, b0 + 0.01 * bSpan).blackFlashAlpha).toBeLessThanOrEqual(0.25);
+    expect(evaluateDualPhotoFrame(tlMed, b0 + 0.50 * bSpan).blackFlashAlpha).toBeGreaterThan(0.08);
+    expect(evaluateDualPhotoFrame(tlMed, b0 + 0.99 * bSpan).blackFlashAlpha).toBeLessThan(0.01);
+    expect(evaluateDualPhotoFrame(tlNoFlash, b0).blackFlashAlpha).toBe(0);
 
     // Outro 0.55s blur + fade
     const stOutro = evaluateDualPhotoFrame(tlMed, 11.95);
@@ -499,6 +518,8 @@ describe("BeatCut Hardware Edition Core Engine", () => {
     expect(init.colorFilter).toBe(DEFAULT_USER_SETTINGS.colorFilter);
     expect(init.dualColorFilter).toBe("film_vintage_sharp");
     expect(init.dualPulseStrength).toBe("medium");
+    expect(init.dualFlashPercent).toBe(24);
+    expect(init.dualVignetteEnabled).toBe(true);
 
     const updated = saveUserSettings(
       { colorFilter: "ig_mist_pink", impactMode: "zoom_punch", colorIntensity: 120, dualPulseStrength: "strong" },
@@ -510,6 +531,27 @@ describe("BeatCut Hardware Edition Core Engine", () => {
     expect(loadUserSettings(fakeStore).impactMode).toBe("zoom_punch");
     expect(loadUserSettings(fakeStore).dualPulseStrength).toBe("strong");
     expect(init.dualMusicStartMode).toBe("auto_drop");
+
+    // Legacy pre-v3 storage (dualFlashPercent: 15 without dualVignetteEnabled) migrates cleanly to 24
+    const legacyMap = new Map<string, string>([
+      [
+        "beatcut_hw_settings_v1",
+        JSON.stringify({ dualFlashPercent: 15, colorFilter: "ig_mist_pink" }),
+      ],
+    ]);
+    const migrated = loadUserSettings({ getItem: (k) => legacyMap.get(k) ?? null });
+    expect(migrated.dualFlashPercent).toBe(24);
+    expect(migrated.dualVignetteEnabled).toBe(true);
+    expect(migrated.colorFilter).toBe("ig_mist_pink");
+
+    // Explicit v3 storage (with dualVignetteEnabled set) preserves 15% if user chose it
+    const v3Map = new Map<string, string>([
+      [
+        "beatcut_hw_settings_v1",
+        JSON.stringify({ dualFlashPercent: 15, dualVignetteEnabled: true }),
+      ],
+    ]);
+    expect(loadUserSettings({ getItem: (k) => v3Map.get(k) ?? null }).dualFlashPercent).toBe(15);
   });
 
   it("scans full 60s track to auto-select build-up + drop at 35s and keeps 15s short track at 0s", () => {

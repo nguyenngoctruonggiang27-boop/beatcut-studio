@@ -35,9 +35,10 @@ export const DEFAULT_USER_SETTINGS: UserSettings = {
   dualPulseStrength: "medium",
   dualMusicStartMode: "auto_drop",
   dualBeatDensity: "1x",
-  dualFlashPercent: 15,
+  dualFlashPercent: 24,
   dualPhoto2KeepOriginal: true,
   dualPhoto2SmoothTilt: true,
+  dualVignetteEnabled: true,
 };
 
 const VALID_FILTERS = new Set<ColorFilterId>([
@@ -75,6 +76,10 @@ export function sanitizeUserSettings(raw: Partial<UserSettings> | null | undefin
     ? (raw.dualColorFilter as ColorFilterId)
     : d.dualColorFilter;
 
+  const isLegacyPreV3 = typeof raw.dualVignetteEnabled !== "boolean";
+  const rawFlash =
+    isLegacyPreV3 && Number(raw.dualFlashPercent) === 15 ? d.dualFlashPercent : raw.dualFlashPercent;
+
   return {
     colorFilter: colorFilter === "custom_cube" ? d.colorFilter : colorFilter,
     colorIntensity: Math.round(clampNum(raw.colorIntensity, 0, 100, d.colorIntensity)),
@@ -101,11 +106,13 @@ export function sanitizeUserSettings(raw: Partial<UserSettings> | null | undefin
     dualBeatDensity: VALID_BEAT_DENSITIES.has(raw.dualBeatDensity as BeatDensity)
       ? (raw.dualBeatDensity as BeatDensity)
       : d.dualBeatDensity,
-    dualFlashPercent: Math.round(clampNum(raw.dualFlashPercent, 0, 35, d.dualFlashPercent)),
+    dualFlashPercent: Math.round(clampNum(rawFlash, 0, 45, d.dualFlashPercent)),
     dualPhoto2KeepOriginal:
       typeof raw.dualPhoto2KeepOriginal === "boolean" ? raw.dualPhoto2KeepOriginal : d.dualPhoto2KeepOriginal,
     dualPhoto2SmoothTilt:
       typeof raw.dualPhoto2SmoothTilt === "boolean" ? raw.dualPhoto2SmoothTilt : d.dualPhoto2SmoothTilt,
+    dualVignetteEnabled:
+      typeof raw.dualVignetteEnabled === "boolean" ? raw.dualVignetteEnabled : d.dualVignetteEnabled,
   };
 }
 

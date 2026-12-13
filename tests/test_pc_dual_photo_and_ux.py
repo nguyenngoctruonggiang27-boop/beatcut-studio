@@ -59,32 +59,50 @@ def test_blur_pulse_state_and_film_vintage_sharp_filter():
     tl_strong = build_dual_photo_timeline(10.0, 3.60, [], p1_keys, p2_beats, 130, "strong")
 
     st0 = evaluate_dual_photo_frame(tl_med, 0.0)
-    assert st0["activePhoto"] == 1 and st0["applyPhoto1Filter"] is True and st0["fadeAlpha"] == 0.0
+    assert st0["activePhoto"] == 1 and st0["applyPhoto1Filter"] is True and st0["vignetteEnabled"] is True and st0["fadeAlpha"] == 0.0
     assert evaluate_dual_photo_frame(tl_med, 0.33)["fadeAlpha"] == 1.0
+
+    # Photo 1 Ease-Out CapCut curve (>45% moved by u=0.25 on 0.45->0.90) + Full-Interval Black Overlay Fade-Out (default 24%)
+    st_u25 = evaluate_dual_photo_frame(tl_med, 0.45 + 0.25 * 0.45)
+    assert abs((st_u25["offsetX"] - (-0.032)) / 0.032) > 0.45
     assert abs(evaluate_dual_photo_frame(tl_med, 0.45)["offsetX"] - (-0.032)) < 1e-4
-    assert 0.08 <= evaluate_dual_photo_frame(tl_med, 0.45)["blackFlashAlpha"] <= 0.20
+    assert 0.22 <= evaluate_dual_photo_frame(tl_med, 0.45 + 0.01 * 0.45)["blackFlashAlpha"] <= 0.25
+    assert evaluate_dual_photo_frame(tl_med, 0.45 + 0.50 * 0.45)["blackFlashAlpha"] > 0.08
+    assert evaluate_dual_photo_frame(tl_med, 0.45 + 0.99 * 0.45)["blackFlashAlpha"] < 0.01
     assert abs(evaluate_dual_photo_frame(tl_med, 1.35)["offsetX"] - 0.032) < 1e-4
     assert abs(evaluate_dual_photo_frame(tl_med, 2.25)["offsetY"] - 0.028) < 1e-4
 
     st_cut = evaluate_dual_photo_frame(tl_med, 3.60)
-    assert st_cut["activePhoto"] == 2 and st_cut["applyPhoto1Filter"] is False
+    assert st_cut["activePhoto"] == 2 and st_cut["applyPhoto1Filter"] is False and st_cut["vignetteEnabled"] is True
     assert st_cut["blurAmount"] >= 0.02 and st_cut["rgbSplit"] >= 0.005
+    assert abs(st_cut["visualZoom"] - 1.10) < 1e-3
     assert abs(st_cut["rotationRad"]) < 1e-5
 
+    # Photo 2 Zoom 110% -> 105% -> 100% + Tilt 0 -> +2 -> -2 deg
     t2 = 10.0 - 3.60
     st_mid_tilt = evaluate_dual_photo_frame(tl_med, 3.60 + 0.5 * t2)
-    assert abs(st_mid_tilt["rotationRad"] * 180.0 / 3.14159265 - 2.8) < 0.1
-    assert abs(evaluate_dual_photo_frame(tl_med, 10.0)["rotationRad"]) < 1e-5
+    st_q3 = evaluate_dual_photo_frame(tl_med, 3.60 + 0.75 * t2)
+    st_end = evaluate_dual_photo_frame(tl_med, 10.0)
+    assert abs(st_mid_tilt["visualZoom"] - 1.05) < 1e-3
+    assert abs(st_mid_tilt["rotationRad"] * 180.0 / 3.14159265 - 2.0) < 0.1
+    assert abs(st_q3["rotationRad"] * 180.0 / 3.14159265) < 0.05
+    assert abs(st_end["visualZoom"] - 1.00) < 1e-3
+    assert abs(st_end["rotationRad"] * 180.0 / 3.14159265 - (-2.0)) < 0.1
+    assert st_end["scale"] >= 1.07
 
+    # Photo 2 Y=0 at beat, Y=5 (0.0052) at midpoint, Full-Interval Black Overlay Fade-Out
     for kf in p2_beats:
         assert abs(evaluate_dual_photo_frame(tl_med, kf)["offsetY"]) < 1e-5
     mid_beat = (p2_beats[2] + p2_beats[3]) / 2.0
     bl = evaluate_dual_photo_frame(tl_light, mid_beat)
     bm = evaluate_dual_photo_frame(tl_med, mid_beat)
     bs = evaluate_dual_photo_frame(tl_strong, mid_beat)
-    assert bm["offsetX"] == 0.0 and abs(bm["offsetY"] - 0.0085) < 1e-4
+    assert bm["offsetX"] == 0.0 and abs(bm["offsetY"] - 0.0052) < 1e-4
     assert bl["offsetY"] < bm["offsetY"] < bs["offsetY"]
-    assert 0.08 <= evaluate_dual_photo_frame(tl_med, p2_beats[2])["blackFlashAlpha"] <= 0.20
+    b_span = p2_beats[3] - p2_beats[2]
+    assert 0.22 <= evaluate_dual_photo_frame(tl_med, p2_beats[2] + 0.01 * b_span)["blackFlashAlpha"] <= 0.25
+    assert evaluate_dual_photo_frame(tl_med, p2_beats[2] + 0.50 * b_span)["blackFlashAlpha"] > 0.08
+    assert evaluate_dual_photo_frame(tl_med, p2_beats[2] + 0.99 * b_span)["blackFlashAlpha"] < 0.01
 
     st_out = evaluate_dual_photo_frame(tl_med, 9.95)
     assert st_out["fadeAlpha"] < 0.45 and st_out["blurAmount"] > 0.01

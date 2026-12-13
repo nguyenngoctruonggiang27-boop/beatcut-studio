@@ -150,7 +150,7 @@ const state: AppState = {
   dualCurrentTimeSec: 0,
   dualMusicStartOffset: 0,
   dualBeatDensity: "1x",
-  dualFlashPercent: 15,
+  dualFlashPercent: 24,
   dualFullAnalysis: null,
   dualActiveCandIdx: 0,
   dualPlay: null,
@@ -343,9 +343,10 @@ function renderDualPreviewFrame(tSec?: number): void {
     photo2BeatTimes: state.dualPhoto2BeatTimes,
     bpm: state.dualBpm,
     pulseStrength: $<HTMLSelectElement>("dual-pulse-strength").value as PulseStrength,
-    flashIntensity: state.dualFlashPercent / 15,
+    flashIntensity: state.dualFlashPercent / 24,
     photo2KeepOriginalColor: $<HTMLInputElement>("dual-p2-clean").checked,
     photo2SmoothTilt: $<HTMLInputElement>("dual-p2-tilt").checked,
+    vignetteEnabled: $<HTMLInputElement>("dual-vignette").checked,
   });
   const fs = evaluateDualPhotoFrame(timeline, t);
   const effTopTransform = state.topBitmap ? state.topTransform : state.bottomTransform;
@@ -1034,6 +1035,7 @@ function applyPersistedSettings(): void {
   $("dual-flash-pct-val").textContent = `${s.dualFlashPercent}%`;
   $<HTMLInputElement>("dual-p2-clean").checked = s.dualPhoto2KeepOriginal;
   $<HTMLInputElement>("dual-p2-tilt").checked = s.dualPhoto2SmoothTilt;
+  $<HTMLInputElement>("dual-vignette").checked = s.dualVignetteEnabled;
   updateSafeZoneVisibility();
 }
 
@@ -1057,6 +1059,7 @@ function persistCurrentSettings(): void {
     dualFlashPercent: state.dualFlashPercent,
     dualPhoto2KeepOriginal: $<HTMLInputElement>("dual-p2-clean").checked,
     dualPhoto2SmoothTilt: $<HTMLInputElement>("dual-p2-tilt").checked,
+    dualVignetteEnabled: $<HTMLInputElement>("dual-vignette").checked,
   });
 }
 
@@ -1293,6 +1296,10 @@ function wireEvents(): void {
     renderDualPreviewFrame();
   });
   $("dual-p2-tilt").addEventListener("change", () => {
+    persistCurrentSettings();
+    renderDualPreviewFrame();
+  });
+  $("dual-vignette").addEventListener("change", () => {
     persistCurrentSettings();
     renderDualPreviewFrame();
   });
@@ -1765,9 +1772,10 @@ function wireEvents(): void {
         bpm: state.dualBpm,
         dropTime: state.dualDropTime,
         pulseStrength: $<HTMLSelectElement>("dual-pulse-strength").value as PulseStrength,
-        flashIntensity: state.dualFlashPercent / 15,
+        flashIntensity: state.dualFlashPercent / 24,
         photo2KeepOriginalColor: $<HTMLInputElement>("dual-p2-clean").checked,
         photo2SmoothTilt: $<HTMLInputElement>("dual-p2-tilt").checked,
+        vignetteEnabled: $<HTMLInputElement>("dual-vignette").checked,
         quality: $<HTMLSelectElement>("dual-quality").value as DualPhotoQuality,
         colorFilter: dualFilterSel.value as ColorFilterId,
         colorIntensity: Number($<HTMLInputElement>("dual-color-intensity").value) / 100,

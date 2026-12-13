@@ -97,6 +97,7 @@ export interface UserSettings {
   dualFlashPercent: number;
   dualPhoto2KeepOriginal: boolean;
   dualPhoto2SmoothTilt: boolean;
+  dualVignetteEnabled: boolean;
 }
 
 export interface FavoriteTrackMeta {
@@ -135,6 +136,7 @@ export interface DualPhotoTimeline {
   flashIntensity: number;
   photo2KeepOriginalColor: boolean;
   photo2SmoothTilt: boolean;
+  vignetteEnabled: boolean;
   photo1Keyframes: DualPhotoKeyframe[];
   photo1FlashTimes: number[];
   photo2BeatTimes: number[];
@@ -143,8 +145,10 @@ export interface DualPhotoTimeline {
 export interface DualPhotoFrameState {
   activePhoto: 1 | 2;
   applyPhoto1Filter: boolean;
+  vignetteEnabled: boolean;
   offsetX: number;
   offsetY: number;
+  visualZoom: number;
   scale: number;
   rotationRad: number;
   blurAmount: number;
@@ -259,6 +263,7 @@ export interface DualPhotoExportOptions {
   flashIntensity?: number;
   photo2KeepOriginalColor?: boolean;
   photo2SmoothTilt?: boolean;
+  vignetteEnabled?: boolean;
   quality: DualPhotoQuality;
   colorFilter: ColorFilterId;
   colorIntensity: number;

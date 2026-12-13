@@ -61,6 +61,7 @@ export interface PcDualExportRequest {
   flashIntensity?: number;
   photo2KeepOriginalColor?: boolean;
   photo2SmoothTilt?: boolean;
+  vignetteEnabled?: boolean;
   quality: DualPhotoQuality;
   colorFilter: ColorFilterId;
   colorIntensity: number;
@@ -196,6 +197,7 @@ async function exportDualPhotoWebCodecs(opts: PcDualExportRequest): Promise<Expo
     flashIntensity: opts.flashIntensity ?? 1.0,
     photo2KeepOriginalColor: opts.photo2KeepOriginalColor ?? true,
     photo2SmoothTilt: opts.photo2SmoothTilt ?? true,
+    vignetteEnabled: opts.vignetteEnabled ?? true,
   });
 
   let encError: Error | null = null;

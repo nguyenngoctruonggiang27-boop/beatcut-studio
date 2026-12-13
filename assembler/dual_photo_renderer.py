@@ -33,9 +33,10 @@ def _out_quart(x: float) -> float:
     return 1.0 - (1.0 - t) ** 4
 
 
-def _in_out_cubic(x: float) -> float:
-    u = max(0.0, min(1.0, float(x)))
-    return 4.0 * u * u * u if u < 0.5 else 1.0 - ((-2.0 * u + 2.0) ** 3) * 0.5
+def ease_out_capcut(u: float) -> float:
+    """CapCut 'Ra chậm dần' (Ease-Out) curve: fast start at keyframe, smooth deceleration."""
+    x = max(0.0, min(1.0, float(u)))
+    return 1.0 - (1.0 - x) ** 2.4
 
 
 def _biquad_filter(x: np.ndarray, sr: int, kind: Literal["lowpass", "highpass"], cutoff: float) -> np.ndarray:
@@ -323,6 +324,7 @@ def build_dual_photo_timeline(
     flash_intensity: float = 1.0,
     photo2_keep_original_color: bool = True,
     photo2_smooth_tilt: bool = True,
+    vignette_enabled: bool = True,
 ) -> dict[str, Any]:
     dur = max(1.0, float(duration_sec))
     cut_t = round(max(0.4, min(dur - 0.3, float(drop_time))), 3)
@@ -356,7 +358,11 @@ def build_dual_photo_timeline(
         }
         for i, t in enumerate(p1_times)
     ]
-    p1_flashes = [t for t in p1_times if 0.33 < t < cut_t - 0.18]
+
+    avg_p2 = (p2_times[-1] - p2_times[0]) / (len(p2_times) - 1) if len(p2_times) >= 2 else max(0.38, min(0.56, 60.0 / eff_bpm))
+    tail_end = round(min(dur, p2_times[-1] + avg_p2), 3) if (dur - p2_times[-1] >= 0.15) else dur
+    all_overlay_kf = sorted({round(float(x), 3) for x in [*p1_times, *p2_times, tail_end]})
+
     return {
         "durationSec": dur,
         "dropTime": cut_t,
@@ -365,19 +371,42 @@ def build_dual_photo_timeline(
         "flashIntensity": flash_val,
         "photo2KeepOriginalColor": bool(photo2_keep_original_color),
         "photo2SmoothTilt": bool(photo2_smooth_tilt),
+        "vignetteEnabled": bool(vignette_enabled),
         "photo1Keyframes": p1_kfs,
-        "photo1FlashTimes": p1_flashes,
+        "photo1FlashTimes": all_overlay_kf,
         "photo2BeatTimes": p2_times,
     }
 
 
+def _compute_full_interval_black_overlay(all_kf: list[float], t: float, dur: float, peak_alpha: float) -> float:
+    if peak_alpha <= 0.001 or len(all_kf) < 2:
+        return 0.0
+    for i in range(len(all_kf) - 1):
+        kf0, kf1 = all_kf[i], all_kf[i + 1]
+        if kf0 <= t < kf1:
+            if kf0 < 0.33:
+                return 0.0
+            span = max(1e-4, kf1 - kf0)
+            u = max(0.0, min(1.0, (t - kf0) / span))
+            return peak_alpha * ((1.0 - u) ** 1.35)
+    last_kf = all_kf[-1]
+    if t >= last_kf and last_kf >= 0.33 and dur > last_kf + 0.05:
+        u = max(0.0, min(1.0, (t - last_kf) / (dur - last_kf)))
+        return peak_alpha * ((1.0 - u) ** 1.35)
+    return 0.0
+
+
 def evaluate_dual_photo_frame(timeline: dict[str, Any], t_sec: float) -> dict[str, Any]:
-    """Exact Python match of v2 keyframeTimeline.ts evaluateDualPhotoFrame."""
+    """Exact Python match of v3 keyframeTimeline.ts evaluateDualPhotoFrame."""
     dur = max(1.0, float(timeline["durationSec"]))
     t = max(0.0, min(dur, float(t_sec)))
     cut_t = float(timeline["dropTime"])
     flash_scale = float(timeline.get("flashIntensity", 1.0))
+    peak_alpha = max(0.0, min(0.45, 0.24 * flash_scale))
+    vignette_enabled = bool(timeline.get("vignetteEnabled", True))
     blur_angle = 0.42
+
+    overlay_alpha = _compute_full_interval_black_overlay(timeline["photo1FlashTimes"], t, dur, peak_alpha)
 
     if t < cut_t:
         intro_u = _out_cubic(t / 0.33) if t < 0.33 else 1.0
@@ -394,30 +423,18 @@ def evaluate_dual_photo_frame(timeline: dict[str, Any], t_sec: float) -> dict[st
                     break
             a, b = kfs[seg_i], kfs[seg_i + 1]
             span = max(1e-4, b["timeSec"] - a["timeSec"])
-            u = _in_out_cubic((t - a["timeSec"]) / span)
+            u = ease_out_capcut((t - a["timeSec"]) / span)
             offset_x = a["offsetX"] + (b["offsetX"] - a["offsetX"]) * u
             offset_y = a["offsetY"] + (b["offsetY"] - a["offsetY"]) * u
-
-        beat_flash = 0.0
-        p1_peak = min(0.40, 0.12 * flash_scale)
-        if p1_peak > 0.001:
-            for ft in reversed(timeline["photo1FlashTimes"]):
-                if ft <= t:
-                    dt = t - ft
-                    if dt <= 0.017:
-                        beat_flash = p1_peak
-                    elif dt <= 0.117:
-                        beat_flash = p1_peak * (1.0 - _out_cubic((dt - 0.017) / 0.10))
-                    break
 
         scale = 1.14
         blur_amount = intro_blur
         rgb_split = 0.0
         pre_drop_flash = 0.0
-        pre_start = max(0.35, cut_t - 0.18)
+        pre_start = max(0.35, cut_t - 0.14)
         if t >= pre_start:
             u = max(0.0, min(1.0, (t - pre_start) / max(1e-4, cut_t - pre_start)))
-            pre_drop_flash = (0.42 * min(1.3, 0.4 + 0.6 * flash_scale) if flash_scale > 0.01 else 0.28) * u * u
+            pre_drop_flash = (0.34 * min(1.3, 0.4 + 0.6 * flash_scale) if flash_scale > 0.01 else 0.24) * u * u
             scale = 1.14 + 0.04 * u
             blur_amount = max(intro_blur, 0.014 * u)
             rgb_split = 0.004 * u
@@ -425,51 +442,57 @@ def evaluate_dual_photo_frame(timeline: dict[str, Any], t_sec: float) -> dict[st
         return {
             "activePhoto": 1,
             "applyPhoto1Filter": True,
+            "vignetteEnabled": vignette_enabled,
             "offsetX": offset_x,
             "offsetY": offset_y,
+            "visualZoom": 1.0,
             "scale": scale,
             "rotationRad": 0.0,
             "blurAmount": blur_amount,
             "blurAngle": blur_angle,
             "rgbSplit": rgb_split,
-            "blackFlashAlpha": max(beat_flash, pre_drop_flash),
+            "blackFlashAlpha": max(overlay_alpha, pre_drop_flash),
             "fadeAlpha": fade_alpha,
             "timeSec": t,
         }
 
     dt_drop = t - cut_t
-    scale = 1.14
     drop_blur = 0.0
     rgb_split = 0.0
     drop_flash = 0.0
+    drop_zoom_extra = 0.0
     if dt_drop <= 0.36:
         q = 1.0 - _out_quart(dt_drop / 0.36)
         drop_blur = 0.026 * q
         rgb_split = 0.0065 * q
-        scale = 1.14 + 0.08 * q
-    if dt_drop <= 0.18:
-        d_peak = min(0.45, 0.34 * min(1.25, 0.5 + 0.5 * flash_scale)) if flash_scale > 0.01 else 0.22
-        drop_flash = d_peak * (1.0 - _out_cubic(dt_drop / 0.18))
+    if dt_drop <= 0.28:
+        drop_zoom_extra = 0.06 * (1.0 - _out_quart(dt_drop / 0.28))
+    if dt_drop <= 0.14:
+        d_peak = min(0.45, 0.34 * min(1.25, 0.5 + 0.5 * flash_scale)) if flash_scale > 0.01 else 0.20
+        drop_flash = d_peak * (1.0 - _out_cubic(dt_drop / 0.14))
 
-    rotation_rad = 0.0
-    if timeline.get("photo2SmoothTilt", True):
-        t2 = max(0.2, dur - cut_t)
-        p = max(0.0, min(1.0, dt_drop / t2))
-        max_tilt_rad = math.radians(2.8)
-        if p <= 0.5:
-            u = p / 0.5
-            rotation_rad = max_tilt_rad * (0.5 - 0.5 * math.cos(math.pi * u))
-        else:
-            u = (p - 0.5) / 0.5
-            rotation_rad = max_tilt_rad * (0.5 + 0.5 * math.cos(math.pi * u))
+    safe_base_scale = 1.08
+    t2 = max(0.2, dur - cut_t)
+    p = max(0.0, min(1.0, dt_drop / t2))
+    if p <= 0.5:
+        u = p / 0.5
+        visual_zoom = 1.10 - 0.05 * u
+        rot_deg = 2.0 * (0.5 - 0.5 * math.cos(math.pi * u))
+    else:
+        u = (p - 0.5) / 0.5
+        visual_zoom = 1.05 - 0.05 * u
+        rot_deg = 2.0 - 4.0 * (0.5 - 0.5 * math.cos(math.pi * u))
+
+    scale = safe_base_scale * (visual_zoom + drop_zoom_extra)
+    rotation_rad = math.radians(rot_deg) if timeline.get("photo2SmoothTilt", True) else 0.0
 
     strength = timeline["pulseStrength"]
-    lift_y = 0.0055 if strength == "light" else (0.0120 if strength == "strong" else 0.0085)
+    lift_y = 0.0035 if strength == "light" else (0.0078 if strength == "strong" else 0.0052)
     beats = timeline["photo2BeatTimes"]
     offset_y = 0.0
     if len(beats) >= 1:
         avg_period = (beats[-1] - beats[0]) / (len(beats) - 1) if len(beats) >= 2 else max(0.38, min(0.56, 60.0 / float(timeline["bpm"])))
-        tail_anchor = min(dur, beats[-1] + avg_period) if (dur - beats[-1] >= 0.20) else dur
+        tail_anchor = min(dur, beats[-1] + avg_period) if (dur - beats[-1] >= 0.15) else dur
         a, b = beats[-1], tail_anchor
         for i in range(len(beats) - 1):
             if beats[i] <= t <= beats[i + 1]:
@@ -477,22 +500,12 @@ def evaluate_dual_photo_frame(timeline: dict[str, Any], t_sec: float) -> dict[st
                 break
         if b > a + 1e-4 and a <= t <= b:
             u = max(0.0, min(1.0, (t - a) / (b - a)))
-            offset_y = lift_y * (math.sin(math.pi * u) ** 1.4)
-
-    base_beat_peak = 0.12 if strength == "light" else (0.16 if strength == "strong" else 0.14)
-    beat_peak = min(0.38, base_beat_peak * flash_scale)
-    beat_flash = 0.0
-    if beat_peak > 0.001:
-        for bt in reversed(beats):
-            if bt <= t:
-                if bt <= cut_t + 0.18:
-                    break
-                dt = t - bt
-                if dt <= 0.017:
-                    beat_flash = beat_peak
-                elif dt <= 0.117:
-                    beat_flash = beat_peak * (1.0 - _out_cubic((dt - 0.017) / 0.10))
-                break
+            if u < 0.5:
+                local = u / 0.5
+                offset_y = lift_y * (0.65 * ease_out_capcut(local) + 0.35 * local)
+            else:
+                local = (u - 0.5) / 0.5
+                offset_y = lift_y * (1.0 - ease_out_capcut(local))
 
     rem = dur - t
     fade_alpha = _out_cubic(rem / 0.55) if rem < 0.55 else 1.0
@@ -501,14 +514,16 @@ def evaluate_dual_photo_frame(timeline: dict[str, Any], t_sec: float) -> dict[st
     return {
         "activePhoto": 2,
         "applyPhoto1Filter": not timeline.get("photo2KeepOriginalColor", True),
+        "vignetteEnabled": vignette_enabled,
         "offsetX": 0.0,
         "offsetY": offset_y,
+        "visualZoom": visual_zoom,
         "scale": scale,
         "rotationRad": rotation_rad,
         "blurAmount": max(drop_blur, outro_blur),
         "blurAngle": blur_angle,
         "rgbSplit": rgb_split,
-        "blackFlashAlpha": max(drop_flash, beat_flash),
+        "blackFlashAlpha": max(overlay_alpha, drop_flash),
         "fadeAlpha": fade_alpha,
         "timeSec": t,
     }
@@ -552,11 +567,11 @@ def _sample_fullscreen_affine(
     cover_x = frame_aspect / img_aspect if img_aspect > frame_aspect else 1.0
     cover_y = 1.0 if img_aspect > frame_aspect else img_aspect / frame_aspect
 
-    z = max(1.0, float(xform.get("zoom", 1.0))) * max(1.08, float(scale_total))
+    z = max(1.0, float(xform.get("zoom", 1.0))) * max(1.06, float(scale_total))
     max_total_x = max(0.0, 0.498 * (z / cover_x) - 0.5)
     max_total_y = max(0.0, 0.498 * (z / cover_y) - 0.5)
-    max_user_x = max(0.0, max_total_x - 0.048)
-    max_user_y = max(0.0, max_total_y - 0.044)
+    max_user_x = max(0.0, max_total_x - 0.036)
+    max_user_y = max(0.0, max_total_y - 0.024)
 
     ux = max(-max_user_x, min(max_user_x, float(xform.get("panX", 0.0))))
     uy = max(-max_user_y, min(max_user_y, float(xform.get("panY", 0.0))))
@@ -737,6 +752,7 @@ def render_dual_photo_mp4(
     flash_intensity: float = 1.0,
     photo2_keep_original_color: bool = True,
     photo2_smooth_tilt: bool = True,
+    vignette_enabled: bool = True,
     quality: DualQuality = "720p30",
     color_filter: ColorFilterId = "film_vintage_sharp",
     color_intensity: float = 0.85,
@@ -773,6 +789,7 @@ def render_dual_photo_mp4(
         flash_intensity=flash_intensity,
         photo2_keep_original_color=photo2_keep_original_color,
         photo2_smooth_tilt=photo2_smooth_tilt,
+        vignette_enabled=vignette_enabled,
     )
 
     if progress_cb:
@@ -795,8 +812,11 @@ def render_dual_photo_mp4(
     leak_dist2 = ((xs - 0.05) * aspect) ** 2 + (ys - 0.94) ** 2
     leak_pattern = np.exp(-leak_dist2 * 4.2)[..., None] * np.array([0.98, 0.50, 0.16], dtype=np.float32)
 
-    vig_d = np.sqrt(((xs - 0.5) * aspect) ** 2 + (ys - 0.5) ** 2) / math.hypot(0.5 * aspect, 0.5)
-    vignette = (1.0 - 0.18 * (np.clip(vig_d, 0.0, 1.0) ** 2.0))[..., None].astype(np.float32)
+    # Rule 5: Global Soft Dark Vignette matching GLSL smoothstep(0.45, 0.82, vigDist) across BOTH Photo 1 & 2
+    vig_dist = np.sqrt(((xs - 0.5) * 1.15) ** 2 + ((ys - 0.5) * 1.05) ** 2)
+    vt = np.clip((vig_dist - 0.45) / (0.82 - 0.45), 0.0, 1.0)
+    vig_mask = vt * vt * (3.0 - 2.0 * vt)
+    vignette = (1.0 - 0.36 * vig_mask)[..., None].astype(np.float32)
 
     # Sparse delicate 1px analog dust specks
     rng = np.random.default_rng(42)
@@ -968,13 +988,16 @@ def render_dual_photo_mp4(
                 )
 
             if st.get("applyPhoto1Filter", True):
-                frame = frame * vignette
                 for idx_d in range(n_dust):
                     cx_d = int((dust_x[idx_d] + dust_vx[idx_d] * t_sec) % w)
                     cy_d = int((dust_y[idx_d] + dust_vy[idx_d] * t_sec) % h)
                     frame[cy_d, cx_d] = frame[cy_d, cx_d] * 0.86 + 0.14
 
-            # MANDATORY FINAL PASS: Black Flash & Fade applied LAST after LUT/vignette/dust
+            # Rule 5: Global Soft Dark Vignette applied to BOTH Photo 1 & Photo 2
+            if st.get("vignetteEnabled", True):
+                frame = frame * vignette
+
+            # MANDATORY FINAL PASS: Full-interval Black Overlay Fade & Clip Fade applied LAST
             frame *= (1.0 - max(0.0, min(0.85, st["blackFlashAlpha"])))
             frame *= max(0.0, min(1.0, st["fadeAlpha"]))
 

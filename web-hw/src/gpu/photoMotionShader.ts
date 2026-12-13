@@ -41,7 +41,8 @@ uniform float u_rotation;     // radians (+CCW on screen)
 uniform float u_blurAmount;   // directional motion blur UV radius
 uniform float u_blurAngle;    // radians
 uniform float u_rgbSplit;     // chromatic split UV offset
-uniform float u_applyFilter;  // >0.5 apply Photo 1 preset+vignette, <=0.5 crisp unfiltered original
+uniform float u_applyFilter;  // >0.5 apply Photo 1 preset, <=0.5 crisp unfiltered original
+uniform float u_vignetteEnabled; // >0.5 apply global soft dark vignette across BOTH Photo 1 & Photo 2
 uniform float u_blackFlash;   // 0..0.85 applied LAST
 uniform float u_fade;         // 0..1 intro/outro fade applied LAST
 uniform int u_mode;
@@ -74,9 +75,9 @@ vec2 computeSafeCoverUv(vec2 imgLocal) {
     ? vec2(frameAspect / imgAspect, 1.0)
     : vec2(1.0, imgAspect / frameAspect);
 
-  float z = max(1.0, u_userTransform.z) * max(1.08, u_scale);
+  float z = max(1.0, u_userTransform.z) * max(1.06, u_scale);
   vec2 maxTotalShift = max(vec2(0.0), 0.498 * (z / coverScale) - 0.5);
-  vec2 maxUserShift = max(vec2(0.0), maxTotalShift - vec2(0.048, 0.044));
+  vec2 maxUserShift = max(vec2(0.0), maxTotalShift - vec2(0.036, 0.024));
   vec2 userShift = clamp(u_userTransform.xy, -maxUserShift, maxUserShift);
   vec2 screenShiftDown = vec2(u_offset.x, -u_offset.y);
   vec2 totalShift = clamp(userShift + screenShiftDown, -maxTotalShift, maxTotalShift);
@@ -120,18 +121,21 @@ void main() {
     col = acc;
   }
 
-  // Apply Photo 1 color preset + subtle vignette ONLY when u_applyFilter > 0.5
+  // Apply Photo 1 color preset + subtle analog dust ONLY when u_applyFilter > 0.5
   if (u_applyFilter > 0.5) {
     col = applyColorPreset(col, u_mode, u_intensity, u_lut, u_lutSize);
-    float aspect = u_resolution.x / max(1.0, u_resolution.y);
-    vec2 centered = (v_uv - 0.5) * vec2(aspect, 1.0);
-    float vigD = length(centered) / max(0.01, length(vec2(0.5 * aspect, 0.5)));
-    col *= (1.0 - 0.16 * pow(clamp(vigD, 0.0, 1.0), 2.0));
     float dust = filmDustPinpoints(v_uv, u_time);
     col = mix(col, vec3(0.95, 0.93, 0.90), dust);
   }
 
-  // MANDATORY FINAL PASS: Black Flash & Fade applied LAST
+  // Rule 5: Soft Dark Vignette applied across BOTH Photo 1 & Photo 2 (~34% subtle corner falloff)
+  if (u_vignetteEnabled > 0.5) {
+    float vigDist = length((v_uv - 0.5) * vec2(1.15, 1.05));
+    float vignetteMask = smoothstep(0.45, 0.82, vigDist);
+    col *= (1.0 - 0.36 * vignetteMask);
+  }
+
+  // MANDATORY FINAL PASS: Full-interval Black Overlay Fade & Fade applied LAST
   col *= (1.0 - clamp(u_blackFlash, 0.0, 0.85));
   col *= clamp(u_fade, 0.0, 1.0);
 
@@ -300,6 +304,7 @@ export class PhotoMotionRenderer {
     gl.uniform1f(gl.getUniformLocation(this.prog, "u_blurAngle"), st.blurAngle);
     gl.uniform1f(gl.getUniformLocation(this.prog, "u_rgbSplit"), st.rgbSplit);
     gl.uniform1f(gl.getUniformLocation(this.prog, "u_applyFilter"), applyFilter);
+    gl.uniform1f(gl.getUniformLocation(this.prog, "u_vignetteEnabled"), st.vignetteEnabled ? 1.0 : 0.0);
     gl.uniform1f(gl.getUniformLocation(this.prog, "u_blackFlash"), st.blackFlashAlpha);
     gl.uniform1f(gl.getUniformLocation(this.prog, "u_fade"), st.fadeAlpha);
     gl.uniform1i(gl.getUniformLocation(this.prog, "u_mode"), mode);

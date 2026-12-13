@@ -58,7 +58,7 @@
     dualCurrentTimeSec: 0,
     dualMusicStartOffset: 0,
     dualBeatDensity: "1x",
-    dualFlashPercent: 15,
+    dualFlashPercent: 24,
     dualFullAnalysis: null,
     dualActiveCandIdx: 0,
     dualPlay: null,
@@ -140,6 +140,7 @@
         dualFlashPercent: appState.dualFlashPercent,
         dualPhoto2KeepOriginal: Boolean($("dual-p2-clean")?.checked ?? true),
         dualPhoto2SmoothTilt: Boolean($("dual-p2-tilt")?.checked ?? true),
+        dualVignetteEnabled: Boolean($("dual-vignette")?.checked ?? true),
       };
       localStorage.setItem(PC_SETTINGS_KEY, JSON.stringify(payload));
     } catch (_) {}
@@ -183,8 +184,10 @@
           b.classList.toggle("active", b.dataset.density === appState.dualBeatDensity);
         });
       }
+      const isLegacyPreV3 = typeof s.dualVignetteEnabled !== "boolean";
       if (s.dualFlashPercent != null) {
-        const fp = Math.max(0, Math.min(35, Math.round(Number(s.dualFlashPercent) || 0)));
+        const rawFp = isLegacyPreV3 && Number(s.dualFlashPercent) === 15 ? 24 : Number(s.dualFlashPercent);
+        const fp = Math.max(0, Math.min(45, Math.round(rawFp || 0)));
         appState.dualFlashPercent = fp;
         if ($("dual-flash-pct")) $("dual-flash-pct").value = String(fp);
         if ($("dual-flash-pct-val")) $("dual-flash-pct-val").textContent = `${fp}%`;
@@ -194,6 +197,9 @@
       }
       if ($("dual-p2-tilt") && typeof s.dualPhoto2SmoothTilt === "boolean") {
         $("dual-p2-tilt").checked = s.dualPhoto2SmoothTilt;
+      }
+      if ($("dual-vignette") && typeof s.dualVignetteEnabled === "boolean") {
+        $("dual-vignette").checked = s.dualVignetteEnabled;
       }
 
       $("pan-x-val").textContent = `${$("pan-x").value}%`;
@@ -594,9 +600,10 @@
       photo2BeatTimes: appState.dualPhoto2BeatTimes,
       bpm: appState.dualBpm,
       pulseStrength: $("dual-pulse-strength")?.value || "medium",
-      flashIntensity: appState.dualFlashPercent / 15,
+      flashIntensity: appState.dualFlashPercent / 24,
       photo2KeepOriginalColor: Boolean($("dual-p2-clean")?.checked ?? true),
       photo2SmoothTilt: Boolean($("dual-p2-tilt")?.checked ?? true),
+      vignetteEnabled: Boolean($("dual-vignette")?.checked ?? true),
     });
     const fs = hw.evaluateDualPhotoFrame(timeline, t);
     const effTopXf = appState.topBitmap ? appState.topTransform : appState.bottomTransform;
@@ -1154,6 +1161,7 @@
     const pulseStrength = $("dual-pulse-strength")?.value || "medium";
     const p2Clean = Boolean($("dual-p2-clean")?.checked ?? true);
     const p2Tilt = Boolean($("dual-p2-tilt")?.checked ?? true);
+    const vignetteOn = Boolean($("dual-vignette")?.checked ?? true);
     const musicVol = Number($("dual-vol-music").value) / 100;
     const engineChoice = $("dual-export-engine").value;
     const forceFfmpeg = new URLSearchParams(location.search).get("forceFfmpegDual") === "1";
@@ -1183,9 +1191,10 @@
             bpm: appState.dualBpm,
             dropTime: appState.dualDropTime,
             pulseStrength,
-            flashIntensity: appState.dualFlashPercent / 15,
+            flashIntensity: appState.dualFlashPercent / 24,
             photo2KeepOriginalColor: p2Clean,
             photo2SmoothTilt: p2Tilt,
+            vignetteEnabled: vignetteOn,
             quality,
             colorFilter: gpuFilter,
             colorIntensity: intensity,
@@ -1242,9 +1251,10 @@
         fd.append("bpm", String(appState.dualBpm || 130));
         fd.append("drop_time", String(appState.dualDropTime));
         fd.append("pulse_strength", pulseStrength);
-        fd.append("flash_intensity", String(appState.dualFlashPercent / 15));
+        fd.append("flash_intensity", String(appState.dualFlashPercent / 24));
         fd.append("photo2_keep_original_color", String(p2Clean));
         fd.append("photo2_smooth_tilt", String(p2Tilt));
+        fd.append("vignette_enabled", String(vignetteOn));
         fd.append("quality", quality);
         fd.append("color_filter", pcFilter);
         fd.append("color_intensity", String(intensity));
@@ -1645,6 +1655,24 @@
       $("dual-flash-pct").addEventListener("input", () => {
         appState.dualFlashPercent = Number($("dual-flash-pct").value);
         $("dual-flash-pct-val").textContent = `${appState.dualFlashPercent}%`;
+        savePcSettings();
+        renderDualPreviewFrame();
+      });
+    }
+    if ($("dual-p2-clean")) {
+      $("dual-p2-clean").addEventListener("change", () => {
+        savePcSettings();
+        renderDualPreviewFrame();
+      });
+    }
+    if ($("dual-p2-tilt")) {
+      $("dual-p2-tilt").addEventListener("change", () => {
+        savePcSettings();
+        renderDualPreviewFrame();
+      });
+    }
+    if ($("dual-vignette")) {
+      $("dual-vignette").addEventListener("change", () => {
         savePcSettings();
         renderDualPreviewFrame();
       });
