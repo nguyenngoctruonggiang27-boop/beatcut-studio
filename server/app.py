@@ -1452,7 +1452,7 @@ async def api_dual_photo_save(
 async def api_dual_photo_export(
     request: Request,
     top_image: UploadFile = File(...),
-    bottom_image: UploadFile = File(...),
+    bottom_image: UploadFile | None = File(None),
     audio_file: UploadFile | None = File(None),
     audio_id: str | None = Form(None),
     top_transform: str = Form('{"panX":0,"panY":0,"zoom":1}'),
@@ -1465,6 +1465,8 @@ async def api_dual_photo_export(
     drop_time: float = Form(6.0),
     pulse_strength: PulseStrength = Form("medium"),
     flash_intensity: float = Form(1.0),
+    photo2_keep_original_color: bool = Form(True),
+    photo2_smooth_tilt: bool = Form(True),
     quality: DualQuality = Form("720p30"),
     color_filter: ColorFilterId = Form("film_vintage_sharp"),
     color_intensity: float = Form(0.85),
@@ -1483,11 +1485,14 @@ async def api_dual_photo_export(
 
     try:
         top_p = job_dir / _safe_filename(top_image.filename or "top.png")
-        bot_p = job_dir / _safe_filename(bottom_image.filename or "bottom.png")
         with open(top_p, "wb") as f:
             f.write(await top_image.read())
-        with open(bot_p, "wb") as f:
-            f.write(await bottom_image.read())
+        if bottom_image is not None and (bottom_image.filename or ""):
+            bot_p = job_dir / _safe_filename(bottom_image.filename or "bottom.png")
+            with open(bot_p, "wb") as f:
+                f.write(await bottom_image.read())
+        else:
+            bot_p = top_p
 
         audio_p: Path | None = None
         if audio_file is not None and (audio_file.filename or ""):
@@ -1528,6 +1533,8 @@ async def api_dual_photo_export(
                 drop_time=float(drop_time),
                 pulse_strength=pulse_strength,
                 flash_intensity=float(flash_intensity),
+                photo2_keep_original_color=bool(photo2_keep_original_color),
+                photo2_smooth_tilt=bool(photo2_smooth_tilt),
                 quality=quality,
                 color_filter=color_filter,
                 color_intensity=float(color_intensity),

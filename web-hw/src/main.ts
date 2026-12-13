@@ -344,11 +344,15 @@ function renderDualPreviewFrame(tSec?: number): void {
     bpm: state.dualBpm,
     pulseStrength: $<HTMLSelectElement>("dual-pulse-strength").value as PulseStrength,
     flashIntensity: state.dualFlashPercent / 15,
+    photo2KeepOriginalColor: $<HTMLInputElement>("dual-p2-clean").checked,
+    photo2SmoothTilt: $<HTMLInputElement>("dual-p2-tilt").checked,
   });
   const fs = evaluateDualPhotoFrame(timeline, t);
+  const effTopTransform = state.topBitmap ? state.topTransform : state.bottomTransform;
+  const effBotTransform = state.bottomBitmap ? state.bottomTransform : state.topTransform;
   state.splitGpu.renderFrame({
-    topTransform: state.topTransform,
-    bottomTransform: state.bottomTransform,
+    topTransform: effTopTransform,
+    bottomTransform: effBotTransform,
     frameState: fs,
     preset: $<HTMLSelectElement>("dual-color-filter").value as ColorFilterId,
     intensity: Number($<HTMLInputElement>("dual-color-intensity").value) / 100,
@@ -971,6 +975,9 @@ async function handleDualPhotoFile(slot: "top" | "bottom", file: File): Promise<
       state.topBitmap = bmp;
       state.topTransform = { panX: 0, panY: 0, zoom: Number($<HTMLInputElement>("dual-top-zoom").value) / 100 };
       state.splitGpu?.setTopImage(bmp, bmp.width, bmp.height);
+      if (!state.bottomBitmap) {
+        state.splitGpu?.setBottomImage(bmp, bmp.width, bmp.height);
+      }
       $("photo-top-dropzone").classList.add("loaded");
       $("photo-top-label").textContent = file.name;
       $("photo-top-meta").textContent = `${bmp.width}x${bmp.height}`;
@@ -979,6 +986,9 @@ async function handleDualPhotoFile(slot: "top" | "bottom", file: File): Promise<
       state.bottomBitmap = bmp;
       state.bottomTransform = { panX: 0, panY: 0, zoom: Number($<HTMLInputElement>("dual-bottom-zoom").value) / 100 };
       state.splitGpu?.setBottomImage(bmp, bmp.width, bmp.height);
+      if (!state.topBitmap) {
+        state.splitGpu?.setTopImage(bmp, bmp.width, bmp.height);
+      }
       $("photo-bottom-dropzone").classList.add("loaded");
       $("photo-bottom-label").textContent = file.name;
       $("photo-bottom-meta").textContent = `${bmp.width}x${bmp.height}`;
@@ -1022,6 +1032,8 @@ function applyPersistedSettings(): void {
   });
   $<HTMLInputElement>("dual-flash-pct").value = String(s.dualFlashPercent);
   $("dual-flash-pct-val").textContent = `${s.dualFlashPercent}%`;
+  $<HTMLInputElement>("dual-p2-clean").checked = s.dualPhoto2KeepOriginal;
+  $<HTMLInputElement>("dual-p2-tilt").checked = s.dualPhoto2SmoothTilt;
   updateSafeZoneVisibility();
 }
 
@@ -1043,6 +1055,8 @@ function persistCurrentSettings(): void {
     dualMusicStartMode: $<HTMLSelectElement>("dual-music-mode").value as DualMusicStartMode,
     dualBeatDensity: state.dualBeatDensity,
     dualFlashPercent: state.dualFlashPercent,
+    dualPhoto2KeepOriginal: $<HTMLInputElement>("dual-p2-clean").checked,
+    dualPhoto2SmoothTilt: $<HTMLInputElement>("dual-p2-tilt").checked,
   });
 }
 
@@ -1050,10 +1064,23 @@ function wireEvents(): void {
   const optionsHtml = COLOR_PRESETS.map(
     (p) => `<option value="${p.id}">${p.label}</option>`
   ).join("");
+  const dualPresetIds = new Set<ColorFilterId>([
+    "film_vintage_sharp",
+    "film_cool",
+    "ig_plum_rose_matte",
+    "none",
+  ]);
+  const dualOptionsHtml = COLOR_PRESETS.filter((p) => dualPresetIds.has(p.id))
+    .sort((a, b) => {
+      const order: ColorFilterId[] = ["film_vintage_sharp", "film_cool", "ig_plum_rose_matte", "none"];
+      return order.indexOf(a.id) - order.indexOf(b.id);
+    })
+    .map((p) => `<option value="${p.id}">${p.label}</option>`)
+    .join("");
   const filterSel = $<HTMLSelectElement>("color-filter");
   const dualFilterSel = $<HTMLSelectElement>("dual-color-filter");
   filterSel.innerHTML = optionsHtml;
-  dualFilterSel.innerHTML = optionsHtml;
+  dualFilterSel.innerHTML = dualOptionsHtml;
   applyPersistedSettings();
 
   $("mode-tab-highlight").addEventListener("click", () => switchMode("highlight"));
@@ -1258,6 +1285,14 @@ function wireEvents(): void {
   $("dual-flash-pct").addEventListener("input", () => {
     state.dualFlashPercent = Number($<HTMLInputElement>("dual-flash-pct").value);
     $("dual-flash-pct-val").textContent = `${state.dualFlashPercent}%`;
+    persistCurrentSettings();
+    renderDualPreviewFrame();
+  });
+  $("dual-p2-clean").addEventListener("change", () => {
+    persistCurrentSettings();
+    renderDualPreviewFrame();
+  });
+  $("dual-p2-tilt").addEventListener("change", () => {
     persistCurrentSettings();
     renderDualPreviewFrame();
   });
@@ -1701,19 +1736,23 @@ function wireEvents(): void {
     });
   });
 
-  // Export Tab 2 Sequential 2-Photo
+  // Export Tab 2 Sequential 2-Photo (supports 2 separate photos or 1 photo used for both slots)
   $("btn-dual-export").addEventListener("click", () => {
-    if (!state.topBitmap || !state.bottomBitmap) {
-      showToast("Hãy chọn đủ cả Ảnh 1 và Ảnh 2 trước!", true);
+    const effTop = state.topBitmap ?? state.bottomBitmap;
+    const effBot = state.bottomBitmap ?? state.topBitmap;
+    if (!effTop || !effBot) {
+      showToast("Hãy chọn ít nhất 1 ảnh trước!", true);
       return;
     }
+    const effTopXf = state.topBitmap ? state.topTransform : state.bottomTransform;
+    const effBotXf = state.bottomBitmap ? state.bottomTransform : state.topTransform;
     stopDualPreview();
     void runWithExportLock(async (signal) => {
       const res = await exportDualPhotoVideo({
-        topImage: state.topBitmap!,
-        bottomImage: state.bottomBitmap!,
-        topTransform: { ...state.topTransform },
-        bottomTransform: { ...state.bottomTransform },
+        topImage: effTop,
+        bottomImage: effBot,
+        topTransform: { ...effTopXf },
+        bottomTransform: { ...effBotXf },
         musicAudio: state.musicAudio,
         musicStartSec: state.dualMusicStartOffset,
         musicVolume: Number($<HTMLInputElement>("dual-vol-music").value) / 100,
@@ -1727,6 +1766,8 @@ function wireEvents(): void {
         dropTime: state.dualDropTime,
         pulseStrength: $<HTMLSelectElement>("dual-pulse-strength").value as PulseStrength,
         flashIntensity: state.dualFlashPercent / 15,
+        photo2KeepOriginalColor: $<HTMLInputElement>("dual-p2-clean").checked,
+        photo2SmoothTilt: $<HTMLInputElement>("dual-p2-tilt").checked,
         quality: $<HTMLSelectElement>("dual-quality").value as DualPhotoQuality,
         colorFilter: dualFilterSel.value as ColorFilterId,
         colorIntensity: Number($<HTMLInputElement>("dual-color-intensity").value) / 100,

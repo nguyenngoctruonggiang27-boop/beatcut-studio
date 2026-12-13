@@ -138,6 +138,8 @@
         dualMusicStartMode: $("dual-music-mode").value,
         dualBeatDensity: appState.dualBeatDensity,
         dualFlashPercent: appState.dualFlashPercent,
+        dualPhoto2KeepOriginal: Boolean($("dual-p2-clean")?.checked ?? true),
+        dualPhoto2SmoothTilt: Boolean($("dual-p2-tilt")?.checked ?? true),
       };
       localStorage.setItem(PC_SETTINGS_KEY, JSON.stringify(payload));
     } catch (_) {}
@@ -186,6 +188,12 @@
         appState.dualFlashPercent = fp;
         if ($("dual-flash-pct")) $("dual-flash-pct").value = String(fp);
         if ($("dual-flash-pct-val")) $("dual-flash-pct-val").textContent = `${fp}%`;
+      }
+      if ($("dual-p2-clean") && typeof s.dualPhoto2KeepOriginal === "boolean") {
+        $("dual-p2-clean").checked = s.dualPhoto2KeepOriginal;
+      }
+      if ($("dual-p2-tilt") && typeof s.dualPhoto2SmoothTilt === "boolean") {
+        $("dual-p2-tilt").checked = s.dualPhoto2SmoothTilt;
       }
 
       $("pan-x-val").textContent = `${$("pan-x").value}%`;
@@ -587,11 +595,15 @@
       bpm: appState.dualBpm,
       pulseStrength: $("dual-pulse-strength")?.value || "medium",
       flashIntensity: appState.dualFlashPercent / 15,
+      photo2KeepOriginalColor: Boolean($("dual-p2-clean")?.checked ?? true),
+      photo2SmoothTilt: Boolean($("dual-p2-tilt")?.checked ?? true),
     });
     const fs = hw.evaluateDualPhotoFrame(timeline, t);
+    const effTopXf = appState.topBitmap ? appState.topTransform : appState.bottomTransform;
+    const effBotXf = appState.bottomBitmap ? appState.bottomTransform : appState.topTransform;
     appState.splitGpu.renderFrame({
-      topTransform: appState.topTransform,
-      bottomTransform: appState.bottomTransform,
+      topTransform: effTopXf,
+      bottomTransform: effBotXf,
       frameState: fs,
       preset: toGpuPreset($("dual-color-filter").value),
       intensity: Number($("dual-color-intensity").value) / 100,
@@ -1118,10 +1130,16 @@
   }
 
   async function exportDualPhotoPC() {
-    if (!appState.topFile || !appState.bottomFile || !appState.topBitmap || !appState.bottomBitmap) {
-      showToast("Hãy chọn đủ cả Ảnh 1 và Ảnh 2 trước!", true);
+    const effTopFile = appState.topFile || appState.bottomFile;
+    const effBotFile = appState.bottomFile || appState.topFile;
+    const effTopBmp = appState.topBitmap || appState.bottomBitmap;
+    const effBotBmp = appState.bottomBitmap || appState.topBitmap;
+    if (!effTopFile || !effBotFile || !effTopBmp || !effBotBmp) {
+      showToast("Hãy chọn ít nhất 1 ảnh trước!", true);
       return;
     }
+    const effTopXf = appState.topBitmap ? appState.topTransform : appState.bottomTransform;
+    const effBotXf = appState.bottomBitmap ? appState.bottomTransform : appState.topTransform;
     stopDualPreview();
     const btn = $("btn-dual-export");
     const diagEl = $("dual-export-diag");
@@ -1134,6 +1152,8 @@
     const gpuFilter = toGpuPreset(pcFilter);
     const intensity = Number($("dual-color-intensity").value) / 100;
     const pulseStrength = $("dual-pulse-strength")?.value || "medium";
+    const p2Clean = Boolean($("dual-p2-clean")?.checked ?? true);
+    const p2Tilt = Boolean($("dual-p2-tilt")?.checked ?? true);
     const musicVol = Number($("dual-vol-music").value) / 100;
     const engineChoice = $("dual-export-engine").value;
     const forceFfmpeg = new URLSearchParams(location.search).get("forceFfmpegDual") === "1";
@@ -1148,10 +1168,10 @@
       if (engineChoice === "auto" && !forceFfmpeg && window.BeatCutDualHW?.exportDualPhotoWebCodecs) {
         try {
           const res = await window.BeatCutDualHW.exportDualPhotoWebCodecs({
-            topImage: appState.topBitmap,
-            bottomImage: appState.bottomBitmap,
-            topTransform: { ...appState.topTransform },
-            bottomTransform: { ...appState.bottomTransform },
+            topImage: effTopBmp,
+            bottomImage: effBotBmp,
+            topTransform: { ...effTopXf },
+            bottomTransform: { ...effBotXf },
             musicAudio: appState.musicAudioBuffer,
             musicStartSec: appState.dualMusicStartOffset,
             musicVolume: musicVol,
@@ -1164,6 +1184,8 @@
             dropTime: appState.dualDropTime,
             pulseStrength,
             flashIntensity: appState.dualFlashPercent / 15,
+            photo2KeepOriginalColor: p2Clean,
+            photo2SmoothTilt: p2Tilt,
             quality,
             colorFilter: gpuFilter,
             colorIntensity: intensity,
@@ -1199,8 +1221,8 @@
         $("progress-pct").textContent = "10%";
         $("progress-fill").style.width = "10%";
         const fd = new FormData();
-        fd.append("top_image", appState.topFile);
-        fd.append("bottom_image", appState.bottomFile);
+        fd.append("top_image", effTopFile);
+        fd.append("bottom_image", effBotFile);
         if (appState.musicRawBuffer) {
           fd.append(
             "audio_file",
@@ -1211,16 +1233,18 @@
         } else if (appState.audioId) {
           fd.append("audio_id", appState.audioId);
         }
-        fd.append("top_transform", JSON.stringify(appState.topTransform));
-        fd.append("bottom_transform", JSON.stringify(appState.bottomTransform));
+        fd.append("top_transform", JSON.stringify(effTopXf));
+        fd.append("bottom_transform", JSON.stringify(effBotXf));
         fd.append("duration_sec", String(appState.dualDurationSec));
         fd.append("beat_times", JSON.stringify(appState.dualBeatTimes));
         fd.append("photo1_key_times", JSON.stringify(appState.dualPhoto1KeyTimes));
         fd.append("photo2_beat_times", JSON.stringify(appState.dualPhoto2BeatTimes));
-        fd.append("bpm", String(appState.dualBpm || 124));
+        fd.append("bpm", String(appState.dualBpm || 130));
         fd.append("drop_time", String(appState.dualDropTime));
         fd.append("pulse_strength", pulseStrength);
         fd.append("flash_intensity", String(appState.dualFlashPercent / 15));
+        fd.append("photo2_keep_original_color", String(p2Clean));
+        fd.append("photo2_smooth_tilt", String(p2Tilt));
         fd.append("quality", quality);
         fd.append("color_filter", pcFilter);
         fd.append("color_intensity", String(intensity));
@@ -1510,6 +1534,9 @@
           appState.topFile = memFile;
           appState.topTransform = { panX: 0, panY: 0, zoom: Number($("dual-top-zoom").value) / 100 };
           appState.splitGpu?.setTopImage(bmp, bmp.width, bmp.height);
+          if (!appState.bottomBitmap) {
+            appState.splitGpu?.setBottomImage(bmp, bmp.width, bmp.height);
+          }
           $("photo-top-dropzone").classList.add("loaded");
           $("photo-top-label").textContent = file.name;
           $("photo-top-meta").textContent = `${bmp.width}x${bmp.height}`;
@@ -1519,6 +1546,9 @@
           appState.bottomFile = memFile;
           appState.bottomTransform = { panX: 0, panY: 0, zoom: Number($("dual-bottom-zoom").value) / 100 };
           appState.splitGpu?.setBottomImage(bmp, bmp.width, bmp.height);
+          if (!appState.topBitmap) {
+            appState.splitGpu?.setTopImage(bmp, bmp.width, bmp.height);
+          }
           $("photo-bottom-dropzone").classList.add("loaded");
           $("photo-bottom-label").textContent = file.name;
           $("photo-bottom-meta").textContent = `${bmp.width}x${bmp.height}`;
@@ -1730,7 +1760,7 @@
       savePcSettings();
     });
     $("dual-color-filter").addEventListener("change", () => {
-      if ($("dual-color-filter").value === "film_vintage_sharp" || $("dual-color-filter").value === "ig_plum_rose_matte") {
+      if (["film_vintage_sharp", "film_cool", "ig_plum_rose_matte"].includes($("dual-color-filter").value)) {
         $("dual-color-intensity").value = "85";
         $("dual-color-intensity-val").textContent = "85%";
       }
@@ -1742,6 +1772,8 @@
       savePcSettings();
       renderDualPreviewFrame();
     });
+    $("dual-p2-clean")?.addEventListener("change", () => { savePcSettings(); renderDualPreviewFrame(); });
+    $("dual-p2-tilt")?.addEventListener("change", () => { savePcSettings(); renderDualPreviewFrame(); });
 
     $("btn-dual-play").addEventListener("click", startDualPreview);
     $("dual-seek-bar").addEventListener("input", () => {

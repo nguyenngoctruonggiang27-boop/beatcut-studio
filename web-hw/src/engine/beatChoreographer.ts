@@ -291,10 +291,10 @@ export function pickMusicKeyframes(
     }
   }
 
-  // Mandatory Anti-Half-Tempo Check: period > 0.62s (< 96 BPM) MUST be halved; clamp to [0.36, 0.56]
+  // Mandatory Anti-Half-Tempo Check: period > 0.62s (< 96 BPM) MUST be halved; clamp to [0.38, 0.56]
   while (basePeriod > 0.62) basePeriod *= 0.5;
-  while (basePeriod < 0.36) basePeriod *= 2.0;
-  basePeriod = Math.max(0.36, Math.min(0.56, basePeriod));
+  while (basePeriod < 0.38) basePeriod *= 2.0;
+  basePeriod = Math.max(0.38, Math.min(0.56, basePeriod));
   const bpm = Math.round(60 / basePeriod);
 
   const step =

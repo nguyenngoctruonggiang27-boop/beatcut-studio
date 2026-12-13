@@ -470,6 +470,8 @@ export async function exportDualPhotoVideo(opts: DualPhotoExportOptions): Promis
     bpm: opts.bpm,
     pulseStrength: opts.pulseStrength ?? "medium",
     flashIntensity: opts.flashIntensity ?? 1.0,
+    photo2KeepOriginalColor: opts.photo2KeepOriginalColor ?? true,
+    photo2SmoothTilt: opts.photo2SmoothTilt ?? true,
   });
 
   let encError: Error | null = null;

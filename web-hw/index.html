@@ -293,7 +293,7 @@
               <span id="dual-vol-music-val">100%</span>
             </div>
 
-            <label class="field-label" for="dual-color-filter">Bộ lọc màu 2 Ảnh</label>
+            <label class="field-label" for="dual-color-filter">Bộ lọc Ảnh 1 (Ảnh 2 tự giữ màu gốc)</label>
             <select id="dual-color-filter" class="input-select"></select>
 
             <div class="slider-row">
@@ -301,6 +301,16 @@
               <input type="range" id="dual-color-intensity" min="0" max="100" value="85" />
               <span id="dual-color-intensity-val">85%</span>
             </div>
+
+            <label class="toggle-row" for="dual-p2-clean">
+              <input type="checkbox" id="dual-p2-clean" checked />
+              <span>Ảnh 2 giữ màu gốc (Không bộ lọc)</span>
+            </label>
+
+            <label class="toggle-row" for="dual-p2-tilt">
+              <input type="checkbox" id="dual-p2-tilt" checked />
+              <span>Nghiêng mượt Ảnh 2 (~2.8&deg;)</span>
+            </label>
           </section>
         </div>
 

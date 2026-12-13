@@ -19,12 +19,12 @@ void main() {
   gl_Position = vec4(a_pos, 0.0, 1.0);
 }`;
 
-// Clean Single-Pass Sequential 9:16 CapCut Keyframe Shader:
-// - Binds active photo (1 or 2), fills 9:16 cover with overscan >= 1.10x (zero black borders)
-// - +u_offset.x = Right on screen, +u_offset.y = UPWARD on screen (combined cleanly with Y-down user drag pan)
-// - Thin vertical motion blur along u_motionBlurY on Photo 2 beat kicks
-// - Soft film color grade + gentle vignette + sparse dust
-// - MANDATORY FINAL STEP: Black Flash & Fade applied LAST so LUTs never wash out flashes
+// Clean v2 Sequential 9:16 CapCut Keyframe Shader:
+// - Aspect-corrected smooth rotation (+u_rotation = counterclockwise tilt on screen, zero corner clipping)
+// - Safe overscan >= 1.14x with upward +u_offset.y lift cleanly separated from user pan
+// - 9-tap directional motion blur + chromatic RGB split for Drop burst & fade transitions
+// - Color grading & subtle vignette applied ONLY when u_applyFilter > 0.5 (Photo 1 filtered, Photo 2 clean original)
+// - MANDATORY FINAL PASS: Black Flash & Fade applied LAST so LUTs never wash out flashes
 const PHOTO_MOTION_FRAG_SRC = `#version 300 es
 precision highp float;
 precision highp sampler3D;
@@ -36,9 +36,13 @@ uniform vec2 u_resolution;
 uniform vec2 u_imgSize;
 uniform vec3 u_userTransform; // panX, panY (screen right/down), zoom
 uniform vec2 u_offset;        // offsetX (+right), offsetY (+UPWARD)
-uniform float u_scale;        // >= 1.10 overscan + elastic beat zoom
-uniform float u_blackFlash;   // 0..0.85 applied AFTER color grading
-uniform float u_motionBlurY;  // vertical motion blur UV radius on kicks
+uniform float u_scale;        // >= 1.14 overscan
+uniform float u_rotation;     // radians (+CCW on screen)
+uniform float u_blurAmount;   // directional motion blur UV radius
+uniform float u_blurAngle;    // radians
+uniform float u_rgbSplit;     // chromatic split UV offset
+uniform float u_applyFilter;  // >0.5 apply Photo 1 preset+vignette, <=0.5 crisp unfiltered original
+uniform float u_blackFlash;   // 0..0.85 applied LAST
 uniform float u_fade;         // 0..1 intro/outro fade applied LAST
 uniform int u_mode;
 uniform float u_intensity;
@@ -70,49 +74,64 @@ vec2 computeSafeCoverUv(vec2 imgLocal) {
     ? vec2(frameAspect / imgAspect, 1.0)
     : vec2(1.0, imgAspect / frameAspect);
 
-  float z = max(1.0, u_userTransform.z) * max(1.07, u_scale);
+  float z = max(1.0, u_userTransform.z) * max(1.08, u_scale);
   vec2 maxTotalShift = max(vec2(0.0), 0.498 * (z / coverScale) - 0.5);
-  vec2 maxUserShift = max(vec2(0.0), maxTotalShift - vec2(0.044, 0.038));
+  vec2 maxUserShift = max(vec2(0.0), maxTotalShift - vec2(0.048, 0.044));
   vec2 userShift = clamp(u_userTransform.xy, -maxUserShift, maxUserShift);
-  // Negate u_offset.y because imgLocal.y increases downward while CapCut +offsetY moves photo UPWARD
   vec2 screenShiftDown = vec2(u_offset.x, -u_offset.y);
   vec2 totalShift = clamp(userShift + screenShiftDown, -maxTotalShift, maxTotalShift);
 
-  vec2 uv = 0.5 + (imgLocal - 0.5 - totalShift) * (coverScale / z);
+  // Aspect-corrected CCW rotation on screen
+  float c = cos(u_rotation);
+  float s = sin(u_rotation);
+  vec2 pScreen = vec2((imgLocal.x - 0.5) * frameAspect, 0.5 - imgLocal.y);
+  vec2 pRot = vec2(pScreen.x * c + pScreen.y * s, -pScreen.x * s + pScreen.y * c);
+  vec2 localCentered = vec2(pRot.x / frameAspect, -pRot.y);
+
+  vec2 uv = 0.5 + (localCentered - totalShift) * (coverScale / z);
   return clamp(uv, 0.002, 0.998);
+}
+
+vec3 sampleWithSplit(vec2 uv, vec2 splitVec) {
+  vec3 c = texture(u_tex, clamp(uv, 0.002, 0.998)).rgb;
+  if (dot(splitVec, splitVec) > 1e-10) {
+    float r = texture(u_tex, clamp(uv + splitVec, 0.002, 0.998)).r;
+    float b = texture(u_tex, clamp(uv - splitVec, 0.002, 0.998)).b;
+    c = vec3(r, c.g, b);
+  }
+  return c;
 }
 
 void main() {
   vec2 imgLocal = vec2(v_uv.x, 1.0 - v_uv.y);
   vec2 baseUv = computeSafeCoverUv(imgLocal);
-  vec3 col = texture(u_tex, baseUv).rgb;
+  vec2 dir = vec2(cos(u_blurAngle), sin(u_blurAngle));
+  vec2 splitVec = dir * clamp(u_rgbSplit, 0.0, 0.025);
 
-  // Ultra-thin vertical motion blur only at Photo 2 beat attack (<= 0.0025 UV)
-  if (u_motionBlurY > 0.00015) {
-    float r = clamp(u_motionBlurY, 0.0, 0.006);
-    vec3 acc = col * 0.250;
-    acc += (texture(u_tex, clamp(baseUv + vec2(0.0, r * 0.33), 0.002, 0.998)).rgb
-          + texture(u_tex, clamp(baseUv - vec2(0.0, r * 0.33), 0.002, 0.998)).rgb) * 0.1875;
-    acc += (texture(u_tex, clamp(baseUv + vec2(0.0, r * 0.67), 0.002, 0.998)).rgb
-          + texture(u_tex, clamp(baseUv - vec2(0.0, r * 0.67), 0.002, 0.998)).rgb) * 0.125;
-    acc += (texture(u_tex, clamp(baseUv + vec2(0.0, r), 0.002, 0.998)).rgb
-          + texture(u_tex, clamp(baseUv - vec2(0.0, r), 0.002, 0.998)).rgb) * 0.0625;
+  vec3 col = sampleWithSplit(baseUv, splitVec);
+  float bAmt = clamp(u_blurAmount, 0.0, 0.06);
+  if (bAmt > 0.00025) {
+    vec2 stepV = dir * bAmt;
+    vec3 acc = col * 0.24;
+    acc += (sampleWithSplit(baseUv + stepV * 0.25, splitVec) + sampleWithSplit(baseUv - stepV * 0.25, splitVec)) * 0.17;
+    acc += (sampleWithSplit(baseUv + stepV * 0.50, splitVec) + sampleWithSplit(baseUv - stepV * 0.50, splitVec)) * 0.11;
+    acc += (sampleWithSplit(baseUv + stepV * 0.75, splitVec) + sampleWithSplit(baseUv - stepV * 0.75, splitVec)) * 0.065;
+    acc += (sampleWithSplit(baseUv + stepV, splitVec) + sampleWithSplit(baseUv - stepV, splitVec)) * 0.035;
     col = acc;
   }
 
-  // Smooth film color grading (zero oversharpen, zero clipped whites)
-  col = applyColorPreset(col, u_mode, u_intensity, u_lut, u_lutSize);
+  // Apply Photo 1 color preset + subtle vignette ONLY when u_applyFilter > 0.5
+  if (u_applyFilter > 0.5) {
+    col = applyColorPreset(col, u_mode, u_intensity, u_lut, u_lutSize);
+    float aspect = u_resolution.x / max(1.0, u_resolution.y);
+    vec2 centered = (v_uv - 0.5) * vec2(aspect, 1.0);
+    float vigD = length(centered) / max(0.01, length(vec2(0.5 * aspect, 0.5)));
+    col *= (1.0 - 0.16 * pow(clamp(vigD, 0.0, 1.0), 2.0));
+    float dust = filmDustPinpoints(v_uv, u_time);
+    col = mix(col, vec3(0.95, 0.93, 0.90), dust);
+  }
 
-  // Gentle 4-corner vignette + sparse crisp 1px dust
-  float aspect = u_resolution.x / max(1.0, u_resolution.y);
-  vec2 centered = (v_uv - 0.5) * vec2(aspect, 1.0);
-  float vigD = length(centered) / max(0.01, length(vec2(0.5 * aspect, 0.5)));
-  col *= (1.0 - 0.16 * pow(clamp(vigD, 0.0, 1.0), 2.0));
-
-  float dust = filmDustPinpoints(v_uv, u_time);
-  col = mix(col, vec3(0.95, 0.93, 0.90), dust);
-
-  // MANDATORY FINAL PASS: Black Flash & Fade applied AFTER LUT/vignette/dust
+  // MANDATORY FINAL PASS: Black Flash & Fade applied LAST
   col *= (1.0 - clamp(u_blackFlash, 0.0, 0.85));
   col *= clamp(u_fade, 0.0, 1.0);
 
@@ -250,6 +269,7 @@ export class PhotoMotionRenderer {
     const rawMode = presetToModeInt(opts.preset, this.hasCustomLut);
     const mode = opts.bypassColor ? 0 : rawMode;
     const intensity = opts.bypassColor ? 0 : Math.max(0, Math.min(1, opts.intensity));
+    const applyFilter = st.applyPhoto1Filter && !opts.bypassColor ? 1.0 : 0.0;
 
     const isPhoto1 = st.activePhoto === 1;
     const activeTex = isPhoto1 ? this.texTop : this.texBottom;
@@ -275,8 +295,12 @@ export class PhotoMotionRenderer {
     gl.uniform3f(gl.getUniformLocation(this.prog, "u_userTransform"), xform.panX, xform.panY, xform.zoom);
     gl.uniform2f(gl.getUniformLocation(this.prog, "u_offset"), st.offsetX, st.offsetY);
     gl.uniform1f(gl.getUniformLocation(this.prog, "u_scale"), st.scale);
+    gl.uniform1f(gl.getUniformLocation(this.prog, "u_rotation"), st.rotationRad);
+    gl.uniform1f(gl.getUniformLocation(this.prog, "u_blurAmount"), st.blurAmount);
+    gl.uniform1f(gl.getUniformLocation(this.prog, "u_blurAngle"), st.blurAngle);
+    gl.uniform1f(gl.getUniformLocation(this.prog, "u_rgbSplit"), st.rgbSplit);
+    gl.uniform1f(gl.getUniformLocation(this.prog, "u_applyFilter"), applyFilter);
     gl.uniform1f(gl.getUniformLocation(this.prog, "u_blackFlash"), st.blackFlashAlpha);
-    gl.uniform1f(gl.getUniformLocation(this.prog, "u_motionBlurY"), st.motionBlurY);
     gl.uniform1f(gl.getUniformLocation(this.prog, "u_fade"), st.fadeAlpha);
     gl.uniform1i(gl.getUniformLocation(this.prog, "u_mode"), mode);
     gl.uniform1f(gl.getUniformLocation(this.prog, "u_intensity"), intensity);

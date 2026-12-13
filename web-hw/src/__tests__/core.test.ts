@@ -331,9 +331,14 @@ describe("BeatCut Hardware Edition Core Engine", () => {
     expect(denseGrid.beatTimes.length).toBeGreaterThan(slowGrid.beatTimes.length);
     expect(sparseGrid.beatTimes.length).toBeLessThan(slowGrid.beatTimes.length);
 
-    // Explicit Plus (+) keyframe positions & subtle 10-18% CapCut Black Flash
+    // Explicit v2 CapCut Keyframe Engine checks:
+    // 1) applyPhoto1Filter=true before dropTime, false from dropTime onward
+    // 2) Photo 2 rotation: 0 deg at dropTime, peak ~2.8 deg at dropTime + 0.5*T2, 0 deg at clipDuration
+    // 3) Photo 2 Y-lift: 0 at every kfPhoto2[i], +liftY midway between keyframes, offsetX==0
+    // 4) Drop burst: blurAmount >= 0.02 & rgbSplit >= 0.005 at dropTime, 0 after +0.40s
+    // 5) Subtle repeating blackFlashAlpha in 0.08..0.20
     const p1Manual = [0, 0.45, 0.90, 1.35, 1.80, 2.25, 2.70, 3.15, 3.60];
-    const p2Manual = [3.60, 4.05, 4.50, 4.95, 5.40, 5.85];
+    const p2Manual = [3.60, 4.05, 4.50, 4.95, 5.40, 5.85, 6.30, 6.75, 7.20, 7.65, 8.10, 8.55, 9.00, 9.45, 9.90, 10.35, 10.80, 11.25, 11.70];
     const tlMed = buildDualPhotoTimeline({
       durationSec: 12,
       dropTime: 3.60,
@@ -342,6 +347,8 @@ describe("BeatCut Hardware Edition Core Engine", () => {
       photo2BeatTimes: p2Manual,
       pulseStrength: "medium",
       flashIntensity: 1.0,
+      photo2KeepOriginalColor: true,
+      photo2SmoothTilt: true,
     });
     const tlLight = buildDualPhotoTimeline({
       durationSec: 12,
@@ -367,52 +374,82 @@ describe("BeatCut Hardware Edition Core Engine", () => {
       photo2BeatTimes: p2Manual,
       flashIntensity: 0.0,
     });
+    const tlFilteredP2 = buildDualPhotoTimeline({
+      durationSec: 12,
+      dropTime: 3.60,
+      beatTimes: [],
+      photo1KeyTimes: p1Manual,
+      photo2BeatTimes: p2Manual,
+      photo2KeepOriginalColor: false,
+      photo2SmoothTilt: false,
+    });
 
     const stIntro0 = evaluateDualPhotoFrame(tlMed, 0.0);
     expect(stIntro0.activePhoto).toBe(1);
+    expect(stIntro0.applyPhoto1Filter).toBe(true);
     expect(stIntro0.fadeAlpha).toBe(0);
+    expect(stIntro0.blurAmount).toBeCloseTo(0.012, 3);
     const stIntroDone = evaluateDualPhotoFrame(tlMed, 0.33);
     expect(stIntroDone.fadeAlpha).toBe(1);
+    expect(stIntroDone.blurAmount).toBeCloseTo(0, 4);
 
-    // Snappy Plus (+): Left (-0.035), Right (+0.035), Up (+0.030), Down (-0.030); >85% move in first half
-    expect(evaluateDualPhotoFrame(tlMed, 0.45).offsetX).toBeCloseTo(-0.035, 4);
-    expect(Math.abs(evaluateDualPhotoFrame(tlMed, 0.225).offsetX)).toBeGreaterThan(0.035 * 0.85);
-    expect(evaluateDualPhotoFrame(tlMed, 0.45).blackFlashAlpha).toBeCloseTo(0.12, 2);
+    // Plus (+) keyframes: Left (-0.032), Right (+0.032), Up (+0.028), Down (-0.028); subtle 0.12 Black Flash
+    expect(evaluateDualPhotoFrame(tlMed, 0.45).offsetX).toBeCloseTo(-0.032, 4);
+    expect(evaluateDualPhotoFrame(tlMed, 0.45).blackFlashAlpha).toBeGreaterThanOrEqual(0.08);
+    expect(evaluateDualPhotoFrame(tlMed, 0.45).blackFlashAlpha).toBeLessThanOrEqual(0.20);
     expect(evaluateDualPhotoFrame(tlMed, 0.56).blackFlashAlpha).toBeLessThan(0.02);
     expect(evaluateDualPhotoFrame(tlMed, 0.90).offsetX).toBeCloseTo(0, 4);
-    expect(evaluateDualPhotoFrame(tlMed, 1.35).offsetX).toBeCloseTo(0.035, 4);
-    expect(evaluateDualPhotoFrame(tlMed, 2.25).offsetY).toBeCloseTo(0.030, 4);
-    expect(evaluateDualPhotoFrame(tlMed, 3.15).offsetY).toBeCloseTo(-0.030, 4);
+    expect(evaluateDualPhotoFrame(tlMed, 1.35).offsetX).toBeCloseTo(0.032, 4);
+    expect(evaluateDualPhotoFrame(tlMed, 2.25).offsetY).toBeCloseTo(0.028, 4);
+    expect(evaluateDualPhotoFrame(tlMed, 3.15).offsetY).toBeCloseTo(-0.028, 4);
+    expect(evaluateDualPhotoFrame(tlMed, 3.55).rgbSplit).toBeGreaterThan(0.002);
+    expect(evaluateDualPhotoFrame(tlMed, 3.59).blackFlashAlpha).toBeGreaterThan(0.30);
 
-    // Drop cut Black Flash = 0.24 (<= 0.28), clears by +0.15s
+    // Drop transition & Photo 2 unfiltered color switch + blur >= 0.02 & rgbSplit >= 0.005 decaying by +0.40s
     const stCut = evaluateDualPhotoFrame(tlMed, 3.60);
     expect(stCut.activePhoto).toBe(2);
-    expect(stCut.blackFlashAlpha).toBeCloseTo(0.24, 2);
-    expect(stCut.blackFlashAlpha).toBeLessThanOrEqual(0.28);
-    expect(evaluateDualPhotoFrame(tlMed, 3.75).blackFlashAlpha).toBeLessThan(0.02);
+    expect(stCut.applyPhoto1Filter).toBe(false);
+    expect(evaluateDualPhotoFrame(tlFilteredP2, 3.60).applyPhoto1Filter).toBe(true);
+    expect(stCut.blurAmount).toBeGreaterThanOrEqual(0.02);
+    expect(stCut.rgbSplit).toBeGreaterThanOrEqual(0.005);
+    expect(stCut.rotationRad).toBeCloseTo(0, 5);
+    const stSettled = evaluateDualPhotoFrame(tlMed, 4.00);
+    expect(stSettled.blurAmount).toBe(0);
+    expect(stSettled.rgbSplit).toBe(0);
 
-    // Photo 2 beat kick: +offsetY UPWARD (~0.009), offsetX == 0, zoom 1.100 -> 1.112, Black Flash 0.16
-    const stBeatL = evaluateDualPhotoFrame(tlLight, 4.52);
-    const stBeatM = evaluateDualPhotoFrame(tlMed, 4.52);
-    const stBeatS = evaluateDualPhotoFrame(tlStrong, 4.52);
-    expect(stBeatM.offsetX).toBe(0);
-    expect(stBeatM.offsetY).toBeGreaterThan(0.008);
-    expect(stBeatM.scale).toBeGreaterThan(1.110);
-    expect(stBeatM.scale).toBeLessThanOrEqual(1.113);
-    expect(stBeatM.blackFlashAlpha).toBeGreaterThanOrEqual(0.14);
-    expect(stBeatM.blackFlashAlpha).toBeLessThanOrEqual(0.18);
-    expect(stBeatM.motionBlurY).toBeLessThanOrEqual(0.0025);
-    expect(stBeatL.offsetY).toBeLessThan(stBeatM.offsetY);
-    expect(stBeatM.offsetY).toBeLessThan(stBeatS.offsetY);
+    // Smooth half-tilt curve: 0 deg at 3.60, ~2.8 deg at midpoint 7.80, 0 deg at 12.00; zero beat-to-beat jump
+    const T2 = 12 - 3.60;
+    const stHalf = evaluateDualPhotoFrame(tlMed, 3.60 + 0.5 * T2);
+    const stBefore = evaluateDualPhotoFrame(tlMed, 4.499);
+    const stAfter = evaluateDualPhotoFrame(tlMed, 4.501);
+    expect((stHalf.rotationRad * 180) / Math.PI).toBeCloseTo(2.8, 1);
+    expect(Math.abs(stAfter.rotationRad - stBefore.rotationRad)).toBeLessThan(0.001);
+    expect(evaluateDualPhotoFrame(tlMed, 12.0).rotationRad).toBeCloseTo(0, 5);
+    expect(evaluateDualPhotoFrame(tlFilteredP2, 7.8).rotationRad).toBe(0);
 
-    // Strict < 0.25s settle back to 0 before next beat & 0% flash disables Black Flash
-    expect(evaluateDualPhotoFrame(tlMed, 4.74).offsetY).toBeLessThan(0.0005);
-    expect(evaluateDualPhotoFrame(tlMed, 4.74).blackFlashAlpha).toBe(0);
-    expect(evaluateDualPhotoFrame(tlNoFlash, 4.51).blackFlashAlpha).toBe(0);
+    // Mid-keyframe Y-lift: 0 at kfPhoto2[i], +liftY at midpoint (kf[i] + kf[i+1])/2, offsetX == 0
+    for (const kf of p2Manual) {
+      expect(evaluateDualPhotoFrame(tlMed, kf).offsetY).toBeCloseTo(0, 5);
+    }
+    const midBeat = (p2Manual[2] + p2Manual[3]) / 2; // 4.725s
+    const stMidL = evaluateDualPhotoFrame(tlLight, midBeat);
+    const stMidM = evaluateDualPhotoFrame(tlMed, midBeat);
+    const stMidS = evaluateDualPhotoFrame(tlStrong, midBeat);
+    expect(stMidM.offsetX).toBe(0);
+    expect(stMidM.offsetY).toBeCloseTo(0.0085, 4);
+    expect(stMidL.offsetY).toBeLessThan(stMidM.offsetY);
+    expect(stMidM.offsetY).toBeLessThan(stMidS.offsetY);
 
-    // Outro 0.40s smooth fade-out
+    // Photo 2 subtle repeating Black Flash in 0.08..0.20, 0 when flashIntensity=0
+    const stFlash2 = evaluateDualPhotoFrame(tlMed, p2Manual[2]);
+    expect(stFlash2.blackFlashAlpha).toBeGreaterThanOrEqual(0.08);
+    expect(stFlash2.blackFlashAlpha).toBeLessThanOrEqual(0.20);
+    expect(evaluateDualPhotoFrame(tlNoFlash, p2Manual[2]).blackFlashAlpha).toBe(0);
+
+    // Outro 0.55s blur + fade
     const stOutro = evaluateDualPhotoFrame(tlMed, 11.95);
     expect(stOutro.fadeAlpha).toBeLessThan(0.45);
+    expect(stOutro.blurAmount).toBeGreaterThan(0.01);
 
     // Ambient steady vocal tone without bass kicks should not spam false beat pulses
     const ambient = new Float32Array(sr * 6);

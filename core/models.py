@@ -21,6 +21,7 @@ ColorFilterId = Literal[
     "none",
     "ig_plum_rose_matte",
     "film_vintage_sharp",
+    "film_cool",
     "ig_dark_pink",
     "ig_moody_rose",
     "dark_moody",

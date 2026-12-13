@@ -36,11 +36,14 @@ export const DEFAULT_USER_SETTINGS: UserSettings = {
   dualMusicStartMode: "auto_drop",
   dualBeatDensity: "1x",
   dualFlashPercent: 15,
+  dualPhoto2KeepOriginal: true,
+  dualPhoto2SmoothTilt: true,
 };
 
 const VALID_FILTERS = new Set<ColorFilterId>([
   "ig_plum_rose_matte",
   "film_vintage_sharp",
+  "film_cool",
   "none",
   "ig_mist_pink",
   "ig_dark_ff",
@@ -99,6 +102,10 @@ export function sanitizeUserSettings(raw: Partial<UserSettings> | null | undefin
       ? (raw.dualBeatDensity as BeatDensity)
       : d.dualBeatDensity,
     dualFlashPercent: Math.round(clampNum(raw.dualFlashPercent, 0, 35, d.dualFlashPercent)),
+    dualPhoto2KeepOriginal:
+      typeof raw.dualPhoto2KeepOriginal === "boolean" ? raw.dualPhoto2KeepOriginal : d.dualPhoto2KeepOriginal,
+    dualPhoto2SmoothTilt:
+      typeof raw.dualPhoto2SmoothTilt === "boolean" ? raw.dualPhoto2SmoothTilt : d.dualPhoto2SmoothTilt,
   };
 }
 

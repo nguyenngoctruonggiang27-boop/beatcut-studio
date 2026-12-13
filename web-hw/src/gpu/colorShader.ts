@@ -9,7 +9,8 @@ export interface ColorPresetMeta {
 
 export const COLOR_PRESETS: ColorPresetMeta[] = [
   { id: "ig_plum_rose_matte", label: "IG Hồng Mận Mờ (Chuẩn mẫu)", defaultIntensity: 85 },
-  { id: "film_vintage_sharp", label: "Film Mịn Cổ Điển (Chuẩn mẫu)", defaultIntensity: 85 },
+  { id: "film_vintage_sharp", label: "Vintage Ấm (Mẫu 1)", defaultIntensity: 85 },
+  { id: "film_cool", label: "Phim Lạnh (Mẫu 2)", defaultIntensity: 85 },
   { id: "none", label: "Gốc (Không lọc)", defaultIntensity: 100 },
   { id: "ig_mist_pink", label: "IG Hồng Sương (TikTok Trend)", defaultIntensity: 75 },
   { id: "ig_dark_ff", label: "IG Hồng Tối Đậm (Free Fire CC)", defaultIntensity: 75 },
@@ -42,6 +43,8 @@ export function presetToModeInt(preset: ColorFilterId, hasCustomLut: boolean): n
       return hasCustomLut ? 5 : 0;
     case "film_vintage_sharp":
       return 6;
+    case "film_cool":
+      return 7;
     case "none":
     default:
       return 0;
@@ -170,6 +173,18 @@ vec3 gradeFilmVintageSharp(vec3 rgb) {
   );
 }
 
+vec3 gradeFilmCool(vec3 rgb) {
+  float luma = dot(rgb, vec3(0.2126, 0.7152, 0.0722));
+  vec3 soft = mix(vec3(luma), rgb, 0.88);
+  soft = clamp((soft - 0.5) * 1.04 + 0.49, 0.0, 1.0);
+  // Crisp cool teal-blue shadows & clean muted midtones (no oversharpen)
+  return vec3(
+    quadCurve(soft.r, 0.020, 0.462, 0.905),
+    quadCurve(soft.g, 0.028, 0.496, 0.935),
+    quadCurve(soft.b, 0.048, 0.534, 0.960)
+  );
+}
+
 vec3 applyColorPreset(vec3 orig, int mode, float intensity, sampler3D lut, float lutSize) {
   float a = clamp(intensity, 0.0, 1.0);
   if (mode == 0 || a <= 0.01) return orig;
@@ -184,6 +199,8 @@ vec3 applyColorPreset(vec3 orig, int mode, float intensity, sampler3D lut, float
     graded = texture(lut, coord).rgb;
   } else if (mode == 6) {
     graded = gradeFilmVintageSharp(orig);
+  } else if (mode == 7) {
+    graded = gradeFilmCool(orig);
   }
   return mix(orig, graded, a);
 }

@@ -7,6 +7,7 @@ export interface TimeInterval {
 export type ColorFilterId =
   | "ig_plum_rose_matte"
   | "film_vintage_sharp"
+  | "film_cool"
   | "none"
   | "ig_mist_pink"
   | "ig_dark_ff"
@@ -94,6 +95,8 @@ export interface UserSettings {
   dualMusicStartMode: DualMusicStartMode;
   dualBeatDensity: BeatDensity;
   dualFlashPercent: number;
+  dualPhoto2KeepOriginal: boolean;
+  dualPhoto2SmoothTilt: boolean;
 }
 
 export interface FavoriteTrackMeta {
@@ -130,6 +133,8 @@ export interface DualPhotoTimeline {
   bpm: number;
   pulseStrength: PulseStrength;
   flashIntensity: number;
+  photo2KeepOriginalColor: boolean;
+  photo2SmoothTilt: boolean;
   photo1Keyframes: DualPhotoKeyframe[];
   photo1FlashTimes: number[];
   photo2BeatTimes: number[];
@@ -137,11 +142,15 @@ export interface DualPhotoTimeline {
 
 export interface DualPhotoFrameState {
   activePhoto: 1 | 2;
+  applyPhoto1Filter: boolean;
   offsetX: number;
   offsetY: number;
   scale: number;
+  rotationRad: number;
+  blurAmount: number;
+  blurAngle: number;
+  rgbSplit: number;
   blackFlashAlpha: number;
-  motionBlurY: number;
   fadeAlpha: number;
   timeSec: number;
 }
@@ -248,6 +257,8 @@ export interface DualPhotoExportOptions {
   dropTime: number;
   pulseStrength?: PulseStrength;
   flashIntensity?: number;
+  photo2KeepOriginalColor?: boolean;
+  photo2SmoothTilt?: boolean;
   quality: DualPhotoQuality;
   colorFilter: ColorFilterId;
   colorIntensity: number;

@@ -53,37 +53,46 @@ def test_blur_pulse_state_and_film_vintage_sharp_filter():
     assert 0.35 <= avg_gap <= 0.58
 
     p1_keys = [0.0, 0.45, 0.90, 1.35, 1.80, 2.25, 2.70, 3.15, 3.60]
-    p2_beats = [3.60, 4.05, 4.50, 4.95, 5.40, 5.85]
+    p2_beats = [3.60, 4.05, 4.50, 4.95, 5.40, 5.85, 6.30, 6.75, 7.20, 7.65, 8.10, 8.55, 9.00, 9.45]
     tl_light = build_dual_photo_timeline(10.0, 3.60, [], p1_keys, p2_beats, 130, "light")
     tl_med = build_dual_photo_timeline(10.0, 3.60, [], p1_keys, p2_beats, 130, "medium")
     tl_strong = build_dual_photo_timeline(10.0, 3.60, [], p1_keys, p2_beats, 130, "strong")
 
     st0 = evaluate_dual_photo_frame(tl_med, 0.0)
-    assert st0["activePhoto"] == 1.0 and st0["fadeAlpha"] == 0.0
+    assert st0["activePhoto"] == 1 and st0["applyPhoto1Filter"] is True and st0["fadeAlpha"] == 0.0
     assert evaluate_dual_photo_frame(tl_med, 0.33)["fadeAlpha"] == 1.0
-    assert abs(evaluate_dual_photo_frame(tl_med, 0.45)["offsetX"] - (-0.035)) < 1e-4
-    assert 0.10 <= evaluate_dual_photo_frame(tl_med, 0.45)["blackFlashAlpha"] <= 0.13
-    assert abs(evaluate_dual_photo_frame(tl_med, 1.35)["offsetX"] - 0.035) < 1e-4
-    assert abs(evaluate_dual_photo_frame(tl_med, 2.25)["offsetY"] - 0.030) < 1e-4
+    assert abs(evaluate_dual_photo_frame(tl_med, 0.45)["offsetX"] - (-0.032)) < 1e-4
+    assert 0.08 <= evaluate_dual_photo_frame(tl_med, 0.45)["blackFlashAlpha"] <= 0.20
+    assert abs(evaluate_dual_photo_frame(tl_med, 1.35)["offsetX"] - 0.032) < 1e-4
+    assert abs(evaluate_dual_photo_frame(tl_med, 2.25)["offsetY"] - 0.028) < 1e-4
 
     st_cut = evaluate_dual_photo_frame(tl_med, 3.60)
-    assert st_cut["activePhoto"] == 2.0 and 0.22 <= st_cut["blackFlashAlpha"] <= 0.26
+    assert st_cut["activePhoto"] == 2 and st_cut["applyPhoto1Filter"] is False
+    assert st_cut["blurAmount"] >= 0.02 and st_cut["rgbSplit"] >= 0.005
+    assert abs(st_cut["rotationRad"]) < 1e-5
 
-    bl = evaluate_dual_photo_frame(tl_light, 4.52)
-    bm = evaluate_dual_photo_frame(tl_med, 4.52)
-    bs = evaluate_dual_photo_frame(tl_strong, 4.52)
-    assert bm["offsetX"] == 0.0
+    t2 = 10.0 - 3.60
+    st_mid_tilt = evaluate_dual_photo_frame(tl_med, 3.60 + 0.5 * t2)
+    assert abs(st_mid_tilt["rotationRad"] * 180.0 / 3.14159265 - 2.8) < 0.1
+    assert abs(evaluate_dual_photo_frame(tl_med, 10.0)["rotationRad"]) < 1e-5
+
+    for kf in p2_beats:
+        assert abs(evaluate_dual_photo_frame(tl_med, kf)["offsetY"]) < 1e-5
+    mid_beat = (p2_beats[2] + p2_beats[3]) / 2.0
+    bl = evaluate_dual_photo_frame(tl_light, mid_beat)
+    bm = evaluate_dual_photo_frame(tl_med, mid_beat)
+    bs = evaluate_dual_photo_frame(tl_strong, mid_beat)
+    assert bm["offsetX"] == 0.0 and abs(bm["offsetY"] - 0.0085) < 1e-4
     assert bl["offsetY"] < bm["offsetY"] < bs["offsetY"]
-    assert 1.10 < bm["scale"] <= 1.113
-    assert 0.14 <= bm["blackFlashAlpha"] <= 0.18
-    assert evaluate_dual_photo_frame(tl_med, 4.74)["offsetY"] < 0.0005
+    assert 0.08 <= evaluate_dual_photo_frame(tl_med, p2_beats[2])["blackFlashAlpha"] <= 0.20
 
     st_out = evaluate_dual_photo_frame(tl_med, 9.95)
-    assert st_out["fadeAlpha"] < 0.45
+    assert st_out["fadeAlpha"] < 0.45 and st_out["blurAmount"] > 0.01
 
-    chain = build_color_filter_chain("film_vintage_sharp", 0.85)
-    assert "curves=" in chain
-    assert "eq=" in chain
+    chain_warm = build_color_filter_chain("film_vintage_sharp", 0.85)
+    chain_cool = build_color_filter_chain("film_cool", 0.85)
+    assert "curves=" in chain_warm and "eq=" in chain_warm
+    assert "curves=" in chain_cool and "eq=" in chain_cool
 
 
 def test_pc_bass_kick_analyzer_detects_kicks_and_drop(tmp_path: Path):

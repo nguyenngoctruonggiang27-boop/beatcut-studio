@@ -10,7 +10,8 @@ from core.models import ColorFilterId
 COLOR_FILTER_PRESETS: dict[ColorFilterId, dict[str, str]] = {
     "none": {"id": "none", "label": "Gốc (Không lọc)"},
     "ig_plum_rose_matte": {"id": "ig_plum_rose_matte", "label": "IG Hồng Mận Mờ (Chuẩn mẫu)"},
-    "film_vintage_sharp": {"id": "film_vintage_sharp", "label": "Film Mịn Cổ Điển (Chuẩn mẫu)"},
+    "film_vintage_sharp": {"id": "film_vintage_sharp", "label": "Vintage Ấm (Mẫu 1)"},
+    "film_cool": {"id": "film_cool", "label": "Phim Lạnh (Mẫu 2)"},
     "ig_dark_pink": {"id": "ig_dark_pink", "label": "IG Hồng Tối (Hot TikTok)"},
     "ig_moody_rose": {"id": "ig_moody_rose", "label": "IG Hồng Tối Đậm (Moody Rose)"},
     "dark_moody": {"id": "dark_moody", "label": "Tối Điện Ảnh (Dark Moody)"},
@@ -65,6 +66,17 @@ def build_color_filter_chain(preset: ColorFilterId, intensity: float = 0.75) -> 
             f"g='0/{g_lo:.3f} 0.5/{g_mid:.3f} 1/{g_hi:.3f}':"
             f"b='0/{b_lo:.3f} 0.5/{b_mid:.3f} 1/{b_hi:.3f}',"
             f"vignette=angle={0.20 * a:.3f}"
+        )
+
+    if preset == "film_cool":
+        contrast = 1.0 + 0.04 * a
+        sat = 1.0 - 0.12 * a
+        return (
+            f"eq=brightness={-0.010 * a:.3f}:contrast={contrast:.3f}:saturation={sat:.3f},"
+            f"curves=r='0/{0.020 * a:.3f} 0.5/{0.5 - 0.038 * a:.3f} 1/{1.0 - 0.095 * a:.3f}':"
+            f"g='0/{0.028 * a:.3f} 0.5/{0.5 - 0.004 * a:.3f} 1/{1.0 - 0.065 * a:.3f}':"
+            f"b='0/{0.048 * a:.3f} 0.5/{0.5 + 0.034 * a:.3f} 1/{1.0 - 0.040 * a:.3f}',"
+            f"vignette=angle={0.18 * a:.3f}"
         )
 
     if preset == "ig_dark_pink":
