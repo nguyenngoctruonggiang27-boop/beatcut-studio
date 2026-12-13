@@ -1,0 +1,40 @@
+{
+  "version": 1,
+  "referenceCount": 2,
+  "samples": [
+    {
+      "filename": "0890e4c8-5a8c-4aea-b671-d7e7aba02017.mp4",
+      "durationSec": 22.1,
+      "fps": 30.0,
+      "introFadeSec": 0.5,
+      "measuredDriftUvX": 0.016,
+      "measuredDriftUvY": 0.0133,
+      "dropVisualSec": 8.033,
+      "dropOffsetMs": 16.7,
+      "beatPeriodSec": 0.3667
+    },
+    {
+      "filename": "0d97880d-ab9f-441c-b352-d1b3d88d30af.mp4",
+      "durationSec": 15.27,
+      "fps": 30.0,
+      "introFadeSec": 0.65,
+      "measuredDriftUvX": 0.0097,
+      "measuredDriftUvY": 0.0125,
+      "dropVisualSec": 8.733,
+      "dropOffsetMs": 326.7,
+      "beatPeriodSec": 0.3667
+    }
+  ],
+  "calibratedDefaults": {
+    "introFadeSec": 0.575,
+    "introBlur": 0.018,
+    "photo1DriftX": 0.012,
+    "photo1DriftY": 0.0105,
+    "photo1StepBeats": 2,
+    "exposurePeakAlpha": 0.19,
+    "exposureDecayExp": 1.65,
+    "doubleFlashMaxRgbSplit": 0.0042,
+    "filmGrainStrength": 0.018,
+    "maxMicroSnapMs": 18
+  }
+}

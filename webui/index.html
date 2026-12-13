@@ -302,6 +302,14 @@
                 <div class="dz-meta">Chạm thanh nhạc để thêm / xóa thủ công 1 keyframe</div>
               </div>
               <div class="weight-row">
+                <span>Chuyển động Ảnh 1</span>
+                <select id="dual-p1-motion" class="input-select" style="flex:1">
+                  <option value="subtle">Siêu nhẹ (~0.7%)</option>
+                  <option value="medium" selected>Vừa (Mặc định ~1.1%)</option>
+                  <option value="strong">Rõ hơn (~1.5%)</option>
+                </select>
+              </div>
+              <div class="weight-row">
                 <span>Cường độ giật</span>
                 <select id="dual-pulse-strength" class="input-select" style="flex:1">
                   <option value="light">Nhẹ (~6 đv · Zoom 0.8%)</option>
@@ -326,9 +334,22 @@
                 </div>
               </div>
               <div class="weight-row">
-                <span>Ảnh đen mờ dần</span>
-                <input type="range" id="dual-flash-pct" min="0" max="45" step="1" value="24" />
-                <span id="dual-flash-pct-val">24%</span>
+                <span>Phơi sáng theo Kick</span>
+                <input type="range" id="dual-flash-pct" min="0" max="40" step="1" value="19" />
+                <span id="dual-flash-pct-val">19%</span>
+              </div>
+              <div class="ai-box" style="margin:4px 0;padding:6px 8px;border:1px solid rgba(148,163,184,0.18);border-radius:8px;">
+                <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px;">
+                  <label class="toggle-line" for="dual-ai-enabled" style="margin:0;">
+                    <input type="checkbox" id="dual-ai-enabled" />
+                    <span>Trợ lý AI Canh Nhạc (Gemini)</span>
+                  </label>
+                  <span class="dz-meta" id="dual-ai-status">Offline Quantized Grid</span>
+                </div>
+                <div style="display:flex;gap:6px;align-items:center;">
+                  <input type="password" id="dual-ai-key" class="input-select" placeholder="Dán Gemini API Key (tùy chọn)" autocomplete="off" style="flex:1;padding:5px 8px;" />
+                  <button id="btn-dual-ai-scan" class="btn btn-ghost btn-xs" type="button">Quét AI</button>
+                </div>
               </div>
               <div class="weight-row">
                 <span>Âm lượng Nhạc</span>

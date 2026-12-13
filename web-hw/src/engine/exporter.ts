@@ -476,6 +476,7 @@ export async function exportDualPhotoVideo(opts: DualPhotoExportOptions): Promis
     photo2SmoothTilt: opts.photo2SmoothTilt ?? true,
     vignetteEnabled: opts.vignetteEnabled ?? true,
     transitionStyle: opts.transitionStyle ?? "double_flash",
+    photo1MotionStrength: opts.photo1MotionStrength ?? "medium",
   });
 
   let encError: Error | null = null;

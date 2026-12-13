@@ -1,8 +1,10 @@
+import referenceBlueprint from "./referenceBlueprint.json";
 import type {
   DoubleFlashTransitionState,
   DualPhotoFrameState,
   DualPhotoKeyframe,
   DualPhotoTimeline,
+  Photo1MotionStrength,
   PulseStrength,
   TransitionStyle,
 } from "./types";
@@ -31,17 +33,50 @@ export function easeOutCapCut(u: number): number {
   return 1.0 - Math.pow(1.0 - x, 2.4);
 }
 
-// CapCut Plus (+) Keyframe sequence alternating cleanly through Center per keyframe:
+/** Soft Cubic Bezier (0.22, 0.88, 0.36, 1.0) for calm natural Photo 1 drift without robotic snap. */
+export function easeOutSmoothCapCut(u: number): number {
+  const target = clamp01(u);
+  if (target <= 0) return 0;
+  if (target >= 1) return 1;
+  const p1x = 0.22;
+  const p1y = 0.88;
+  const p2x = 0.36;
+  const p2y = 1.0;
+  let x = target;
+  for (let i = 0; i < 5; i++) {
+    const inv = 1 - x;
+    const bx = 3 * inv * inv * x * p1x + 3 * inv * x * x * p2x + x * x * x;
+    const dbx = 3 * inv * inv * p1x + 6 * inv * x * (p2x - p1x) + 3 * x * x * (1 - p2x);
+    if (Math.abs(dbx) < 1e-5) break;
+    x = clamp01(x - (bx - target) / dbx);
+  }
+  const inv = 1 - x;
+  return clamp01(3 * inv * inv * x * p1y + 3 * inv * x * x * p2y + x * x * x);
+}
+
+const BP_DEFAULTS = referenceBlueprint?.calibratedDefaults ?? {
+  introFadeSec: 0.65,
+  introBlur: 0.018,
+  photo1DriftX: 0.011,
+  photo1DriftY: 0.0095,
+  exposurePeakAlpha: 0.19,
+  exposureDecayExp: 1.65,
+};
+
+const BASE_DRIFT_X = Math.min(0.011, Math.max(0.008, BP_DEFAULTS.photo1DriftX ?? 0.011));
+const BASE_DRIFT_Y = Math.min(0.0095, Math.max(0.007, BP_DEFAULTS.photo1DriftY ?? 0.0095));
+
+// CapCut Plus (+) Keyframe sequence alternating gently through Center:
 // Center -> Left -> Center -> Right -> Center -> Up -> Center -> Down -> repeat
-const PHOTO1_PLUS_PATTERN: readonly { x: number; y: number }[] = [
+const PHOTO1_PLUS_UNIT: readonly { x: number; y: number }[] = [
   { x: 0, y: 0 },
-  { x: -0.032, y: 0 },
+  { x: -1, y: 0 },
   { x: 0, y: 0 },
-  { x: 0.032, y: 0 },
+  { x: 1, y: 0 },
   { x: 0, y: 0 },
-  { x: 0, y: 0.028 },
+  { x: 0, y: 1 },
   { x: 0, y: 0 },
-  { x: 0, y: -0.028 },
+  { x: 0, y: -1 },
 ];
 
 export interface BuildTimelineInput {
@@ -66,6 +101,8 @@ export interface BuildTimelineInput {
   vignetteEnabled?: boolean;
   /** Drop transition style: 'double_flash' (default CapCut Double Flash), 'soft_blur', or 'none'. */
   transitionStyle?: TransitionStyle;
+  /** Photo 1 (+) drift strength: 'subtle' (~0.7%), 'medium' (default ~1.1%), 'strong' (~1.5%). */
+  photo1MotionStrength?: Photo1MotionStrength;
 }
 
 function deriveFallbackGrid(
@@ -152,17 +189,22 @@ export function buildDualPhotoTimeline(input: BuildTimelineInput): DualPhotoTime
     p2Times[0] = cutT;
   }
 
+  const p1Motion: Photo1MotionStrength = input.photo1MotionStrength ?? "medium";
+  const motionMult = p1Motion === "subtle" ? 0.65 : p1Motion === "strong" ? 1.35 : 1.0;
+  const ampX = Math.min(0.016, BASE_DRIFT_X * motionMult);
+  const ampY = Math.min(0.016, BASE_DRIFT_Y * motionMult);
+
   const photo1Keyframes: DualPhotoKeyframe[] = p1Times.map((t, idx) => {
-    const pos = PHOTO1_PLUS_PATTERN[idx % PHOTO1_PLUS_PATTERN.length];
+    const pos = PHOTO1_PLUS_UNIT[idx % PHOTO1_PLUS_UNIT.length];
     return {
       timeSec: t,
-      offsetX: pos.x,
-      offsetY: pos.y,
+      offsetX: Number((pos.x * ampX).toFixed(5)),
+      offsetY: Number((pos.y * ampY).toFixed(5)),
       scale: 1.14,
     };
   });
 
-  // Pure kick times for Black Overlay Fade & Photo 2 Y=0/Y=5 lift (preserve empty [] when track has no kicks)
+  // Pure kick times for Optical Exposure Fade & Photo 2 Y=0/Y=5 lift (preserve empty [] when track has no kicks)
   let kickTimes: number[];
   if (input.kickTimes !== undefined) {
     kickTimes = Array.from(
@@ -175,7 +217,7 @@ export function buildDualPhotoTimeline(input: BuildTimelineInput): DualPhotoTime
   } else {
     kickTimes = Array.from(
       new Set(
-        [...p1Times.filter((k) => k >= 0.33 && k < cutT - 0.04), ...p2Times].map((x) =>
+        [...p1Times.filter((k) => k >= 0.55 && k < cutT - 0.04), ...p2Times].map((x) =>
           Number(x.toFixed(3))
         )
       )
@@ -192,6 +234,7 @@ export function buildDualPhotoTimeline(input: BuildTimelineInput): DualPhotoTime
     photo2SmoothTilt: input.photo2SmoothTilt ?? true,
     vignetteEnabled: input.vignetteEnabled ?? true,
     transitionStyle: input.transitionStyle ?? "double_flash",
+    photo1MotionStrength: p1Motion,
     photo1Keyframes,
     photo1FlashTimes: kickTimes,
     photo2BeatTimes: p2Times,
@@ -245,7 +288,7 @@ export function evaluateDoubleFlashTransition(
         blurAmount: 0.020 * u,
         bloomGain: 0.06 * u,
         darkDip: 0.16 * u,
-        rgbSplit: 0.004 * u,
+        rgbSplit: 0.0025 * u,
         zoomPulse: 0.03 * u,
       };
     }
@@ -255,12 +298,12 @@ export function evaluateDoubleFlashTransition(
       blurAmount: 0.022 * q,
       bloomGain: 0.08 * q,
       darkDip: 0,
-      rgbSplit: 0.004 * q,
+      rgbSplit: 0.0025 * q,
       zoomPulse: 0.03 * q,
     };
   }
 
-  // 'double_flash' (0.56s: dropTime - 0.20s .. dropTime + 0.36s)
+  // 'double_flash' (0.56s: dropTime - 0.20s .. dropTime + 0.36s), clean max rgbSplit <= 0.0042
   if (dt < -0.20 || dt >= 0.36) {
     return {
       photoMix: dt >= 0 ? 1 : 0,
@@ -300,7 +343,7 @@ export function evaluateDoubleFlashTransition(
         blurAmount: lerp(0.008, 0.028, u),
         bloomGain,
         darkDip,
-        rgbSplit: lerp(0.0, 0.009, u),
+        rgbSplit: lerp(0.0, 0.0034, u),
         zoomPulse: lerp(0.0, 0.05, u),
       };
     }
@@ -310,7 +353,7 @@ export function evaluateDoubleFlashTransition(
       blurAmount: lerp(0.028, 0.032, u),
       bloomGain: lerp(0.14, 0.32, u),
       darkDip: 0,
-      rgbSplit: lerp(0.009, 0.011, u),
+      rgbSplit: lerp(0.0034, 0.0042, u),
       zoomPulse: lerp(0.05, 0.06, u),
     };
   }
@@ -323,7 +366,7 @@ export function evaluateDoubleFlashTransition(
       blurAmount: lerp(0.032, 0.029, u),
       bloomGain: lerp(0.32, 0.28, u),
       darkDip: 0,
-      rgbSplit: lerp(0.011, 0.0095, u),
+      rgbSplit: lerp(0.0042, 0.0036, u),
       zoomPulse: lerp(0.06, 0.052, u),
     };
   }
@@ -336,7 +379,7 @@ export function evaluateDoubleFlashTransition(
       blurAmount: lerp(0.029, 0.0065, u),
       bloomGain: lerp(0.28, 0.035, u),
       darkDip: 0,
-      rgbSplit: lerp(0.0095, 0.0018, u),
+      rgbSplit: lerp(0.0036, 0.0007, u),
       zoomPulse: lerp(0.052, 0.010, u),
     };
   }
@@ -350,7 +393,7 @@ export function evaluateDoubleFlashTransition(
         blurAmount: lerp(0.0065, 0.019, u),
         bloomGain: lerp(0.035, 0.19, u),
         darkDip: 0,
-        rgbSplit: lerp(0.0018, 0.0058, u),
+        rgbSplit: lerp(0.0007, 0.0022, u),
         zoomPulse: lerp(0.010, 0.026, u),
       };
     }
@@ -360,7 +403,7 @@ export function evaluateDoubleFlashTransition(
       blurAmount: lerp(0.019, 0.013, u),
       bloomGain: lerp(0.19, 0.12, u),
       darkDip: 0,
-      rgbSplit: lerp(0.0058, 0.0038, u),
+      rgbSplit: lerp(0.0022, 0.0014, u),
       zoomPulse: lerp(0.026, 0.016, u),
     };
   }
@@ -372,7 +415,7 @@ export function evaluateDoubleFlashTransition(
     blurAmount: 0.013 * q,
     bloomGain: 0.12 * q,
     darkDip: 0,
-    rgbSplit: 0.0038 * q,
+    rgbSplit: 0.0014 * q,
     zoomPulse: 0.016 * q,
   };
 }
@@ -411,14 +454,14 @@ function computeKickBlackOverlay(
   if (activeIdx < 0) return 0;
 
   const k0 = kickTimes[activeIdx];
-  if (k0 < 0.33) return 0;
+  if (k0 < 0.55) return 0;
   const gap = activeIdx < kickTimes.length - 1 ? kickTimes[activeIdx + 1] - k0 : Infinity;
   const fadeDur = gap <= 1.55 * beatPeriod ? gap : beatPeriod;
   const elapsed = t - k0;
   if (elapsed < 0 || elapsed > fadeDur) return 0;
 
   const u = clamp01(elapsed / Math.max(1e-4, fadeDur));
-  return peakAlpha * Math.pow(1.0 - u, 1.35);
+  return peakAlpha * Math.pow(1.0 - u, 1.65);
 }
 
 export function evaluateDualPhotoFrame(
@@ -429,7 +472,7 @@ export function evaluateDualPhotoFrame(
   const t = Math.max(0, Math.min(dur, tSec));
   const cutT = timeline.dropTime;
   const flashScale = timeline.flashIntensity ?? 1.0;
-  const peakAlpha = Math.max(0, Math.min(0.45, 0.24 * flashScale));
+  const peakAlpha = Math.max(0, Math.min(0.40, 0.19 * flashScale));
   const blurAngle = 0.42;
 
   const tStyle: TransitionStyle = timeline.transitionStyle ?? "double_flash";
@@ -450,12 +493,13 @@ export function evaluateDualPhotoFrame(
   const photo2Filtered = !timeline.photo2KeepOriginalColor;
 
   if (t < cutT) {
-    // -------------------- SEGMENT 1: PHOTO 1 (FILTERED + EASE-OUT) --------------------
-    const introU = t < 0.33 ? outCubic(t / 0.33) : 1.0;
+    // -------------------- SEGMENT 1: PHOTO 1 (CALM FILM DRIFT + 0.65s SMOOTH FADE-IN) --------------------
+    const introDur = 0.65;
+    const introU = t < introDur ? outCubic(t / introDur) : 1.0;
     const fadeAlpha = introU;
-    const introBlur = t < 0.33 ? 0.012 * (1.0 - introU) : 0;
+    const introBlur = t < introDur ? 0.018 * (1.0 - introU) : 0;
 
-    // Rule 1: Plus (+) keyframes interpolated per interval with CapCut Ease-Out
+    // Gentle Plus (+) drift over slow beats using smooth Bezier (0.22, 0.88, 0.36, 1.0)
     const kfs = timeline.photo1Keyframes;
     let offsetX = 0;
     let offsetY = 0;
@@ -470,7 +514,7 @@ export function evaluateDualPhotoFrame(
       const a = kfs[segIdx];
       const b = kfs[segIdx + 1];
       const span = Math.max(1e-4, b.timeSec - a.timeSec);
-      const u = easeOutCapCut((t - a.timeSec) / span);
+      const u = easeOutSmoothCapCut((t - a.timeSec) / span);
       offsetX = a.offsetX + (b.offsetX - a.offsetX) * u;
       offsetY = a.offsetY + (b.offsetY - a.offsetY) * u;
     }

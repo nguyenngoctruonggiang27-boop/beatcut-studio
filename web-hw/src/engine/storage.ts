@@ -8,6 +8,7 @@ import type {
   FavoriteTrackMeta,
   FavoriteTrackRecord,
   ImpactMode,
+  Photo1MotionStrength,
   PulseStrength,
   QualityPreset,
   TransitionStyle,
@@ -36,11 +37,14 @@ export const DEFAULT_USER_SETTINGS: UserSettings = {
   dualPulseStrength: "medium",
   dualMusicStartMode: "auto_drop",
   dualBeatDensity: "1x",
-  dualFlashPercent: 24,
+  dualFlashPercent: 19,
   dualPhoto2KeepOriginal: true,
   dualPhoto2SmoothTilt: true,
   dualVignetteEnabled: true,
   dualTransitionStyle: "double_flash",
+  dualPhoto1Motion: "medium",
+  dualAiEnabled: false,
+  dualAiApiKey: "",
 };
 
 const VALID_FILTERS = new Set<ColorFilterId>([
@@ -62,6 +66,7 @@ const VALID_PULSE_STRENGTHS = new Set<PulseStrength>(["light", "medium", "strong
 const VALID_MUSIC_START_MODES = new Set<DualMusicStartMode>(["auto_drop", "start_zero"]);
 const VALID_BEAT_DENSITIES = new Set<BeatDensity>(["0.5x", "1x", "2x"]);
 const VALID_TRANSITION_STYLES = new Set<TransitionStyle>(["double_flash", "soft_blur", "none"]);
+const VALID_P1_MOTIONS = new Set<Photo1MotionStrength>(["subtle", "medium", "strong"]);
 
 function clampNum(v: unknown, min: number, max: number, fallback: number): number {
   const n = typeof v === "number" ? v : Number(v);
@@ -80,8 +85,12 @@ export function sanitizeUserSettings(raw: Partial<UserSettings> | null | undefin
     : d.dualColorFilter;
 
   const isLegacyPreV3 = typeof raw.dualVignetteEnabled !== "boolean";
+  const isLegacyPreV4 = typeof (raw as Partial<UserSettings>).dualPhoto1Motion !== "string";
   const rawFlash =
-    isLegacyPreV3 && Number(raw.dualFlashPercent) === 15 ? d.dualFlashPercent : raw.dualFlashPercent;
+    (isLegacyPreV3 && Number(raw.dualFlashPercent) === 15) ||
+    (isLegacyPreV4 && Number(raw.dualFlashPercent) === 24)
+      ? d.dualFlashPercent
+      : raw.dualFlashPercent;
 
   return {
     colorFilter: colorFilter === "custom_cube" ? d.colorFilter : colorFilter,
@@ -109,7 +118,7 @@ export function sanitizeUserSettings(raw: Partial<UserSettings> | null | undefin
     dualBeatDensity: VALID_BEAT_DENSITIES.has(raw.dualBeatDensity as BeatDensity)
       ? (raw.dualBeatDensity as BeatDensity)
       : d.dualBeatDensity,
-    dualFlashPercent: Math.round(clampNum(rawFlash, 0, 45, d.dualFlashPercent)),
+    dualFlashPercent: Math.round(clampNum(rawFlash, 0, 40, d.dualFlashPercent)),
     dualPhoto2KeepOriginal:
       typeof raw.dualPhoto2KeepOriginal === "boolean" ? raw.dualPhoto2KeepOriginal : d.dualPhoto2KeepOriginal,
     dualPhoto2SmoothTilt:
@@ -119,6 +128,11 @@ export function sanitizeUserSettings(raw: Partial<UserSettings> | null | undefin
     dualTransitionStyle: VALID_TRANSITION_STYLES.has(raw.dualTransitionStyle as TransitionStyle)
       ? (raw.dualTransitionStyle as TransitionStyle)
       : d.dualTransitionStyle,
+    dualPhoto1Motion: VALID_P1_MOTIONS.has(raw.dualPhoto1Motion as Photo1MotionStrength)
+      ? (raw.dualPhoto1Motion as Photo1MotionStrength)
+      : d.dualPhoto1Motion,
+    dualAiEnabled: typeof raw.dualAiEnabled === "boolean" ? raw.dualAiEnabled : d.dualAiEnabled,
+    dualAiApiKey: typeof raw.dualAiApiKey === "string" ? raw.dualAiApiKey.slice(0, 256) : d.dualAiApiKey,
   };
 }
 

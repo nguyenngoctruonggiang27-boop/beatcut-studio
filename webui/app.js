@@ -59,7 +59,7 @@
     dualCurrentTimeSec: 0,
     dualMusicStartOffset: 0,
     dualBeatDensity: "1x",
-    dualFlashPercent: 24,
+    dualFlashPercent: 19,
     dualFullAnalysis: null,
     dualActiveCandIdx: 0,
     dualPlay: null,
@@ -143,6 +143,9 @@
         dualPhoto2SmoothTilt: Boolean($("dual-p2-tilt")?.checked ?? true),
         dualVignetteEnabled: Boolean($("dual-vignette")?.checked ?? true),
         dualTransitionStyle: $("dual-transition-style")?.value || "double_flash",
+        dualPhoto1Motion: $("dual-p1-motion")?.value || "medium",
+        dualAiEnabled: Boolean($("dual-ai-enabled")?.checked ?? false),
+        dualAiApiKey: $("dual-ai-key")?.value || "",
       };
       localStorage.setItem(PC_SETTINGS_KEY, JSON.stringify(payload));
     } catch (_) {}
@@ -180,6 +183,7 @@
       setIfOpt("dual-color-intensity", s.dualColorIntensity);
       setIfOpt("dual-pulse-strength", s.dualPulseStrength);
       setIfOpt("dual-transition-style", s.dualTransitionStyle);
+      setIfOpt("dual-p1-motion", s.dualPhoto1Motion);
       setIfOpt("dual-music-mode", s.dualMusicStartMode);
       if (["0.5x", "1x", "2x"].includes(s.dualBeatDensity)) {
         appState.dualBeatDensity = s.dualBeatDensity;
@@ -188,12 +192,29 @@
         });
       }
       const isLegacyPreV3 = typeof s.dualVignetteEnabled !== "boolean";
+      const isLegacyPreV4 = typeof s.dualPhoto1Motion !== "string";
       if (s.dualFlashPercent != null) {
-        const rawFp = isLegacyPreV3 && Number(s.dualFlashPercent) === 15 ? 24 : Number(s.dualFlashPercent);
-        const fp = Math.max(0, Math.min(45, Math.round(rawFp || 0)));
+        const rawFp =
+          (isLegacyPreV3 && Number(s.dualFlashPercent) === 15) ||
+          (isLegacyPreV4 && Number(s.dualFlashPercent) === 24)
+            ? 19
+            : Number(s.dualFlashPercent);
+        const fp = Math.max(0, Math.min(40, Math.round(rawFp || 0)));
         appState.dualFlashPercent = fp;
         if ($("dual-flash-pct")) $("dual-flash-pct").value = String(fp);
         if ($("dual-flash-pct-val")) $("dual-flash-pct-val").textContent = `${fp}%`;
+      }
+      if ($("dual-ai-enabled") && typeof s.dualAiEnabled === "boolean") {
+        $("dual-ai-enabled").checked = s.dualAiEnabled;
+      }
+      if ($("dual-ai-key") && typeof s.dualAiApiKey === "string") {
+        $("dual-ai-key").value = s.dualAiApiKey;
+      }
+      if ($("dual-ai-status")) {
+        $("dual-ai-status").textContent =
+          $("dual-ai-enabled")?.checked && $("dual-ai-key")?.value?.trim()
+            ? "AI Gemini Ready"
+            : "Offline Quantized Grid";
       }
       if ($("dual-p2-clean") && typeof s.dualPhoto2KeepOriginal === "boolean") {
         $("dual-p2-clean").checked = s.dualPhoto2KeepOriginal;
@@ -515,7 +536,13 @@
       return;
     }
 
-    const sliced = hw.sliceDualWindow(analysis, offsetSec, preferredGlobalDrop, appState.dualBeatDensity);
+    const sliced = hw.sliceDualWindow(
+      analysis,
+      offsetSec,
+      preferredGlobalDrop,
+      appState.dualBeatDensity,
+      analysis.aiDirection
+    );
     appState.dualMusicStartOffset = sliced.musicStartOffset;
     appState.dualBpm = sliced.bpm || 130;
     appState.dualPhoto1KeyTimes = sliced.photo1KeyTimes || [];
@@ -572,10 +599,44 @@
       } else {
         applyDualWindowFromOffset(0);
       }
+      if ($("dual-ai-enabled")?.checked && $("dual-ai-key")?.value?.trim()) {
+        void runAiMusicDirectorScan(true);
+      } else if ($("dual-ai-status")) {
+        $("dual-ai-status").textContent = "Offline Quantized Grid";
+      }
     } else {
       appState.dualFullAnalysis = null;
       appState.dualActiveCandIdx = 0;
       applyDualWindowFromOffset(0);
+    }
+  }
+
+  async function runAiMusicDirectorScan(silent = false) {
+    const hw = window.BeatCutDualHW;
+    const statusEl = $("dual-ai-status");
+    if (!hw?.analyzeMusicWithGemini || !appState.musicAudioBuffer) {
+      if (!silent) showToast("Hãy nạp nhạc trước khi quét AI!", true);
+      return;
+    }
+    const apiKey = ($("dual-ai-key")?.value || "").trim();
+    if (!apiKey) {
+      if (statusEl) statusEl.textContent = "Offline Quantized Grid";
+      if (!silent) showToast("Chưa nhập Gemini API Key — đang dùng Offline Quantized Grid.");
+      return;
+    }
+    if (statusEl) statusEl.textContent = "Đang phân tích AI Gemini...";
+    try {
+      const mono = hw.audioBufferToMono(appState.musicAudioBuffer);
+      const aiDir = await hw.analyzeMusicWithGemini(mono, appState.musicAudioBuffer.sampleRate, appState.dualDurationSec, apiKey);
+      if (appState.dualFullAnalysis) {
+        appState.dualFullAnalysis.aiDirection = aiDir;
+        if (statusEl) statusEl.textContent = `AI Gemini Active (${aiDir.bpm} BPM)`;
+        applyDualWindowFromOffset(aiDir.bestClipStartSec, aiDir.exactDropImpactSec);
+        if (!silent) showToast(`AI Gemini đã khóa nhịp Drop: ${aiDir.energyProfile}`);
+      }
+    } catch (err) {
+      if (statusEl) statusEl.textContent = "Offline Quantized Grid";
+      if (!silent) showToast(`AI fallback Offline: ${err?.message || err}`, true);
     }
   }
 
@@ -594,11 +655,12 @@
       kickTimes: appState.dualKickTimes,
       bpm: appState.dualBpm,
       pulseStrength: $("dual-pulse-strength")?.value || "medium",
-      flashIntensity: appState.dualFlashPercent / 24,
+      flashIntensity: appState.dualFlashPercent / 19,
       photo2KeepOriginalColor: Boolean($("dual-p2-clean")?.checked ?? true),
       photo2SmoothTilt: Boolean($("dual-p2-tilt")?.checked ?? true),
       vignetteEnabled: Boolean($("dual-vignette")?.checked ?? true),
       transitionStyle: $("dual-transition-style")?.value || "double_flash",
+      photo1MotionStrength: $("dual-p1-motion")?.value || "medium",
     });
     const fs = hw.evaluateDualPhotoFrame(timeline, t);
     const effTopXf = appState.topBitmap ? appState.topTransform : appState.bottomTransform;
@@ -1158,6 +1220,7 @@
     const p2Tilt = Boolean($("dual-p2-tilt")?.checked ?? true);
     const vignetteOn = Boolean($("dual-vignette")?.checked ?? true);
     const transitionStyle = $("dual-transition-style")?.value || "double_flash";
+    const p1Motion = $("dual-p1-motion")?.value || "medium";
     const musicVol = Number($("dual-vol-music").value) / 100;
     const engineChoice = $("dual-export-engine").value;
     const forceFfmpeg = new URLSearchParams(location.search).get("forceFfmpegDual") === "1";
@@ -1189,11 +1252,12 @@
             bpm: appState.dualBpm,
             dropTime: appState.dualDropTime,
             pulseStrength,
-            flashIntensity: appState.dualFlashPercent / 24,
+            flashIntensity: appState.dualFlashPercent / 19,
             photo2KeepOriginalColor: p2Clean,
             photo2SmoothTilt: p2Tilt,
             vignetteEnabled: vignetteOn,
             transitionStyle,
+            photo1MotionStrength: p1Motion,
             quality,
             colorFilter: gpuFilter,
             colorIntensity: intensity,
@@ -1251,11 +1315,12 @@
         fd.append("bpm", String(appState.dualBpm || 130));
         fd.append("drop_time", String(appState.dualDropTime));
         fd.append("pulse_strength", pulseStrength);
-        fd.append("flash_intensity", String(appState.dualFlashPercent / 24));
+        fd.append("flash_intensity", String(appState.dualFlashPercent / 19));
         fd.append("photo2_keep_original_color", String(p2Clean));
         fd.append("photo2_smooth_tilt", String(p2Tilt));
         fd.append("vignette_enabled", String(vignetteOn));
         fd.append("transition_style", transitionStyle);
+        fd.append("photo1_motion_strength", p1Motion);
         fd.append("quality", quality);
         fd.append("color_filter", pcFilter);
         fd.append("color_intensity", String(intensity));
@@ -1682,6 +1747,34 @@
       $("dual-transition-style").addEventListener("change", () => {
         savePcSettings();
         renderDualPreviewFrame();
+      });
+    }
+    if ($("dual-p1-motion")) {
+      $("dual-p1-motion").addEventListener("change", () => {
+        savePcSettings();
+        renderDualPreviewFrame();
+      });
+    }
+    if ($("dual-ai-enabled")) {
+      $("dual-ai-enabled").addEventListener("change", () => {
+        savePcSettings();
+        if (!$("dual-ai-enabled").checked) {
+          if (appState.dualFullAnalysis) appState.dualFullAnalysis.aiDirection = null;
+          if ($("dual-ai-status")) $("dual-ai-status").textContent = "Offline Quantized Grid";
+          recomputeDualBeats();
+        } else if ($("dual-ai-key")?.value?.trim() && appState.musicAudioBuffer) {
+          void runAiMusicDirectorScan(false);
+        }
+      });
+    }
+    if ($("dual-ai-key")) {
+      $("dual-ai-key").addEventListener("input", savePcSettings);
+    }
+    if ($("btn-dual-ai-scan")) {
+      $("btn-dual-ai-scan").addEventListener("click", () => {
+        if ($("dual-ai-enabled")) $("dual-ai-enabled").checked = true;
+        savePcSettings();
+        void runAiMusicDirectorScan(false);
       });
     }
     if ($("dual-kf-canvas")) {

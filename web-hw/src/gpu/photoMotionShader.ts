@@ -111,13 +111,15 @@ vec3 sampleSplit(sampler2D tex, vec2 uv, vec2 splitVec) {
 }
 
 vec3 sample20TapRadialSpiralBlur(sampler2D tex, vec2 baseUv, vec2 radDir, float distC, float bAmt, float splitAmt) {
-  vec2 splitVec = radDir * (0.35 + 0.65 * clamp(distC * 2.0, 0.0, 1.4)) * clamp(splitAmt, 0.0, 0.025);
+  float cleanSplit = clamp(splitAmt, 0.0, 0.008);
+  vec2 baseSplitVec = radDir * (0.30 + 0.70 * clamp(distC * 1.9, 0.0, 1.3)) * cleanSplit;
   if (bAmt <= 0.00025) {
-    return sampleSplit(tex, baseUv, splitVec);
+    return sampleSplit(tex, baseUv, baseSplitVec);
   }
 
-  float radAmp = bAmt * (0.45 + 1.25 * clamp(distC * 1.8, 0.0, 1.2));
-  float spiralAmp = bAmt * 0.75;
+  // 75% Golden-Angle Disc Gaussian + 25% Radial Zoom for creamy bokeh blur with zero streaks
+  float radAmp = bAmt * (0.40 + 0.85 * clamp(distC * 1.6, 0.0, 1.1));
+  float spiralAmp = bAmt * 0.92;
   vec3 acc = vec3(0.0);
   float wSum = 0.0;
   for (int i = 0; i < 20; i++) {
@@ -126,9 +128,11 @@ vec3 sample20TapRadialSpiralBlur(sampler2D tex, vec2 baseUv, vec2 radDir, float 
     float ang = float(i) * 2.39996323; // golden angle
     vec2 spiralOff = vec2(cos(ang), sin(ang)) * (r * spiralAmp);
     vec2 radialOff = radDir * ((r - 0.30) * radAmp);
-    vec2 offset = radialOff * 0.60 + spiralOff * 0.40;
+    vec2 offset = radialOff * 0.25 + spiralOff * 0.75;
     float w = exp(-2.2 * fi);
-    acc += sampleSplit(tex, baseUv + offset, splitVec) * w;
+    // Soft radial chromatic dispersion inside blur taps -> zero RGB stairstep fringes
+    vec2 tapSplit = baseSplitVec * (0.45 + 0.55 * r);
+    acc += sampleSplit(tex, baseUv + offset, tapSplit) * w;
     wSum += w;
   }
   return acc / max(wSum, 1e-5);
@@ -179,9 +183,25 @@ void main() {
     col *= (1.0 - 0.36 * vignetteMask);
   }
 
-  // MANDATORY FINAL PASS: Combine beat overlay & Double-Flash dark dip, then clip fade
-  float effectiveDark = clamp(max(u_blackFlash, u_darkDip), 0.0, 0.85);
-  col *= (1.0 - effectiveDark);
+  // Optical Exposure Dip (keeps highlights crisp & airy, deepens midtones cleanly -> zero muddy gray)
+  float ev = clamp(u_blackFlash, 0.0, 0.85);
+  if (ev > 0.0005) {
+    vec3 exposed = col * (1.0 - ev * 0.62);
+    exposed = pow(max(exposed, vec3(0.0001)), vec3(1.0 + ev * 0.55));
+    col = mix(col, exposed, 0.92);
+  }
+
+  // Opening Double-Flash sharp blink darkDip
+  float dip = clamp(u_darkDip, 0.0, 0.85);
+  if (dip > 0.0005) {
+    col *= (1.0 - dip);
+  }
+
+  // Animated Micro Film Grain (0.018 midtone-weighted) across BOTH Photo 1 & Photo 2
+  float lumG = dot(col, vec3(0.2126, 0.7152, 0.0722));
+  float grainNoise = hash21(v_uv * u_resolution + vec2(fract(u_time * 13.37) * 521.0, fract(u_time * 7.91) * 389.0)) - 0.5;
+  col += grainNoise * 0.018 * (0.35 + 2.6 * lumG * (1.0 - lumG));
+
   col *= clamp(u_fade, 0.0, 1.0);
 
   fragColor = vec4(clamp(col, 0.0, 1.0), 1.0);

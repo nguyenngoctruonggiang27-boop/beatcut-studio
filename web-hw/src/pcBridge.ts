@@ -5,10 +5,12 @@ import {
   decodeAudioFromFile,
   mixStereoAudioPCM,
 } from "./engine/audioEngine";
+import { analyzeMusicWithGemini } from "./engine/aiMusicDirector";
 import {
   analyzeBeatsAndDrop,
   analyzeFullTrackForDualPhoto,
   buildBpmBeatGrid,
+  buildQuantizedKickGrid,
   buildTimelineSegments,
   computeCutTimestamps,
   detectPureKickTimes,
@@ -37,6 +39,7 @@ import type {
   DualPhotoQuality,
   ExportProgress,
   ExportResult,
+  Photo1MotionStrength,
   PhotoTransform,
   PulseStrength,
   TransitionStyle,
@@ -71,6 +74,7 @@ export interface PcDualExportRequest {
   photo2SmoothTilt?: boolean;
   vignetteEnabled?: boolean;
   transitionStyle?: TransitionStyle;
+  photo1MotionStrength?: Photo1MotionStrength;
   quality: DualPhotoQuality;
   colorFilter: ColorFilterId;
   colorIntensity: number;
@@ -210,6 +214,7 @@ async function exportDualPhotoWebCodecs(opts: PcDualExportRequest): Promise<Expo
     photo2SmoothTilt: opts.photo2SmoothTilt ?? true,
     vignetteEnabled: opts.vignetteEnabled ?? true,
     transitionStyle: opts.transitionStyle ?? "double_flash",
+    photo1MotionStrength: opts.photo1MotionStrength ?? "medium",
   });
 
   let encError: Error | null = null;
@@ -314,9 +319,11 @@ export {
   PhotoMotionRenderer,
   analyzeBeatsAndDrop,
   analyzeFullTrackForDualPhoto,
+  analyzeMusicWithGemini,
   audioBufferToMono,
   buildBpmBeatGrid,
   buildDualPhotoTimeline,
+  buildQuantizedKickGrid,
   buildTimelineSegments,
   computeCutTimestamps,
   decodeAudioFromFile,

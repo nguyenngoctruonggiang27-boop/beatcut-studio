@@ -1,4 +1,5 @@
 import type {
+  AiMusicDirection,
   BeatChoreography,
   BeatDensity,
   BpmBeatGridResult,
@@ -68,17 +69,21 @@ function percentileSorted(sorted: Float32Array, q: number): number {
   return sorted[idx];
 }
 
-/**
- * Detect PURE kick-drum transients ONLY (zero synthetic grid fill, zero vocal/clap/hi-hat false positives):
- * - 4th-order narrowband kick filter (38Hz-110Hz) vs mid vocal/snare band (300Hz-3500Hz)
- * - 3 anti-false-positive gates: Global Kick Floor (>=0.28*p95 & >=-32dBFS), Sub-to-Mid Ratio, Local Mean+1.35*Std
- */
-export function detectPureKickTimes(
-  mono: Float32Array,
-  sampleRate: number,
-  minSpacingSec = 0.26
-): number[] {
-  if (mono.length < 512) return [];
+interface KickEnvelopeData {
+  effSr: number;
+  dur: number;
+  hopDt: number;
+  nFrames: number;
+  kickRms: Float32Array;
+  kickRms40: Float32Array;
+  midRms40: Float32Array;
+  kickFlux: Float32Array;
+  p95KickEnergy: number;
+  p95Flux: number;
+}
+
+function extractKickAndMidEnvelopes(mono: Float32Array, sampleRate: number): KickEnvelopeData | null {
+  if (mono.length < 512) return null;
   const sr = Math.max(8000, sampleRate);
   const decim = Math.max(1, Math.floor(sr / 16000));
   let workMono: Float32Array;
@@ -102,7 +107,7 @@ export function detectPureKickTimes(
   }
 
   const dur = workMono.length / effSr;
-  if (dur < 0.2) return [];
+  if (dur < 0.2) return null;
 
   // Narrowband 4th-order Butterworth cascade for sub-kick punch (38-110Hz)
   const hpKick = biquadFilter(workMono, effSr, "highpass", 38);
@@ -152,10 +157,25 @@ export function detectPureKickTimes(
     kickFlux[f] = Math.max(0, kickRms[f] - prev);
   }
 
-  const sortedKick = Float32Array.from(kickRms).sort();
-  const sortedFlux = Float32Array.from(kickFlux).sort();
-  const p95KickEnergy = percentileSorted(sortedKick, 0.95);
-  const p95Flux = percentileSorted(sortedFlux, 0.95);
+  const p95KickEnergy = percentileSorted(Float32Array.from(kickRms).sort(), 0.95);
+  const p95Flux = percentileSorted(Float32Array.from(kickFlux).sort(), 0.95);
+
+  return { effSr, dur, hopDt, nFrames, kickRms, kickRms40, midRms40, kickFlux, p95KickEnergy, p95Flux };
+}
+
+/**
+ * Detect PURE kick-drum transients ONLY (zero synthetic grid fill, zero vocal/clap/hi-hat false positives):
+ * - 4th-order narrowband kick filter (38Hz-110Hz) vs mid vocal/snare band (300Hz-3500Hz)
+ * - 3 anti-false-positive gates: Global Kick Floor (>=0.28*p95 & >=-32dBFS), Sub-to-Mid Ratio, Local Mean+1.35*Std
+ */
+export function detectPureKickTimes(
+  mono: Float32Array,
+  sampleRate: number,
+  minSpacingSec = 0.26
+): number[] {
+  const env = extractKickAndMidEnvelopes(mono, sampleRate);
+  if (!env) return [];
+  const { dur, hopDt, nFrames, kickRms, kickRms40, midRms40, kickFlux, p95KickEnergy, p95Flux } = env;
 
   // Gate 1 silence check (-32 dBFS ~ 0.0251)
   if (p95KickEnergy < 0.025 || p95Flux <= 1e-6) return [];
@@ -210,6 +230,172 @@ export function detectPureKickTimes(
   }
 
   return kicks;
+}
+
+export interface QuantizedKickGridOptions {
+  dropTime: number;
+  clipDurationSec: number;
+  beatDensity?: BeatDensity;
+  drumActiveRanges?: [number, number][];
+  overrideBpm?: number;
+  photo1Pace?: "slow" | "medium";
+}
+
+/**
+ * Quantized 4/4 Kick Grid locked to dropTime (`grid[k] = dropTime + k * step`):
+ * - Autocorrelation on 38-110Hz post-drop Kick energy (anti-half-tempo fold 0.38..0.56s)
+ * - Musical Bar Gating (+-75ms real kick check) + 3-beat hysteresis bridge (fixes uneven missed beats)
+ * - Suppresses isolated blips in drumless intros/breakdowns (0 kicks there!)
+ * - Max +-18ms micro-snap to nearest true kick flux peak
+ * - Emits slow 2-beat motionGridTimes[] (~0.85-1.05s) for calm Photo 1 drift
+ */
+export function buildQuantizedKickGrid(
+  mono: Float32Array,
+  sampleRate: number,
+  opts: QuantizedKickGridOptions
+): { bpm: number; beatPeriodSec: number; kickTimes: number[]; motionGridTimes: number[] } {
+  const dur = Math.max(1.0, opts.clipDurationSec);
+  const cutT = Number(Math.max(0.4, Math.min(dur - 0.3, opts.dropTime)).toFixed(3));
+  const beatDensity = opts.beatDensity ?? "1x";
+  const env = extractKickAndMidEnvelopes(mono, sampleRate);
+
+  let basePeriod = 0.468;
+  if (opts.overrideBpm && opts.overrideBpm >= 65 && opts.overrideBpm <= 175) {
+    basePeriod = 60 / opts.overrideBpm;
+  } else if (env && env.p95Flux > 1e-6) {
+    const startIdx = Math.min(env.nFrames - 4, Math.max(0, Math.floor(cutT / env.hopDt)));
+    const useStart = env.nFrames - startIdx >= Math.round(2.5 / env.hopDt) ? startIdx : 0;
+    const minLag = Math.max(4, Math.round((60 / 175) / env.hopDt));
+    const maxLag = Math.min(env.nFrames - useStart - 4, Math.round((60 / 65) / env.hopDt));
+    let bestScore = -Infinity;
+    for (let lag = minLag; lag <= maxLag; lag++) {
+      let ac = 0;
+      let cnt = 0;
+      for (let f = useStart; f + lag < env.nFrames; f++) {
+        ac += env.kickFlux[f] * env.kickFlux[f + lag];
+        cnt++;
+      }
+      const candP = lag * env.hopDt;
+      const candBpm = 60 / candP;
+      const prior = 0.80 + 0.20 * Math.exp(-0.5 * Math.pow((candBpm - 128) / 36, 2));
+      const sc = (cnt > 0 ? ac / cnt : 0) * prior;
+      if (sc > bestScore) {
+        bestScore = sc;
+        basePeriod = candP;
+      }
+    }
+  }
+
+  while (basePeriod > 0.62) basePeriod *= 0.5;
+  while (basePeriod < 0.38) basePeriod *= 2.0;
+  basePeriod = Math.max(0.38, Math.min(0.56, basePeriod));
+  const bpm = Math.round(60 / basePeriod);
+
+  const step =
+    beatDensity === "2x"
+      ? Math.max(0.20, basePeriod * 0.5)
+      : beatDensity === "0.5x"
+        ? Math.min(1.10, basePeriod * 2.0)
+        : basePeriod;
+
+  // Photo 1 gentle 2-beat motion grid (~0.85s..1.05s per move, 1.5-beat when medium)
+  const rawMotionStep = opts.photo1Pace === "medium" ? basePeriod * 1.5 : basePeriod * 2.0;
+  const motionStep = Math.max(0.75, Math.min(1.08, rawMotionStep));
+  const mRev: number[] = [];
+  let cursor = cutT - motionStep;
+  while (cursor >= 0.42) {
+    mRev.push(Number(cursor.toFixed(3)));
+    cursor -= motionStep;
+  }
+  const motionGridTimes = [0, ...mRev.reverse(), cutT];
+
+  if (!env || env.p95KickEnergy < 0.025 || env.p95Flux <= 1e-6) {
+    return { bpm, beatPeriodSec: Number(step.toFixed(4)), kickTimes: [], motionGridTimes };
+  }
+
+  const { hopDt, nFrames, kickRms, kickRms40, midRms40, kickFlux, p95KickEnergy, p95Flux } = env;
+  const globalFloor = Math.max(0.025, 0.28 * p95KickEnergy);
+
+  const kStart = Math.ceil((0.05 - cutT) / step);
+  const kEnd = Math.floor((dur - 0.05 - cutT) / step);
+  const rawGrid: number[] = [];
+  for (let k = kStart; k <= kEnd; k++) {
+    const gt = cutT + k * step;
+    if (gt >= 0.05 && gt <= dur - 0.05) rawGrid.push(gt);
+  }
+  if (rawGrid.length === 0) {
+    return { bpm, beatPeriodSec: Number(step.toFixed(4)), kickTimes: [], motionGridTimes };
+  }
+
+  const ranges = opts.drumActiveRanges && opts.drumActiveRanges.length > 0 ? opts.drumActiveRanges : null;
+  const isInAiRange = (t: number): boolean => {
+    if (!ranges) return true;
+    return ranges.some(([a, b]) => t >= a - 0.08 && t <= b + 0.08);
+  };
+
+  // Evaluate raw kick presence within +-75ms around each quantized grid beat
+  const rawHasKick = rawGrid.map((gt) => {
+    if (!isInAiRange(gt)) return false;
+    const f0 = Math.max(2, Math.floor((gt - 0.075) / hopDt));
+    const f1 = Math.min(nFrames - 1, Math.ceil((gt + 0.075) / hopDt));
+    for (let f = f0; f <= f1; f++) {
+      const basePre = f >= 3 ? Math.min(kickRms[f - 1], kickRms[f - 2], kickRms[f - 3]) : 0;
+      if (
+        kickRms[f] >= globalFloor &&
+        kickRms40[f] >= 0.25 * midRms40[f] &&
+        kickFlux[f] >= 0.06 * p95Flux &&
+        kickRms[f] - basePre >= 0.12 * kickRms[f]
+      ) {
+        return true;
+      }
+    }
+    return false;
+  });
+
+  // Pass 1: Bridge isolated 1-beat missing/weak hit inside active 4/4 kick runs
+  const bridged = rawHasKick.map((has, i) => {
+    if (has) return true;
+    if (!isInAiRange(rawGrid[i])) return false;
+    return i > 0 && i < rawHasKick.length - 1 && rawHasKick[i - 1] && rawHasKick[i + 1];
+  });
+
+  // Pass 2: Suppress isolated single false blips in drumless intros/breakdowns
+  const gated = bridged.map((has, i) => {
+    if (!has) return false;
+    const nearDrop = Math.abs(rawGrid[i] - cutT) < 0.03;
+    const hasLeft = i > 0 && bridged[i - 1];
+    const hasRight = i < bridged.length - 1 && bridged[i + 1];
+    return hasLeft || hasRight || nearDrop;
+  });
+
+  // Micro-snap +-18ms max to strongest kickFlux peak (keeps strict 4/4 timing)
+  const maxSnapSec = 0.018;
+  const kickTimes: number[] = [];
+  for (let i = 0; i < rawGrid.length; i++) {
+    if (!gated[i]) continue;
+    const gt = rawGrid[i];
+    const f0 = Math.max(2, Math.floor((gt - maxSnapSec) / hopDt));
+    const f1 = Math.min(nFrames - 1, Math.ceil((gt + maxSnapSec) / hopDt));
+    let bestT = gt;
+    let bestFlux = 0.06 * p95Flux;
+    for (let f = f0; f <= f1; f++) {
+      if (kickRms[f] >= globalFloor * 0.7 && kickFlux[f] > bestFlux) {
+        bestFlux = kickFlux[f];
+        bestT = f * hopDt;
+      }
+    }
+    const finalT = Number(Math.max(gt - maxSnapSec, Math.min(gt + maxSnapSec, bestT)).toFixed(3));
+    if (kickTimes.length === 0 || finalT - kickTimes[kickTimes.length - 1] >= 0.16) {
+      kickTimes.push(finalT);
+    }
+  }
+
+  return {
+    bpm,
+    beatPeriodSec: Number(step.toFixed(4)),
+    kickTimes,
+    motionGridTimes,
+  };
 }
 
 /**
@@ -597,11 +783,20 @@ export function buildBpmBeatGrid(
 export function sliceDualWindow(
   analysis: Pick<
     FullTrackDualAnalysis,
-    "trackDurationSec" | "clipDurationSec" | "allBeatTimes" | "dropCandidates" | "bassFluxEnv" | "onsetEnv" | "envFrameDt"
+    | "trackDurationSec"
+    | "clipDurationSec"
+    | "allBeatTimes"
+    | "dropCandidates"
+    | "bassFluxEnv"
+    | "onsetEnv"
+    | "envFrameDt"
+    | "workMono"
+    | "workSampleRate"
   > & { allKickTimes?: number[] },
   musicStartOffset: number,
   preferredGlobalDrop?: number,
-  beatDensity: BeatDensity = "1x"
+  beatDensity: BeatDensity = "1x",
+  aiDir?: AiMusicDirection | null
 ): {
   musicStartOffset: number;
   dropTime: number;
@@ -663,19 +858,44 @@ export function sliceDualWindow(
     beatDensity
   );
 
-  // Pure kicks sliced directly from audio inside [offset, offset + clipDur] — NEVER fill synthetic grid beats
-  const sourceKicks = analysis.allKickTimes ?? [];
-  const kickTimes = sourceKicks
-    .filter((k) => k >= offset + 0.05 && k <= winEnd - 0.05)
-    .map((k) => Number((k - offset).toFixed(3)));
+  let bpm = grid.bpm;
+  let motionGridTimes = grid.photo1KeyTimes;
+  let kickTimes: number[];
+
+  if (analysis.workMono && analysis.workSampleRate) {
+    const sr = analysis.workSampleRate;
+    const i0 = Math.max(0, Math.floor(offset * sr));
+    const i1 = Math.min(analysis.workMono.length, Math.ceil(winEnd * sr));
+    const slicePcm = analysis.workMono.subarray(i0, Math.max(i0 + 512, i1));
+    const shiftedRanges = aiDir?.drumActiveRanges
+      ?.map(([a, b]) => [a - offset, b - offset] as [number, number])
+      .filter(([a, b]) => b > 0 && a < clipDur);
+    const q = buildQuantizedKickGrid(slicePcm, sr, {
+      dropTime,
+      clipDurationSec: clipDur,
+      beatDensity,
+      drumActiveRanges: shiftedRanges,
+      overrideBpm: aiDir?.bpm,
+      photo1Pace: aiDir?.photo1Pace ?? "slow",
+    });
+    bpm = q.bpm;
+    kickTimes = q.kickTimes;
+    motionGridTimes = q.motionGridTimes;
+  } else {
+    // Pure kicks sliced directly from audio inside [offset, offset + clipDur] — NEVER fill synthetic grid beats
+    const sourceKicks = analysis.allKickTimes ?? [];
+    kickTimes = sourceKicks
+      .filter((k) => k >= offset + 0.05 && k <= winEnd - 0.05)
+      .map((k) => Number((k - offset).toFixed(3)));
+  }
 
   return {
     musicStartOffset: offset,
     dropTime,
-    bpm: grid.bpm,
-    photo1KeyTimes: grid.photo1KeyTimes,
+    bpm,
+    photo1KeyTimes: motionGridTimes,
     photo2BeatTimes: grid.photo2BeatTimes,
-    motionGridTimes: grid.photo1KeyTimes,
+    motionGridTimes,
     kickTimes,
     beatTimes: grid.beatTimes,
   };
@@ -927,25 +1147,53 @@ export function analyzeFullTrackForDualPhoto(
   }
   rawPeaks.sort((a, b) => b.score - a.score);
 
-  // Deduplicate (>= 8.0s separation) and snap each globalDropTime to nearest true kick onset
+  const kickEnvData = extractKickAndMidEnvelopes(workMono, effSr);
+  const refineDropToPeakImpact = (rawT: number): number => {
+    if (!kickEnvData || kickEnvData.p95KickEnergy < 0.025) return Number(rawT.toFixed(3));
+    const { hopDt, nFrames: nk, kickRms, kickRms40, midRms40, kickFlux } = kickEnvData;
+    const fStart = Math.max(3, Math.floor((rawT - 0.10) / hopDt));
+    const fEnd = Math.min(nk - 2, Math.ceil((rawT + 0.65) / hopDt));
+    const postEnd = Math.min(nk - 1, Math.ceil((rawT + 1.40) / hopDt));
+    let maxPostRms = 1e-6;
+    let maxPostFlux = 1e-6;
+    for (let f = fStart; f <= postEnd; f++) {
+      if (kickRms[f] > maxPostRms) maxPostRms = kickRms[f];
+      if (kickFlux[f] > maxPostFlux) maxPostFlux = kickFlux[f];
+    }
+    for (let f = fStart; f <= fEnd; f++) {
+      const isPeak = kickFlux[f] >= kickFlux[f - 1] && kickFlux[f] >= kickFlux[f + 1];
+      if (
+        isPeak &&
+        kickRms[f] >= 0.65 * maxPostRms &&
+        kickFlux[f] >= 0.45 * maxPostFlux &&
+        kickRms40[f] >= 0.25 * midRms40[f]
+      ) {
+        return Number((f * hopDt).toFixed(3));
+      }
+    }
+    return Number(rawT.toFixed(3));
+  };
+
+  // Deduplicate (>= 8.0s separation) and refine each globalDropTime onto exact peak Kick impact (< 30ms error)
   const chosenGlobals: { globalDropTime: number; score: number }[] = [];
   for (const pk of rawPeaks) {
     const rawT = pk.idx * frameDt;
     if (chosenGlobals.some((c) => Math.abs(c.globalDropTime - rawT) < 8.0)) continue;
 
-    // Snap cleanly to the strongest bass onset within [-0.25s, +0.25s]
-    let snappedT = Number(rawT.toFixed(3));
-    let bestBeatMetric = -Infinity;
-    for (let bi = 0; bi < allBeatTimes.length; bi++) {
-      const bt = allBeatTimes[bi];
-      if (Math.abs(bt - rawT) <= 0.25) {
-        const bf = Math.min(nFrames - 1, Math.max(1, Math.round(bt / frameDt)));
-        const preLocal = winMean(prefBass, bf - Math.round(0.35 / frameDt), bf - 1);
-        const postLocal = winMean(prefBass, bf, bf + Math.round(0.35 / frameDt));
-        const bMetric = (postLocal - preLocal) * 1.5 + allBeatScores[bi] / maxFlux;
-        if (bMetric > bestBeatMetric) {
-          bestBeatMetric = bMetric;
-          snappedT = bt;
+    let snappedT = refineDropToPeakImpact(rawT);
+    if (Math.abs(snappedT - rawT) < 0.01) {
+      let bestBeatMetric = -Infinity;
+      for (let bi = 0; bi < allBeatTimes.length; bi++) {
+        const bt = allBeatTimes[bi];
+        if (Math.abs(bt - rawT) <= 0.25) {
+          const bf = Math.min(nFrames - 1, Math.max(1, Math.round(bt / frameDt)));
+          const preLocal = winMean(prefBass, bf - Math.round(0.35 / frameDt), bf - 1);
+          const postLocal = winMean(prefBass, bf, bf + Math.round(0.35 / frameDt));
+          const bMetric = (postLocal - preLocal) * 1.5 + allBeatScores[bi] / maxFlux;
+          if (bMetric > bestBeatMetric) {
+            bestBeatMetric = bMetric;
+            snappedT = bt;
+          }
         }
       }
     }
@@ -1009,6 +1257,8 @@ export function analyzeFullTrackForDualPhoto(
       bassFluxEnv: bassFlux,
       onsetEnv,
       envFrameDt: frameDt,
+      workMono,
+      workSampleRate: effSr,
     },
     topCand.musicStartOffset,
     topCand.globalDropTime
@@ -1033,6 +1283,8 @@ export function analyzeFullTrackForDualPhoto(
     onsetEnv,
     envFrameDt: frameDt,
     beatDensity: "1x",
+    workMono,
+    workSampleRate: effSr,
   };
 }
 

@@ -9,9 +9,11 @@ import {
   validateKeepSegments,
 } from "../engine/bannerDetector";
 import { buildAacAudioSpecificConfig, stripAdtsHeaderIfPresent } from "../engine/aacUtils";
+import { encodeMonoWavBase64 } from "../engine/aiMusicDirector";
 import {
   analyzeBeatsAndDrop,
   analyzeFullTrackForDualPhoto,
+  buildQuantizedKickGrid,
   buildTimelineSegments,
   computeCutTimestamps,
   detectPureKickTimes,
@@ -395,27 +397,31 @@ describe("BeatCut Hardware Edition Core Engine", () => {
     expect(stIntro0.applyPhoto1Filter).toBe(true);
     expect(stIntro0.vignetteEnabled).toBe(true);
     expect(stIntro0.fadeAlpha).toBe(0);
-    expect(stIntro0.blurAmount).toBeCloseTo(0.012, 3);
-    const stIntroDone = evaluateDualPhotoFrame(tlMed, 0.33);
+    expect(stIntro0.blurAmount).toBeCloseTo(0.018, 3);
+    const stIntroMid = evaluateDualPhotoFrame(tlMed, 0.33);
+    expect(stIntroMid.fadeAlpha).toBeGreaterThan(0.75);
+    expect(stIntroMid.fadeAlpha).toBeLessThan(1.0);
+    const stIntroDone = evaluateDualPhotoFrame(tlMed, 0.65);
     expect(stIntroDone.fadeAlpha).toBe(1);
     expect(stIntroDone.blurAmount).toBeCloseTo(0, 4);
 
-    // 1) Photo 1 Ease-Out CapCut curve + (+) pattern + Full-Interval Black Overlay Fade-Out (default 24%)
+    // 1) Calm Photo 1 Bezier Ease-Out + subtle (+) drift (0.011 / 0.0095) + Optical Exposure Dip (default 19%)
     const stP1U25 = evaluateDualPhotoFrame(tlMed, 0.45 + 0.25 * 0.45);
-    const movedRatio = Math.abs((stP1U25.offsetX - (-0.032)) / 0.032);
-    expect(movedRatio).toBeGreaterThan(0.45); // Ease-Out moves fast at start (>45% by u=0.25)
+    const movedRatio = Math.abs((stP1U25.offsetX - (-0.011)) / 0.011);
+    expect(movedRatio).toBeGreaterThan(0.45);
 
-    expect(evaluateDualPhotoFrame(tlMed, 0.45).offsetX).toBeCloseTo(-0.032, 4);
-    expect(evaluateDualPhotoFrame(tlMed, 0.45 + 0.01 * 0.45).blackFlashAlpha).toBeGreaterThanOrEqual(0.22);
-    expect(evaluateDualPhotoFrame(tlMed, 0.45 + 0.01 * 0.45).blackFlashAlpha).toBeLessThanOrEqual(0.25);
-    expect(evaluateDualPhotoFrame(tlMed, 0.45 + 0.50 * 0.45).blackFlashAlpha).toBeGreaterThan(0.08);
-    expect(evaluateDualPhotoFrame(tlMed, 0.45 + 0.99 * 0.45).blackFlashAlpha).toBeLessThan(0.01);
+    expect(evaluateDualPhotoFrame(tlMed, 0.45).offsetX).toBeCloseTo(-0.011, 4);
+    expect(evaluateDualPhotoFrame(tlMed, 0.46).blackFlashAlpha).toBe(0); // intro fade-in (<0.55s) suppressed
+    expect(evaluateDualPhotoFrame(tlMed, 0.90 + 0.01 * 0.45).blackFlashAlpha).toBeGreaterThanOrEqual(0.175);
+    expect(evaluateDualPhotoFrame(tlMed, 0.90 + 0.01 * 0.45).blackFlashAlpha).toBeLessThanOrEqual(0.195);
+    expect(evaluateDualPhotoFrame(tlMed, 0.90 + 0.50 * 0.45).blackFlashAlpha).toBeGreaterThan(0.05);
+    expect(evaluateDualPhotoFrame(tlMed, 0.90 + 0.99 * 0.45).blackFlashAlpha).toBeLessThan(0.01);
     expect(evaluateDualPhotoFrame(tlMed, 0.90).offsetX).toBeCloseTo(0, 4);
-    expect(evaluateDualPhotoFrame(tlMed, 1.35).offsetX).toBeCloseTo(0.032, 4);
-    expect(evaluateDualPhotoFrame(tlMed, 2.25).offsetY).toBeCloseTo(0.028, 4);
-    expect(evaluateDualPhotoFrame(tlMed, 3.15).offsetY).toBeCloseTo(-0.028, 4);
+    expect(evaluateDualPhotoFrame(tlMed, 1.35).offsetX).toBeCloseTo(0.011, 4);
+    expect(evaluateDualPhotoFrame(tlMed, 2.25).offsetY).toBeCloseTo(0.0095, 4);
+    expect(evaluateDualPhotoFrame(tlMed, 3.15).offsetY).toBeCloseTo(-0.0095, 4);
     expect(evaluateDualPhotoFrame(tlMed, 3.60 - 0.18).darkDip).toBeGreaterThanOrEqual(0.45);
-    expect(evaluateDualPhotoFrame(tlMed, 3.55).rgbSplit).toBeGreaterThan(0.002);
+    expect(evaluateDualPhotoFrame(tlMed, 3.55).rgbSplit).toBeGreaterThan(0.0008);
     expect(evaluateDualPhotoFrame(tlMed, 3.59).bloomGain).toBeGreaterThan(0.14);
 
     // 2) Drop transition & Photo 2 unfiltered color switch + Global Vignette stays active on BOTH photos
@@ -426,7 +432,8 @@ describe("BeatCut Hardware Edition Core Engine", () => {
     expect(evaluateDualPhotoFrame(tlFilteredP2, 3.60).applyPhoto1Filter).toBe(true);
     expect(evaluateDualPhotoFrame(tlFilteredP2, 3.60).vignetteEnabled).toBe(false);
     expect(stCut.blurAmount).toBeGreaterThanOrEqual(0.02);
-    expect(stCut.rgbSplit).toBeGreaterThanOrEqual(0.005);
+    expect(stCut.rgbSplit).toBeGreaterThanOrEqual(0.003);
+    expect(stCut.rgbSplit).toBeLessThanOrEqual(0.0045);
     expect(stCut.visualZoom).toBeCloseTo(1.10, 3);
     expect((stCut.rotationRad * 180) / Math.PI).toBeCloseTo(2.0, 1);
     const stSettled = evaluateDualPhotoFrame(tlMed, 4.00);
@@ -460,12 +467,12 @@ describe("BeatCut Hardware Edition Core Engine", () => {
     expect(stMidL.offsetY).toBeLessThan(stMidM.offsetY);
     expect(stMidM.offsetY).toBeLessThan(stMidS.offsetY);
 
-    // 5) Photo 2 Full-Interval Black Overlay Fade-Out (~24% start, >8% mid, ~0% end), 0 when flashIntensity=0
+    // 5) Photo 2 Full-Interval Optical Exposure Dip (default 19% start, >5% mid, ~0% end), 0 when flashIntensity=0
     const b0 = p2Manual[2];
     const bSpan = p2Manual[3] - p2Manual[2];
-    expect(evaluateDualPhotoFrame(tlMed, b0 + 0.01 * bSpan).blackFlashAlpha).toBeGreaterThanOrEqual(0.22);
-    expect(evaluateDualPhotoFrame(tlMed, b0 + 0.01 * bSpan).blackFlashAlpha).toBeLessThanOrEqual(0.25);
-    expect(evaluateDualPhotoFrame(tlMed, b0 + 0.50 * bSpan).blackFlashAlpha).toBeGreaterThan(0.08);
+    expect(evaluateDualPhotoFrame(tlMed, b0 + 0.01 * bSpan).blackFlashAlpha).toBeGreaterThanOrEqual(0.175);
+    expect(evaluateDualPhotoFrame(tlMed, b0 + 0.01 * bSpan).blackFlashAlpha).toBeLessThanOrEqual(0.195);
+    expect(evaluateDualPhotoFrame(tlMed, b0 + 0.50 * bSpan).blackFlashAlpha).toBeGreaterThan(0.05);
     expect(evaluateDualPhotoFrame(tlMed, b0 + 0.99 * bSpan).blackFlashAlpha).toBeLessThan(0.01);
     expect(evaluateDualPhotoFrame(tlNoFlash, b0).blackFlashAlpha).toBe(0);
 
@@ -522,9 +529,10 @@ describe("BeatCut Hardware Edition Core Engine", () => {
     expect(init.colorFilter).toBe(DEFAULT_USER_SETTINGS.colorFilter);
     expect(init.dualColorFilter).toBe("film_vintage_sharp");
     expect(init.dualPulseStrength).toBe("medium");
-    expect(init.dualFlashPercent).toBe(24);
+    expect(init.dualFlashPercent).toBe(19);
     expect(init.dualVignetteEnabled).toBe(true);
     expect(init.dualTransitionStyle).toBe("double_flash");
+    expect(init.dualPhoto1Motion).toBe("medium");
 
     const updated = saveUserSettings(
       { colorFilter: "ig_mist_pink", impactMode: "zoom_punch", colorIntensity: 120, dualPulseStrength: "strong" },
@@ -537,7 +545,7 @@ describe("BeatCut Hardware Edition Core Engine", () => {
     expect(loadUserSettings(fakeStore).dualPulseStrength).toBe("strong");
     expect(init.dualMusicStartMode).toBe("auto_drop");
 
-    // Legacy pre-v3 storage (dualFlashPercent: 15 without dualVignetteEnabled) migrates cleanly to 24
+    // Legacy storage (dualFlashPercent: 15 without dualVignetteEnabled) migrates cleanly to 19
     const legacyMap = new Map<string, string>([
       [
         "beatcut_hw_settings_v1",
@@ -545,9 +553,18 @@ describe("BeatCut Hardware Edition Core Engine", () => {
       ],
     ]);
     const migrated = loadUserSettings({ getItem: (k) => legacyMap.get(k) ?? null });
-    expect(migrated.dualFlashPercent).toBe(24);
+    expect(migrated.dualFlashPercent).toBe(19);
     expect(migrated.dualVignetteEnabled).toBe(true);
     expect(migrated.colorFilter).toBe("ig_mist_pink");
+
+    // Explicit v3 storage (with dualVignetteEnabled set, and v3 default 24 without photo1MotionStrength) migrates 24 -> 19 while explicit 15% is preserved
+    const v3DefaultMap = new Map<string, string>([
+      [
+        "beatcut_hw_settings_v1",
+        JSON.stringify({ dualFlashPercent: 24, dualVignetteEnabled: true }),
+      ],
+    ]);
+    expect(loadUserSettings({ getItem: (k) => v3DefaultMap.get(k) ?? null }).dualFlashPercent).toBe(19);
 
     // Explicit v3 storage (with dualVignetteEnabled set) preserves 15% if user chose it
     const v3Map = new Map<string, string>([
@@ -648,11 +665,12 @@ describe("BeatCut Hardware Edition Core Engine", () => {
     expect(stDip.darkDip).toBeGreaterThanOrEqual(0.45);
     expect(stDip.photoMix).toBe(0);
 
-    // 2) Peak 1 at dt = 0.00s (mid dissolve, strong blur + bloom + rgbSplit)
+    // 2) Peak 1 at dt = 0.00s (mid dissolve, strong blur + bloom + subtle <= 0.0042 rgbSplit)
     const stPeak1 = evaluateDoubleFlashTransition(dropT, dropT, "double_flash");
     expect(stPeak1.blurAmount).toBeGreaterThanOrEqual(0.025);
     expect(stPeak1.bloomGain).toBeGreaterThanOrEqual(0.25);
-    expect(stPeak1.rgbSplit).toBeGreaterThanOrEqual(0.008);
+    expect(stPeak1.rgbSplit).toBeGreaterThanOrEqual(0.003);
+    expect(stPeak1.rgbSplit).toBeLessThanOrEqual(0.0045);
     expect(stPeak1.photoMix).toBeCloseTo(0.5, 2);
 
     // 3) Focus Lock 1 valley at dt = +0.11s
@@ -756,7 +774,7 @@ describe("BeatCut Hardware Edition Core Engine", () => {
     for (let t = 0.5; t <= 3.0; t += 0.25) {
       expect(evaluateDualPhotoFrame(tl, t).blackFlashAlpha).toBe(0);
     }
-    expect(evaluateDualPhotoFrame(tl, 0.5).offsetX).toBeCloseTo(-0.032, 3);
+    expect(evaluateDualPhotoFrame(tl, 0.5).offsetX).toBeCloseTo(-0.011, 3);
 
     // Drumless breakdown 8.6..9.8s MUST have zero blackFlashAlpha and zero Y-lift
     for (let t = 8.6; t <= 9.8; t += 0.2) {
@@ -776,5 +794,101 @@ describe("BeatCut Hardware Edition Core Engine", () => {
     expect(pHalf.visualZoom).toBeCloseTo(1.05, 3);
     expect((pEnd.rotationRad * 180) / Math.PI).toBeCloseTo(-2.0, 2);
     expect(pEnd.visualZoom).toBeCloseTo(1.00, 3);
+  });
+
+  it("buildQuantizedKickGrid locks regular 4/4 pulse (std < 25ms), bridges 1 weak kick, and suppresses drumless sections", () => {
+    const sr = 16000;
+    const dur = 12.0;
+    const pcm = new Float32Array(sr * dur);
+
+    // 0.0 - 3.5s: vocal + clap intro (NO kicks)
+    for (let i = 0; i < Math.floor(3.5 * sr); i++) {
+      const t = i / sr;
+      pcm[i] = 0.20 * Math.sin(2 * Math.PI * 540 * t);
+    }
+    for (let sec = 0.5; sec < 3.4; sec += 0.5) {
+      const i0 = Math.floor(sec * sr);
+      for (let k = 0; k < Math.floor(0.05 * sr); k++) {
+        pcm[i0 + k] += 0.60 * Math.sin((2 * Math.PI * 1900 * k) / sr) * Math.exp(-k / 160);
+      }
+    }
+
+    // 3.5 - 8.0s: 120 BPM kicks every 0.50s EXCEPT 5.5s muted (tests 4/4 gap bridging!)
+    const hits = [3.5, 4.0, 4.5, 5.0, /* 5.5 muted */ 6.0, 6.5, 7.0, 7.5];
+    for (const sec of hits) {
+      const i0 = Math.floor(sec * sr);
+      for (let k = 0; k < Math.floor(0.18 * sr) && i0 + k < pcm.length; k++) {
+        pcm[i0 + k] += 0.90 * Math.sin((2 * Math.PI * 58 * k) / sr) * Math.exp(-k / 1400);
+      }
+    }
+
+    // 8.0 - 10.0s: drumless vocal breakdown
+    for (let i = Math.floor(8.0 * sr); i < Math.floor(10.0 * sr); i++) {
+      pcm[i] += 0.25 * Math.sin((2 * Math.PI * 760 * i) / sr);
+    }
+
+    // 10.0 - 12.0s: kicks resume cleanly
+    for (const sec of [10.0, 10.5, 11.0, 11.5]) {
+      const i0 = Math.floor(sec * sr);
+      for (let k = 0; k < Math.floor(0.18 * sr) && i0 + k < pcm.length; k++) {
+        pcm[i0 + k] += 0.90 * Math.sin((2 * Math.PI * 58 * k) / sr) * Math.exp(-k / 1400);
+      }
+    }
+
+    const q = buildQuantizedKickGrid(pcm, sr, {
+      clipDurationSec: dur,
+      dropTime: 3.5,
+      beatDensity: "1x",
+    });
+
+    // Intro & breakdown strictly suppressed
+    expect(q.kickTimes.filter((k) => k >= 0.0 && k <= 3.25)).toEqual([]);
+    expect(q.kickTimes.filter((k) => k >= 8.25 && k <= 9.75)).toEqual([]);
+
+    // 5.5s missing beat MUST be bridged seamlessly in [3.5..7.5]
+    const firstRun = q.kickTimes.filter((k) => k >= 3.45 && k <= 7.55);
+    expect(firstRun.some((k) => Math.abs(k - 5.5) < 0.04)).toBe(true);
+    expect(firstRun.length).toBeGreaterThanOrEqual(8);
+
+    // Inter-kick intervals inside active 4/4 run must have std < 25ms
+    const ivs: number[] = [];
+    for (let i = 1; i < firstRun.length; i++) ivs.push(firstRun[i] - firstRun[i - 1]);
+    const meanIv = ivs.reduce((a, b) => a + b, 0) / ivs.length;
+    const stdIv = Math.sqrt(ivs.reduce((a, b) => a + (b - meanIv) ** 2, 0) / ivs.length);
+    expect(stdIv).toBeLessThan(0.025);
+
+    // Calm Photo 1 drift bounded <= 0.013 UV on medium
+    const tlCalm = buildDualPhotoTimeline({
+      durationSec: dur,
+      dropTime: 3.5,
+      beatTimes: [],
+      motionGridTimes: q.motionGridTimes,
+      kickTimes: q.kickTimes,
+      bpm: q.bpm,
+      photo1MotionStrength: "medium",
+    });
+    for (let t = 0; t < 3.5; t += 0.05) {
+      const st = evaluateDualPhotoFrame(tlCalm, t);
+      expect(Math.hypot(st.offsetX, st.offsetY)).toBeLessThanOrEqual(0.013);
+    }
+
+    // Test AI audio helper WAV base64 output starts with RIFF ("UklGR")
+    const wavB64 = encodeMonoWavBase64(pcm.subarray(0, sr * 2), sr, 2);
+    expect(wavB64.startsWith("UklGR")).toBe(true);
+
+    // Test full-track peak-impact Drop refinement lands near the real kick impact
+    const dropTrack = new Float32Array(sr * 16);
+    for (let i = 0; i < Math.floor(5.4 * sr); i++) {
+      dropTrack[i] = 0.08 * Math.sin((2 * Math.PI * 440 * i) / sr);
+    }
+    for (let sec = 5.4; sec < 15.8; sec += 0.5) {
+      const i0 = Math.floor(sec * sr);
+      for (let k = 0; k < Math.floor(0.18 * sr) && i0 + k < dropTrack.length; k++) {
+        dropTrack[i0 + k] += 0.92 * Math.sin((2 * Math.PI * 60 * k) / sr) * Math.exp(-k / 1400);
+      }
+    }
+    const fullRes = analyzeFullTrackForDualPhoto(dropTrack, sr, 15);
+    const absDrop = fullRes.musicStartOffset + fullRes.dropTime;
+    expect(Math.abs(absDrop - 5.4)).toBeLessThan(0.12);
   });
 });

@@ -22,6 +22,7 @@ from core.models import ColorFilterId
 DualQuality = Literal["1080p60", "720p30"]
 PulseStrength = Literal["light", "medium", "strong"]
 TransitionStyle = Literal["double_flash", "soft_blur", "none"]
+Photo1MotionStrength = Literal["subtle", "medium", "strong"]
 
 
 def _lerp(a: float, b: float, u: float) -> float:
@@ -47,6 +48,27 @@ def ease_out_capcut(u: float) -> float:
     """CapCut 'Ra chậm dần' (Ease-Out) curve: fast start at keyframe, smooth deceleration."""
     x = max(0.0, min(1.0, float(u)))
     return 1.0 - (1.0 - x) ** 2.4
+
+
+def ease_out_smooth_capcut(u: float) -> float:
+    """Calm organic Ease-Out Cubic Bezier (0.22, 0.88, 0.36, 1.0) matching natural editor keyframes."""
+    target = max(0.0, min(1.0, float(u)))
+    if target <= 0.0:
+        return 0.0
+    if target >= 1.0:
+        return 1.0
+    p1x, p1y, p2x, p2y = 0.22, 0.88, 0.36, 1.0
+    t = target
+    for _ in range(5):
+        inv = 1.0 - t
+        bx = 3.0 * inv * inv * t * p1x + 3.0 * inv * t * t * p2x + t * t * t
+        dbx = 3.0 * inv * inv * p1x + 6.0 * inv * t * (p2x - p1x) + 3.0 * t * t * (1.0 - p2x)
+        if abs(dbx) < 1e-5:
+            break
+        t = max(0.0, min(1.0, t - (bx - target) / dbx))
+    inv = 1.0 - t
+    by = 3.0 * inv * inv * t * p1y + 3.0 * inv * t * t * p2y + t * t * t
+    return max(0.0, min(1.0, by))
 
 
 def _biquad_filter(x: np.ndarray, sr: int, kind: Literal["lowpass", "highpass"], cutoff: float) -> np.ndarray:
@@ -255,13 +277,13 @@ def _cubic_bezier_snap(x: float) -> float:
 
 _PHOTO1_PLUS_PATTERN: tuple[tuple[float, float], ...] = (
     (0.0, 0.0),
-    (-0.032, 0.0),
+    (-0.011, 0.0),
     (0.0, 0.0),
-    (0.032, 0.0),
+    (0.011, 0.0),
     (0.0, 0.0),
-    (0.0, 0.028),
+    (0.0, 0.0095),
     (0.0, 0.0),
-    (0.0, -0.028),
+    (0.0, -0.0095),
 )
 
 
@@ -386,11 +408,19 @@ def pick_music_keyframes(
         p1_rev.append(chosen)
         nxt = chosen
     p1_keys = [0.0, *reversed(p1_rev), cut_t]
-    beats = [*[t for t in p1_keys if 0.33 < t < cut_t - 0.05], *p2_beats]
+    motion_step = max(0.75, min(1.08, step * 2.0))
+    m_rev: list[float] = []
+    cur_m = cut_t - motion_step
+    while cur_m >= 0.42:
+        m_rev.append(round(cur_m, 3))
+        cur_m -= motion_step
+    motion_grid = [0.0, *reversed(m_rev), cut_t]
+    beats = [*[t for t in p1_keys if 0.55 <= t < cut_t - 0.05], *p2_beats]
     return {
         "bpm": bpm,
         "beatPeriodSec": round(step, 4),
         "photo1KeyTimes": p1_keys,
+        "motionGridTimes": motion_grid,
         "photo2BeatTimes": p2_beats,
         "beatTimes": beats,
     }
@@ -425,17 +455,27 @@ def build_dual_photo_timeline(
     transition_style: TransitionStyle = "double_flash",
     motion_grid_times: list[float] | None = None,
     kick_times: list[float] | None = None,
+    photo1_motion_strength: Photo1MotionStrength = "medium",
 ) -> dict[str, Any]:
     dur = max(1.0, float(duration_sec))
     cut_t = round(max(0.4, min(dur - 0.3, float(drop_time))), 3)
     eff_bpm = float(bpm) if (bpm and 65 <= bpm <= 175) else 130.0
     flash_val = max(0.0, min(2.5, float(flash_intensity)))
+    p1_strength: Photo1MotionStrength = (
+        photo1_motion_strength if photo1_motion_strength in ("subtle", "medium", "strong") else "medium"
+    )
+    p1_mult = 0.65 if p1_strength == "subtle" else (1.35 if p1_strength == "strong" else 1.0)
     fallback = None
     motion_src = motion_grid_times if (motion_grid_times and len(motion_grid_times) >= 2) else photo1_key_times
     if not motion_src or len(motion_src) < 2 or not photo2_beat_times:
         fallback = pick_music_keyframes(beat_times, cut_t, dur)
 
-    p1_raw = motion_src if (motion_src and len(motion_src) >= 2) else fallback["photo1KeyTimes"]
+    if motion_grid_times and len(motion_grid_times) >= 2:
+        p1_raw = motion_grid_times
+    elif photo1_key_times and len(photo1_key_times) >= 2:
+        p1_raw = photo1_key_times
+    else:
+        p1_raw = fallback["motionGridTimes"]
     p2_raw = photo2_beat_times if (photo2_beat_times and len(photo2_beat_times) >= 1) else fallback["photo2BeatTimes"]
 
     p1_times = sorted({round(max(0.0, min(cut_t, float(t))), 3) for t in p1_raw})
@@ -453,8 +493,8 @@ def build_dual_photo_timeline(
     p1_kfs = [
         {
             "timeSec": t,
-            "offsetX": _PHOTO1_PLUS_PATTERN[i % len(_PHOTO1_PLUS_PATTERN)][0],
-            "offsetY": _PHOTO1_PLUS_PATTERN[i % len(_PHOTO1_PLUS_PATTERN)][1],
+            "offsetX": max(-0.016, min(0.016, _PHOTO1_PLUS_PATTERN[i % len(_PHOTO1_PLUS_PATTERN)][0] * p1_mult)),
+            "offsetY": max(-0.015, min(0.015, _PHOTO1_PLUS_PATTERN[i % len(_PHOTO1_PLUS_PATTERN)][1] * p1_mult)),
             "scale": 1.14,
         }
         for i, t in enumerate(p1_times)
@@ -463,7 +503,7 @@ def build_dual_photo_timeline(
     if kick_times is not None:
         clean_kicks = sorted({round(float(k), 3) for k in kick_times if 0.0 <= float(k) <= dur})
     else:
-        clean_kicks = sorted({round(float(x), 3) for x in [*[t for t in p1_times if 0.33 <= t < cut_t - 0.04], *p2_times]})
+        clean_kicks = sorted({round(float(x), 3) for x in [*[t for t in p1_times if 0.55 <= t < cut_t - 0.04], *p2_times]})
 
     return {
         "durationSec": dur,
@@ -475,6 +515,7 @@ def build_dual_photo_timeline(
         "photo2SmoothTilt": bool(photo2_smooth_tilt),
         "vignetteEnabled": bool(vignette_enabled),
         "transitionStyle": transition_style if transition_style in ("double_flash", "soft_blur", "none") else "double_flash",
+        "photo1MotionStrength": p1_strength,
         "photo1Keyframes": p1_kfs,
         "photo1FlashTimes": clean_kicks,
         "photo2BeatTimes": p2_times,
@@ -517,7 +558,7 @@ def evaluate_double_flash_transition(
                 "blurAmount": 0.020 * u,
                 "bloomGain": 0.06 * u,
                 "darkDip": 0.16 * u,
-                "rgbSplit": 0.004 * u,
+                "rgbSplit": 0.0022 * u,
                 "zoomPulse": 0.03 * u,
             }
         q = 1.0 - _out_cubic(dt / 0.36)
@@ -526,7 +567,7 @@ def evaluate_double_flash_transition(
             "blurAmount": 0.022 * q,
             "bloomGain": 0.08 * q,
             "darkDip": 0.0,
-            "rgbSplit": 0.004 * q,
+            "rgbSplit": 0.0022 * q,
             "zoomPulse": 0.03 * q,
         }
 
@@ -570,7 +611,7 @@ def evaluate_double_flash_transition(
                 "blurAmount": _lerp(0.008, 0.028, u),
                 "bloomGain": bloom_g,
                 "darkDip": dark_dip,
-                "rgbSplit": _lerp(0.0, 0.009, u),
+                "rgbSplit": _lerp(0.0, 0.0034, u),
                 "zoomPulse": _lerp(0.0, 0.05, u),
             }
         u = _smooth01((dt + 0.02) / 0.02)
@@ -579,7 +620,7 @@ def evaluate_double_flash_transition(
             "blurAmount": _lerp(0.028, 0.032, u),
             "bloomGain": _lerp(0.14, 0.32, u),
             "darkDip": 0.0,
-            "rgbSplit": _lerp(0.009, 0.011, u),
+            "rgbSplit": _lerp(0.0034, 0.0042, u),
             "zoomPulse": _lerp(0.05, 0.06, u),
         }
 
@@ -590,7 +631,7 @@ def evaluate_double_flash_transition(
             "blurAmount": _lerp(0.032, 0.029, u),
             "bloomGain": _lerp(0.32, 0.28, u),
             "darkDip": 0.0,
-            "rgbSplit": _lerp(0.011, 0.0095, u),
+            "rgbSplit": _lerp(0.0042, 0.0036, u),
             "zoomPulse": _lerp(0.06, 0.052, u),
         }
 
@@ -601,7 +642,7 @@ def evaluate_double_flash_transition(
             "blurAmount": _lerp(0.029, 0.0065, u),
             "bloomGain": _lerp(0.28, 0.035, u),
             "darkDip": 0.0,
-            "rgbSplit": _lerp(0.0095, 0.0018, u),
+            "rgbSplit": _lerp(0.0036, 0.0007, u),
             "zoomPulse": _lerp(0.052, 0.010, u),
         }
 
@@ -613,7 +654,7 @@ def evaluate_double_flash_transition(
                 "blurAmount": _lerp(0.0065, 0.019, u),
                 "bloomGain": _lerp(0.035, 0.19, u),
                 "darkDip": 0.0,
-                "rgbSplit": _lerp(0.0018, 0.0058, u),
+                "rgbSplit": _lerp(0.0007, 0.0022, u),
                 "zoomPulse": _lerp(0.010, 0.026, u),
             }
         u = _smooth01((dt - 0.18) / 0.05)
@@ -622,7 +663,7 @@ def evaluate_double_flash_transition(
             "blurAmount": _lerp(0.019, 0.013, u),
             "bloomGain": _lerp(0.19, 0.12, u),
             "darkDip": 0.0,
-            "rgbSplit": _lerp(0.0058, 0.0038, u),
+            "rgbSplit": _lerp(0.0022, 0.0014, u),
             "zoomPulse": _lerp(0.026, 0.016, u),
         }
 
@@ -632,7 +673,7 @@ def evaluate_double_flash_transition(
         "blurAmount": 0.013 * q,
         "bloomGain": 0.12 * q,
         "darkDip": 0.0,
-        "rgbSplit": 0.0038 * q,
+        "rgbSplit": 0.0014 * q,
         "zoomPulse": 0.016 * q,
     }
 
@@ -658,7 +699,7 @@ def _compute_kick_black_overlay(kick_times: list[float], t: float, bpm: float, p
     if active_idx < 0:
         return 0.0
     k0 = kick_times[active_idx]
-    if k0 < 0.33:
+    if k0 < 0.55:
         return 0.0
     gap = (kick_times[active_idx + 1] - k0) if active_idx < len(kick_times) - 1 else float("inf")
     fade_dur = gap if gap <= 1.55 * beat_period else beat_period
@@ -666,16 +707,16 @@ def _compute_kick_black_overlay(kick_times: list[float], t: float, bpm: float, p
     if elapsed < 0.0 or elapsed > fade_dur:
         return 0.0
     u = max(0.0, min(1.0, elapsed / max(1e-4, fade_dur)))
-    return peak_alpha * ((1.0 - u) ** 1.35)
+    return peak_alpha * ((1.0 - u) ** 1.65)
 
 
 def evaluate_dual_photo_frame(timeline: dict[str, Any], t_sec: float) -> dict[str, Any]:
-    """Exact Python match of v3 keyframeTimeline.ts evaluateDualPhotoFrame."""
+    """Exact Python match of v4 keyframeTimeline.ts evaluateDualPhotoFrame."""
     dur = max(1.0, float(timeline["durationSec"]))
     t = max(0.0, min(dur, float(t_sec)))
     cut_t = float(timeline["dropTime"])
     flash_scale = float(timeline.get("flashIntensity", 1.0))
-    peak_alpha = max(0.0, min(0.45, 0.24 * flash_scale))
+    peak_alpha = max(0.0, min(0.40, 0.19 * flash_scale))
     vignette_enabled = bool(timeline.get("vignetteEnabled", True))
     blur_angle = 0.42
 
@@ -692,9 +733,9 @@ def evaluate_dual_photo_frame(timeline: dict[str, Any], t_sec: float) -> dict[st
     photo2_filtered = not timeline.get("photo2KeepOriginalColor", True)
 
     if t < cut_t:
-        intro_u = _out_cubic(t / 0.33) if t < 0.33 else 1.0
+        intro_u = _out_cubic(t / 0.65) if t < 0.65 else 1.0
         fade_alpha = intro_u
-        intro_blur = 0.012 * (1.0 - intro_u) if t < 0.33 else 0.0
+        intro_blur = 0.018 * (1.0 - intro_u) if t < 0.65 else 0.0
 
         kfs = timeline["photo1Keyframes"]
         offset_x, offset_y = 0.0, 0.0
@@ -706,7 +747,7 @@ def evaluate_dual_photo_frame(timeline: dict[str, Any], t_sec: float) -> dict[st
                     break
             a, b = kfs[seg_i], kfs[seg_i + 1]
             span = max(1e-4, b["timeSec"] - a["timeSec"])
-            u = ease_out_capcut((t - a["timeSec"]) / span)
+            u = ease_out_smooth_capcut((t - a["timeSec"]) / span)
             offset_x = a["offsetX"] + (b["offsetX"] - a["offsetX"]) * u
             offset_y = a["offsetY"] + (b["offsetY"] - a["offsetY"]) * u
 
@@ -1024,6 +1065,7 @@ def render_dual_photo_mp4(
     color_intensity: float = 0.85,
     music_volume: float = 1.0,
     music_start_sec: float = 0.0,
+    photo1_motion_strength: Photo1MotionStrength = "medium",
     progress_cb: Callable[[float, str], None] | None = None,
 ) -> Path:
     """Render calibrated 9:16 Dual-Photo Split Blur-Pulse MP4 via local FFmpeg pipe."""
@@ -1059,6 +1101,7 @@ def render_dual_photo_mp4(
         photo2_smooth_tilt=photo2_smooth_tilt,
         vignette_enabled=vignette_enabled,
         transition_style=transition_style,
+        photo1_motion_strength=photo1_motion_strength,
     )
 
     if progress_cb:
@@ -1203,6 +1246,7 @@ def render_dual_photo_mp4(
     t_err.start()
 
     px_scale = max(0.5, h / 1280.0)
+    grain_rng = np.random.default_rng(1337)
 
     try:
         assert proc.stdin is not None
@@ -1226,19 +1270,11 @@ def render_dual_photo_mp4(
             else:
                 frame = f1 * (1.0 - mix_w) + f2 * mix_w
 
-            blur_amt = float(st.get("blurAmount", 0.0))
-            if blur_amt > 0.00025:
-                sigma_px = max(0.8, blur_amt * w * 0.42)
-                g_blur = cv2.GaussianBlur(frame, (0, 0), sigmaX=sigma_px, sigmaY=sigma_px)
-                z_step = 1.0 + blur_amt * 1.1
-                m_rad = cv2.getRotationMatrix2D((w * 0.5, h * 0.5), 0.0, z_step)
-                r_blur = cv2.warpAffine(g_blur, m_rad, (w, h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
-                frame = g_blur * 0.45 + r_blur * 0.55
-
-            rgb_sp = float(st.get("rgbSplit", 0.0))
+            # Blend subtle radial RGB split BEFORE/WITH 75% Gaussian + 25% Radial blur to avoid rainbow fringing
+            rgb_sp = max(0.0, min(0.008, float(st.get("rgbSplit", 0.0))))
             if rgb_sp > 0.0002:
-                m_r = cv2.getRotationMatrix2D((w * 0.5, h * 0.5), 0.0, 1.0 + rgb_sp * 0.9)
-                m_b = cv2.getRotationMatrix2D((w * 0.5, h * 0.5), 0.0, max(0.85, 1.0 - rgb_sp * 0.9))
+                m_r = cv2.getRotationMatrix2D((w * 0.5, h * 0.5), 0.0, 1.0 + rgb_sp * 0.7)
+                m_b = cv2.getRotationMatrix2D((w * 0.5, h * 0.5), 0.0, max(0.90, 1.0 - rgb_sp * 0.7))
                 frame = np.stack(
                     [
                         cv2.warpAffine(frame[..., 0], m_r, (w, h), borderMode=cv2.BORDER_REPLICATE),
@@ -1247,6 +1283,15 @@ def render_dual_photo_mp4(
                     ],
                     axis=-1,
                 )
+
+            blur_amt = float(st.get("blurAmount", 0.0))
+            if blur_amt > 0.00025:
+                sigma_px = max(0.6, blur_amt * w * 0.36)
+                g_blur = cv2.GaussianBlur(frame, (0, 0), sigmaX=sigma_px, sigmaY=sigma_px)
+                z_step = 1.0 + blur_amt * 1.1
+                m_rad = cv2.getRotationMatrix2D((w * 0.5, h * 0.5), 0.0, z_step)
+                r_blur = cv2.warpAffine(g_blur, m_rad, (w, h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+                frame = g_blur * 0.75 + r_blur * 0.25
 
             if st.get("applyPhoto1Filter", True) and mix_w < 0.5:
                 for idx_d in range(n_dust):
@@ -1264,9 +1309,22 @@ def render_dual_photo_mp4(
             if st.get("vignetteEnabled", True):
                 frame = frame * vignette
 
-            # MANDATORY FINAL PASS: Combine beat black overlay + Double-Flash dark dip, then fade
-            eff_dark = max(0.0, min(0.85, max(st["blackFlashAlpha"], float(st.get("darkDip", 0.0)))))
-            frame *= (1.0 - eff_dark)
+            # Optical Exposure Dip (highlight-preserving curve) + Double-Flash blink darkDip
+            ev = max(0.0, min(0.45, float(st["blackFlashAlpha"])))
+            if ev > 0.0005:
+                exposed = frame * (1.0 - ev * 0.62)
+                exposed = np.power(np.maximum(exposed, 1e-4), 1.0 + ev * 0.55)
+                frame = frame * 0.08 + exposed * 0.92
+
+            dip = max(0.0, min(0.85, float(st.get("darkDip", 0.0))))
+            if dip > 0.0005:
+                frame *= (1.0 - dip)
+
+            # Subtle animated Micro Film Grain (0.018 midtone-weighted)
+            lum_g = 0.2126 * frame[..., 0] + 0.7152 * frame[..., 1] + 0.0722 * frame[..., 2]
+            grain = (grain_rng.random((h, w), dtype=np.float32) - 0.5) * 0.018 * (0.35 + 2.6 * lum_g * (1.0 - lum_g))
+            frame = np.clip(frame + grain[..., None], 0.0, 1.0)
+
             frame *= max(0.0, min(1.0, st["fadeAlpha"]))
 
             out_u8 = np.clip(frame * 255.0, 0.0, 255.0).astype(np.uint8)

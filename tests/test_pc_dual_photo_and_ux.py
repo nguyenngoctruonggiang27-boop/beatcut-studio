@@ -62,21 +62,29 @@ def test_blur_pulse_state_and_film_vintage_sharp_filter():
 
     st0 = evaluate_dual_photo_frame(tl_med, 0.0)
     assert st0["activePhoto"] == 1 and st0["applyPhoto1Filter"] is True and st0["vignetteEnabled"] is True and st0["fadeAlpha"] == 0.0
-    assert evaluate_dual_photo_frame(tl_med, 0.33)["fadeAlpha"] == 1.0
+    assert 0.75 < evaluate_dual_photo_frame(tl_med, 0.33)["fadeAlpha"] < 1.0
+    assert evaluate_dual_photo_frame(tl_med, 0.65)["fadeAlpha"] == 1.0
 
-    # Photo 1 Ease-Out CapCut curve (>45% moved by u=0.25 on 0.45->0.90) + Full-Interval Black Overlay Fade-Out (default 24%)
+    # Calm Photo 1 Bezier Ease-Out (>45% moved by u=0.25 on 0.45->0.90) + Optical Exposure Dip (default 19%)
     st_u25 = evaluate_dual_photo_frame(tl_med, 0.45 + 0.25 * 0.45)
-    assert abs((st_u25["offsetX"] - (-0.032)) / 0.032) > 0.45
-    assert abs(evaluate_dual_photo_frame(tl_med, 0.45)["offsetX"] - (-0.032)) < 1e-4
-    assert 0.22 <= evaluate_dual_photo_frame(tl_med, 0.45 + 0.01 * 0.45)["blackFlashAlpha"] <= 0.25
-    assert evaluate_dual_photo_frame(tl_med, 0.45 + 0.50 * 0.45)["blackFlashAlpha"] > 0.08
-    assert evaluate_dual_photo_frame(tl_med, 0.45 + 0.99 * 0.45)["blackFlashAlpha"] < 0.01
-    assert abs(evaluate_dual_photo_frame(tl_med, 1.35)["offsetX"] - 0.032) < 1e-4
-    assert abs(evaluate_dual_photo_frame(tl_med, 2.25)["offsetY"] - 0.028) < 1e-4
+    assert abs((st_u25["offsetX"] - (-0.011)) / 0.011) > 0.45
+    assert abs(evaluate_dual_photo_frame(tl_med, 0.45)["offsetX"] - (-0.011)) < 1e-4
+    assert evaluate_dual_photo_frame(tl_med, 0.46)["blackFlashAlpha"] == 0.0
+    assert 0.175 <= evaluate_dual_photo_frame(tl_med, 0.90 + 0.01 * 0.45)["blackFlashAlpha"] <= 0.195
+    assert evaluate_dual_photo_frame(tl_med, 0.90 + 0.50 * 0.45)["blackFlashAlpha"] > 0.05
+    assert evaluate_dual_photo_frame(tl_med, 0.90 + 0.99 * 0.45)["blackFlashAlpha"] < 0.01
+    assert abs(evaluate_dual_photo_frame(tl_med, 1.35)["offsetX"] - 0.011) < 1e-4
+    assert abs(evaluate_dual_photo_frame(tl_med, 2.25)["offsetY"] - 0.0095) < 1e-4
+
+    # Photo 1 drift scales calmly by photo1_motion_strength (subtle < medium < strong)
+    tl_p1_sub = build_dual_photo_timeline(10.0, 3.60, [], p1_keys, p2_beats, 130, "medium", photo1_motion_strength="subtle")
+    tl_p1_str = build_dual_photo_timeline(10.0, 3.60, [], p1_keys, p2_beats, 130, "medium", photo1_motion_strength="strong")
+    assert abs(evaluate_dual_photo_frame(tl_p1_sub, 0.45)["offsetX"]) < abs(evaluate_dual_photo_frame(tl_med, 0.45)["offsetX"])
+    assert abs(evaluate_dual_photo_frame(tl_med, 0.45)["offsetX"]) < abs(evaluate_dual_photo_frame(tl_p1_str, 0.45)["offsetX"]) <= 0.016
 
     st_cut = evaluate_dual_photo_frame(tl_med, 3.60)
     assert st_cut["activePhoto"] == 2 and st_cut["applyPhoto1Filter"] is False and st_cut["vignetteEnabled"] is True
-    assert st_cut["blurAmount"] >= 0.02 and st_cut["rgbSplit"] >= 0.005
+    assert st_cut["blurAmount"] >= 0.02 and 0.003 <= st_cut["rgbSplit"] <= 0.0045
     assert abs(st_cut["visualZoom"] - 1.10) < 1e-3
     assert abs(st_cut["rotationRad"] * 180.0 / 3.14159265 - 2.0) < 0.1
 
@@ -100,8 +108,8 @@ def test_blur_pulse_state_and_film_vintage_sharp_filter():
     assert bm["offsetX"] == 0.0 and abs(bm["offsetY"] - 0.0052) < 1e-4
     assert bl["offsetY"] < bm["offsetY"] < bs["offsetY"]
     b_span = p2_beats[3] - p2_beats[2]
-    assert 0.22 <= evaluate_dual_photo_frame(tl_med, p2_beats[2] + 0.01 * b_span)["blackFlashAlpha"] <= 0.25
-    assert evaluate_dual_photo_frame(tl_med, p2_beats[2] + 0.50 * b_span)["blackFlashAlpha"] > 0.08
+    assert 0.175 <= evaluate_dual_photo_frame(tl_med, p2_beats[2] + 0.01 * b_span)["blackFlashAlpha"] <= 0.195
+    assert evaluate_dual_photo_frame(tl_med, p2_beats[2] + 0.50 * b_span)["blackFlashAlpha"] > 0.05
     assert evaluate_dual_photo_frame(tl_med, p2_beats[2] + 0.99 * b_span)["blackFlashAlpha"] < 0.01
 
     st_out = evaluate_dual_photo_frame(tl_med, 9.95)
@@ -119,7 +127,7 @@ def test_double_flash_transition_curve():
     assert st_dip["darkDip"] >= 0.45
 
     st_p1 = evaluate_double_flash_transition(drop_t, drop_t, "double_flash")
-    assert st_p1["blurAmount"] >= 0.025 and st_p1["bloomGain"] >= 0.25 and st_p1["rgbSplit"] >= 0.008
+    assert st_p1["blurAmount"] >= 0.025 and st_p1["bloomGain"] >= 0.25 and 0.003 <= st_p1["rgbSplit"] <= 0.0045
 
     st_val = evaluate_double_flash_transition(drop_t + 0.11, drop_t, "double_flash")
     assert st_val["blurAmount"] < 0.011 and st_val["bloomGain"] < 0.08

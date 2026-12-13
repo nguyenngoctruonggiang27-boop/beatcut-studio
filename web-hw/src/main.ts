@@ -11,8 +11,10 @@ import {
   playSyncTest5s,
   scanMusicPCM,
 } from "./engine/audioEngine";
+import { analyzeMusicWithGemini } from "./engine/aiMusicDirector";
 import {
   analyzeFullTrackForDualPhoto,
+  buildQuantizedKickGrid,
   buildTimelineSegments,
   computeCutTimestamps,
   formatMinSec,
@@ -45,6 +47,7 @@ import type {
   FullTrackDualAnalysis,
   ImpactMode,
   MusicScanResult,
+  Photo1MotionStrength,
   PhotoTransform,
   PulseStrength,
   QualityPreset,
@@ -153,7 +156,7 @@ const state: AppState = {
   dualCurrentTimeSec: 0,
   dualMusicStartOffset: 0,
   dualBeatDensity: "1x",
-  dualFlashPercent: 24,
+  dualFlashPercent: 19,
   dualFullAnalysis: null,
   dualActiveCandIdx: 0,
   dualPlay: null,
@@ -348,11 +351,12 @@ function renderDualPreviewFrame(tSec?: number): void {
     kickTimes: state.dualKickTimes,
     bpm: state.dualBpm,
     pulseStrength: $<HTMLSelectElement>("dual-pulse-strength").value as PulseStrength,
-    flashIntensity: state.dualFlashPercent / 24,
+    flashIntensity: state.dualFlashPercent / 19,
     photo2KeepOriginalColor: $<HTMLInputElement>("dual-p2-clean").checked,
     photo2SmoothTilt: $<HTMLInputElement>("dual-p2-tilt").checked,
     vignetteEnabled: $<HTMLInputElement>("dual-vignette").checked,
     transitionStyle: $<HTMLSelectElement>("dual-transition-style").value as TransitionStyle,
+    photo1MotionStrength: $<HTMLSelectElement>("dual-p1-motion").value as Photo1MotionStrength,
   });
   const fs = evaluateDualPhotoFrame(timeline, t);
   const effTopTransform = state.topBitmap ? state.topTransform : state.bottomTransform;
@@ -732,7 +736,13 @@ function applyDualWindowFromOffset(offsetSec: number, preferredGlobalDrop?: numb
     return;
   }
 
-  const sliced = sliceDualWindow(analysis, offsetSec, preferredGlobalDrop, state.dualBeatDensity);
+  const sliced = sliceDualWindow(
+    analysis,
+    offsetSec,
+    preferredGlobalDrop,
+    state.dualBeatDensity,
+    analysis.aiDirection
+  );
   state.dualMusicStartOffset = sliced.musicStartOffset;
   state.dualBpm = sliced.bpm;
   state.dualPhoto1KeyTimes = sliced.photo1KeyTimes;
@@ -793,10 +803,43 @@ function recomputeDualDurationAndBeats(): void {
     } else {
       applyDualWindowFromOffset(0);
     }
+    if ($<HTMLInputElement>("dual-ai-enabled").checked && $<HTMLInputElement>("dual-ai-key").value.trim()) {
+      void runAiMusicDirectorScan(true);
+    } else {
+      $("dual-ai-status").textContent = "Offline Quantized Grid";
+    }
   } else {
     state.dualFullAnalysis = null;
     state.dualActiveCandIdx = 0;
     applyDualWindowFromOffset(0);
+  }
+}
+
+async function runAiMusicDirectorScan(silent = false): Promise<void> {
+  const statusEl = $("dual-ai-status");
+  if (!state.musicAudio) {
+    if (!silent) showToast("Hãy nạp nhạc trước khi quét AI!", true);
+    return;
+  }
+  const apiKey = $<HTMLInputElement>("dual-ai-key").value.trim();
+  if (!apiKey) {
+    statusEl.textContent = "Offline Quantized Grid";
+    if (!silent) showToast("Chưa nhập Gemini API Key — đang dùng Offline Quantized Grid.");
+    return;
+  }
+  statusEl.textContent = "Đang phân tích AI Gemini...";
+  try {
+    const mono = audioBufferToMono(state.musicAudio);
+    const aiDir = await analyzeMusicWithGemini(mono, state.musicAudio.sampleRate, state.dualDurationSec, apiKey);
+    if (state.dualFullAnalysis) {
+      state.dualFullAnalysis.aiDirection = aiDir;
+      statusEl.textContent = `AI Gemini Active (${aiDir.bpm} BPM)`;
+      applyDualWindowFromOffset(aiDir.bestClipStartSec, aiDir.exactDropImpactSec);
+      if (!silent) showToast(`AI Gemini đã khóa nhịp Drop: ${aiDir.energyProfile}`);
+    }
+  } catch (err) {
+    statusEl.textContent = "Offline Quantized Grid";
+    if (!silent) showToast(`AI fallback Offline: ${(err as Error).message}`, true);
   }
 }
 
@@ -1029,6 +1072,10 @@ function applyPersistedSettings(): void {
   $<HTMLInputElement>("dual-p2-tilt").checked = s.dualPhoto2SmoothTilt;
   $<HTMLInputElement>("dual-vignette").checked = s.dualVignetteEnabled;
   $<HTMLSelectElement>("dual-transition-style").value = s.dualTransitionStyle;
+  $<HTMLSelectElement>("dual-p1-motion").value = s.dualPhoto1Motion;
+  $<HTMLInputElement>("dual-ai-enabled").checked = s.dualAiEnabled;
+  $<HTMLInputElement>("dual-ai-key").value = s.dualAiApiKey;
+  $("dual-ai-status").textContent = s.dualAiEnabled && s.dualAiApiKey.trim() ? "AI Gemini Ready" : "Offline Quantized Grid";
   updateSafeZoneVisibility();
 }
 
@@ -1054,6 +1101,9 @@ function persistCurrentSettings(): void {
     dualPhoto2SmoothTilt: $<HTMLInputElement>("dual-p2-tilt").checked,
     dualVignetteEnabled: $<HTMLInputElement>("dual-vignette").checked,
     dualTransitionStyle: $<HTMLSelectElement>("dual-transition-style").value as TransitionStyle,
+    dualPhoto1Motion: $<HTMLSelectElement>("dual-p1-motion").value as Photo1MotionStrength,
+    dualAiEnabled: $<HTMLInputElement>("dual-ai-enabled").checked,
+    dualAiApiKey: $<HTMLInputElement>("dual-ai-key").value,
   });
 }
 
@@ -1301,6 +1351,28 @@ function wireEvents(): void {
     persistCurrentSettings();
     renderDualPreviewFrame();
   });
+  $("dual-p1-motion").addEventListener("change", () => {
+    persistCurrentSettings();
+    renderDualPreviewFrame();
+  });
+  $("dual-ai-enabled").addEventListener("change", () => {
+    persistCurrentSettings();
+    if (!$<HTMLInputElement>("dual-ai-enabled").checked) {
+      if (state.dualFullAnalysis) state.dualFullAnalysis.aiDirection = null;
+      $("dual-ai-status").textContent = "Offline Quantized Grid";
+      recomputeDualDurationAndBeats();
+    } else if ($<HTMLInputElement>("dual-ai-key").value.trim() && state.musicAudio) {
+      void runAiMusicDirectorScan(false);
+    }
+  });
+  $("dual-ai-key").addEventListener("input", () => {
+    persistCurrentSettings();
+  });
+  $("btn-dual-ai-scan").addEventListener("click", () => {
+    $<HTMLInputElement>("dual-ai-enabled").checked = true;
+    persistCurrentSettings();
+    void runAiMusicDirectorScan(false);
+  });
   $("dual-kf-canvas").addEventListener("click", (e) => {
     stopDualPreview();
     const rect = $("dual-kf-canvas").getBoundingClientRect();
@@ -1355,23 +1427,41 @@ function wireEvents(): void {
     stopDualPreview();
     state.dualDropTime = Number($<HTMLInputElement>("dual-drop-time").value);
     $("dual-drop-val").textContent = `${state.dualDropTime.toFixed(1)}s`;
-    const grid = pickMusicKeyframes(
-      state.dualFullAnalysis
-        ? state.dualFullAnalysis.allBeatTimes
-            .filter((b) => b >= state.dualMusicStartOffset + 0.1 && b <= state.dualMusicStartOffset + state.dualDurationSec - 0.1)
-            .map((b) => Number((b - state.dualMusicStartOffset).toFixed(3)))
-        : state.dualBeatTimes,
-      state.dualDropTime,
-      state.dualDurationSec,
-      state.dualFullAnalysis?.onsetEnv ?? state.dualFullAnalysis?.bassFluxEnv,
-      state.dualFullAnalysis?.envFrameDt ?? 0.02,
-      state.dualMusicStartOffset,
-      state.dualBeatDensity
-    );
-    state.dualBpm = grid.bpm;
-    state.dualPhoto1KeyTimes = grid.photo1KeyTimes;
-    state.dualPhoto2BeatTimes = grid.photo2BeatTimes;
-    state.dualBeatTimes = grid.beatTimes;
+    const analysis = state.dualFullAnalysis;
+    if (analysis?.workMono && analysis.workSampleRate) {
+      const sr = analysis.workSampleRate;
+      const i0 = Math.max(0, Math.floor(state.dualMusicStartOffset * sr));
+      const i1 = Math.min(analysis.workMono.length, Math.ceil((state.dualMusicStartOffset + state.dualDurationSec) * sr));
+      const slicePcm = analysis.workMono.subarray(i0, Math.max(i0 + 512, i1));
+      const q = buildQuantizedKickGrid(slicePcm, sr, {
+        dropTime: state.dualDropTime,
+        clipDurationSec: state.dualDurationSec,
+        beatDensity: state.dualBeatDensity,
+        overrideBpm: analysis.aiDirection?.bpm,
+        photo1Pace: analysis.aiDirection?.photo1Pace ?? "slow",
+      });
+      state.dualBpm = q.bpm;
+      state.dualPhoto1KeyTimes = q.motionGridTimes;
+      state.dualKickTimes = q.kickTimes;
+    } else {
+      const grid = pickMusicKeyframes(
+        analysis
+          ? analysis.allBeatTimes
+              .filter((b) => b >= state.dualMusicStartOffset + 0.1 && b <= state.dualMusicStartOffset + state.dualDurationSec - 0.1)
+              .map((b) => Number((b - state.dualMusicStartOffset).toFixed(3)))
+          : state.dualBeatTimes,
+        state.dualDropTime,
+        state.dualDurationSec,
+        analysis?.onsetEnv ?? analysis?.bassFluxEnv,
+        analysis?.envFrameDt ?? 0.02,
+        state.dualMusicStartOffset,
+        state.dualBeatDensity
+      );
+      state.dualBpm = grid.bpm;
+      state.dualPhoto1KeyTimes = grid.photo1KeyTimes;
+      state.dualPhoto2BeatTimes = grid.photo2BeatTimes;
+      state.dualBeatTimes = grid.beatTimes;
+    }
     if (state.dualFullAnalysis) {
       $("dual-smart-summary").textContent = `Bắt đầu ${formatMinSec(state.dualMusicStartOffset)} → Drop tại ${state.dualDropTime.toFixed(1)}s`;
     }
@@ -1752,11 +1842,12 @@ function wireEvents(): void {
         bpm: state.dualBpm,
         dropTime: state.dualDropTime,
         pulseStrength: $<HTMLSelectElement>("dual-pulse-strength").value as PulseStrength,
-        flashIntensity: state.dualFlashPercent / 24,
+        flashIntensity: state.dualFlashPercent / 19,
         photo2KeepOriginalColor: $<HTMLInputElement>("dual-p2-clean").checked,
         photo2SmoothTilt: $<HTMLInputElement>("dual-p2-tilt").checked,
         vignetteEnabled: $<HTMLInputElement>("dual-vignette").checked,
         transitionStyle: $<HTMLSelectElement>("dual-transition-style").value as TransitionStyle,
+        photo1MotionStrength: $<HTMLSelectElement>("dual-p1-motion").value as Photo1MotionStrength,
         quality: $<HTMLSelectElement>("dual-quality").value as DualPhotoQuality,
         colorFilter: dualFilterSel.value as ColorFilterId,
         colorIntensity: Number($<HTMLInputElement>("dual-color-intensity").value) / 100,

@@ -45,6 +45,17 @@ export type BeatDensity = "0.5x" | "1x" | "2x";
 
 export type TransitionStyle = "double_flash" | "soft_blur" | "none";
 
+export type Photo1MotionStrength = "subtle" | "medium" | "strong";
+
+export interface AiMusicDirection {
+  bpm: number;
+  bestClipStartSec: number;
+  exactDropImpactSec: number;
+  drumActiveRanges: [number, number][];
+  photo1Pace: "slow" | "medium";
+  energyProfile: string;
+}
+
 export interface DoubleFlashTransitionState {
   photoMix: number;
   blurAmount: number;
@@ -82,6 +93,9 @@ export interface FullTrackDualAnalysis {
   onsetEnv?: Float32Array;
   envFrameDt?: number;
   beatDensity?: BeatDensity;
+  workMono?: Float32Array;
+  workSampleRate?: number;
+  aiDirection?: AiMusicDirection | null;
 }
 
 export interface BpmBeatGridResult {
@@ -113,6 +127,9 @@ export interface UserSettings {
   dualPhoto2SmoothTilt: boolean;
   dualVignetteEnabled: boolean;
   dualTransitionStyle: TransitionStyle;
+  dualPhoto1Motion: Photo1MotionStrength;
+  dualAiEnabled: boolean;
+  dualAiApiKey: string;
 }
 
 export interface FavoriteTrackMeta {
@@ -155,6 +172,7 @@ export interface DualPhotoTimeline {
   photo2SmoothTilt: boolean;
   vignetteEnabled: boolean;
   transitionStyle: TransitionStyle;
+  photo1MotionStrength: Photo1MotionStrength;
   photo1Keyframes: DualPhotoKeyframe[];
   photo1FlashTimes: number[];
   photo2BeatTimes: number[];
@@ -290,6 +308,7 @@ export interface DualPhotoExportOptions {
   photo2SmoothTilt?: boolean;
   vignetteEnabled?: boolean;
   transitionStyle?: TransitionStyle;
+  photo1MotionStrength?: Photo1MotionStrength;
   quality: DualPhotoQuality;
   colorFilter: ColorFilterId;
   colorIntensity: number;
