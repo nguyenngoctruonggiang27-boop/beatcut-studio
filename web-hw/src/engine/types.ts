@@ -54,10 +54,23 @@ export interface FullTrackDualAnalysis {
   clipDurationSec: number;
   musicStartOffset: number;
   dropTime: number;
+  bpm: number;
   beatTimes: number[];
+  photo1KeyTimes: number[];
+  photo2BeatTimes: number[];
   allBeatTimes: number[];
   dropCandidates: DualDropCandidate[];
   activeCandidateIndex: number;
+  bassFluxEnv?: Float32Array;
+  envFrameDt?: number;
+}
+
+export interface BpmBeatGridResult {
+  bpm: number;
+  beatPeriodSec: number;
+  photo1KeyTimes: number[];
+  photo2BeatTimes: number[];
+  beatTimes: number[];
 }
 
 export interface UserSettings {
@@ -92,22 +105,37 @@ export interface FavoriteTrackRecord extends FavoriteTrackMeta {
 export interface BeatChoreography {
   durationSec: number;
   beatTimes: number[];
+  photo1KeyTimes?: number[];
+  photo2BeatTimes?: number[];
+  bpm?: number;
   dropTime: number;
 }
 
-export interface BlurPulseFrameState {
-  activePhoto: 0 | 1;
-  fadeDark: number;
-  fadeBlur: number;
-  transitionBlur: number;
-  verticalBlur: number;
-  pulseAmount: number;
-  beatGlow: number;
-  breathZoom: number;
-  swayX: number;
-  swayY: number;
-  dropFlash: number;
-  lightLeakBoost: number;
+export interface DualPhotoKeyframe {
+  timeSec: number;
+  offsetX: number;
+  offsetY: number;
+  scale: number;
+}
+
+export interface DualPhotoTimeline {
+  durationSec: number;
+  dropTime: number;
+  bpm: number;
+  pulseStrength: PulseStrength;
+  photo1Keyframes: DualPhotoKeyframe[];
+  photo1FlashTimes: number[];
+  photo2BeatTimes: number[];
+}
+
+export interface DualPhotoFrameState {
+  activePhoto: 1 | 2;
+  offsetX: number;
+  offsetY: number;
+  scale: number;
+  blackFlashAlpha: number;
+  motionBlurY: number;
+  fadeAlpha: number;
   timeSec: number;
 }
 
@@ -207,6 +235,9 @@ export interface DualPhotoExportOptions {
   forceFallbackAudio?: boolean;
   durationSec: number;
   beatTimes: number[];
+  photo1KeyTimes?: number[];
+  photo2BeatTimes?: number[];
+  bpm?: number;
   dropTime: number;
   pulseStrength?: PulseStrength;
   quality: DualPhotoQuality;

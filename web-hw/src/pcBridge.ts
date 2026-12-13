@@ -8,8 +8,8 @@ import {
 import {
   analyzeBeatsAndDrop,
   analyzeFullTrackForDualPhoto,
+  buildBpmBeatGrid,
   buildTimelineSegments,
-  computeBlurPulseState,
   computeCutTimestamps,
   formatMinSec,
   nudgeSegmentEdge,
@@ -17,6 +17,7 @@ import {
   splitKeepAndBad,
   toggleSegmentKeep,
 } from "./engine/beatChoreographer";
+import { buildDualPhotoTimeline, evaluateDualPhotoFrame } from "./engine/keyframeTimeline";
 import { tryNativeWebCodecsAac, type AacEncodeOutput } from "./engine/nativeAac";
 import {
   MAX_FAVORITE_TRACKS,
@@ -34,7 +35,7 @@ import type {
   PulseStrength,
 } from "./engine/types";
 import { COLOR_PRESETS } from "./gpu/colorShader";
-import { SplitBlurProcessor } from "./gpu/splitBlurShader";
+import { PhotoMotionRenderer } from "./gpu/photoMotionShader";
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -51,6 +52,9 @@ export interface PcDualExportRequest {
   loopShortMusic: boolean;
   durationSec: number;
   beatTimes: number[];
+  photo1KeyTimes?: number[];
+  photo2BeatTimes?: number[];
+  bpm?: number;
   dropTime: number;
   pulseStrength?: PulseStrength;
   quality: DualPhotoQuality;
@@ -172,10 +176,20 @@ async function exportDualPhotoWebCodecs(opts: PcDualExportRequest): Promise<Expo
     typeof OffscreenCanvas !== "undefined"
       ? new OffscreenCanvas(outW, outH)
       : Object.assign(document.createElement("canvas"), { width: outW, height: outH });
-  const gpu = new SplitBlurProcessor(canvas);
+  const gpu = new PhotoMotionRenderer(canvas);
   gpu.resize(outW, outH);
   gpu.setTopImage(opts.topImage, opts.topImage.width, opts.topImage.height);
   gpu.setBottomImage(opts.bottomImage, opts.bottomImage.width, opts.bottomImage.height);
+
+  const timeline = buildDualPhotoTimeline({
+    durationSec,
+    dropTime: opts.dropTime,
+    beatTimes: opts.beatTimes,
+    photo1KeyTimes: opts.photo1KeyTimes,
+    photo2BeatTimes: opts.photo2BeatTimes,
+    bpm: opts.bpm,
+    pulseStrength: opts.pulseStrength ?? "medium",
+  });
 
   let encError: Error | null = null;
   const videoEncoder = new VideoEncoder({
@@ -198,13 +212,7 @@ async function exportDualPhotoWebCodecs(opts: PcDualExportRequest): Promise<Expo
         await sleep(5);
       }
       const tSec = f / targetFps;
-      const frameState = computeBlurPulseState(
-        tSec,
-        durationSec,
-        opts.beatTimes,
-        opts.dropTime,
-        opts.pulseStrength ?? "medium"
-      );
+      const frameState = evaluateDualPhotoFrame(timeline, tSec);
       gpu.renderFrame({
         topTransform: opts.topTransform,
         bottomTransform: opts.bottomTransform,
@@ -282,15 +290,17 @@ async function exportDualPhotoWebCodecs(opts: PcDualExportRequest): Promise<Expo
 export {
   COLOR_PRESETS,
   MAX_FAVORITE_TRACKS,
-  SplitBlurProcessor,
+  PhotoMotionRenderer,
   analyzeBeatsAndDrop,
   analyzeFullTrackForDualPhoto,
   audioBufferToMono,
+  buildBpmBeatGrid,
+  buildDualPhotoTimeline,
   buildTimelineSegments,
-  computeBlurPulseState,
   computeCutTimestamps,
   decodeAudioFromFile,
   deleteFavoriteTrack,
+  evaluateDualPhotoFrame,
   exportDualPhotoWebCodecs,
   formatMinSec,
   getFavoriteTrack,

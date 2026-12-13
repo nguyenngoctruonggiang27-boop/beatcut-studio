@@ -1459,6 +1459,9 @@ async def api_dual_photo_export(
     bottom_transform: str = Form('{"panX":0,"panY":0,"zoom":1}'),
     duration_sec: float = Form(15.0),
     beat_times: str = Form("[]"),
+    photo1_key_times: str = Form("[]"),
+    photo2_beat_times: str = Form("[]"),
+    bpm: float = Form(0.0),
     drop_time: float = Form(6.0),
     pulse_strength: PulseStrength = Form("medium"),
     quality: DualQuality = Form("720p30"),
@@ -1499,9 +1502,11 @@ async def api_dual_photo_export(
         top_xf = json.loads(top_transform or "{}")
         bot_xf = json.loads(bottom_transform or "{}")
         beats = [float(x) for x in json.loads(beat_times or "[]")]
+        p1_keys = [float(x) for x in json.loads(photo1_key_times or "[]")]
+        p2_beats = [float(x) for x in json.loads(photo2_beat_times or "[]")]
 
-        state.set_progress("dual_photo", 5.0, "Đang render FFmpeg PC 2 Ảnh Giật Mờ...", sid=sid)
-        state.add_log(f"Xuất 2 Ảnh Giật Mờ bằng FFmpeg PC ({quality}, {duration_sec:.1f}s)...", sid=sid)
+        state.set_progress("dual_photo", 5.0, "Đang render FFmpeg PC 2 Ảnh Theo Nhịp...", sid=sid)
+        state.add_log(f"Xuất 2 Ảnh Theo Nhịp bằng FFmpeg PC ({quality}, {duration_sec:.1f}s)...", sid=sid)
 
         async with state.job_queue.slot(
             on_wait=lambda pos: state.set_progress("queue", 1.0, f"Đang xếp hàng vị trí #{pos}...", sid=sid)
@@ -1516,6 +1521,9 @@ async def api_dual_photo_export(
                 bottom_transform=bot_xf,
                 duration_sec=float(duration_sec),
                 beat_times=beats,
+                photo1_key_times=p1_keys or None,
+                photo2_beat_times=p2_beats or None,
+                bpm=float(bpm) if bpm > 10 else None,
                 drop_time=float(drop_time),
                 pulse_strength=pulse_strength,
                 quality=quality,

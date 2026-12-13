@@ -51,6 +51,9 @@
     bottomTransform: { panX: 0, panY: 0, zoom: 1.0 },
     dualDurationSec: 15.0,
     dualBeatTimes: [],
+    dualPhoto1KeyTimes: [],
+    dualPhoto2BeatTimes: [],
+    dualBpm: 124,
     dualDropTime: 6.0,
     dualCurrentTimeSec: 0,
     dualMusicStartOffset: 0,
@@ -387,8 +390,18 @@
 
     if (!hw || !analysis) {
       appState.dualMusicStartOffset = 0;
-      appState.dualBeatTimes = [];
       appState.dualDropTime = Math.min(Number(dropSlider.max), Number((dur * 0.42).toFixed(1)));
+      if (hw?.buildBpmBeatGrid) {
+        const g = hw.buildBpmBeatGrid([], appState.dualDropTime, dur);
+        appState.dualBpm = g.bpm;
+        appState.dualPhoto1KeyTimes = g.photo1KeyTimes;
+        appState.dualPhoto2BeatTimes = g.photo2BeatTimes;
+        appState.dualBeatTimes = g.beatTimes;
+      } else {
+        appState.dualBeatTimes = [];
+        appState.dualPhoto1KeyTimes = [];
+        appState.dualPhoto2BeatTimes = [];
+      }
       startSlider.value = "0";
       $("dual-music-start-val").textContent = "0:00.0";
       dropSlider.value = appState.dualDropTime.toFixed(1);
@@ -402,6 +415,9 @@
 
     const sliced = hw.sliceDualWindow(analysis, offsetSec, preferredGlobalDrop);
     appState.dualMusicStartOffset = sliced.musicStartOffset;
+    appState.dualBpm = sliced.bpm || 124;
+    appState.dualPhoto1KeyTimes = sliced.photo1KeyTimes || [];
+    appState.dualPhoto2BeatTimes = sliced.photo2BeatTimes || [];
     appState.dualBeatTimes = sliced.beatTimes;
     appState.dualDropTime = Math.min(Number(dropSlider.max), Math.max(0.5, sliced.dropTime));
 
@@ -420,7 +436,7 @@
     }
 
     $("dual-smart-summary").textContent = `Bắt đầu ${hw.formatMinSec(appState.dualMusicStartOffset)} → Drop tại ${appState.dualDropTime.toFixed(1)}s`;
-    $("dual-beat-info").textContent = `${sliced.beatTimes.length} nhịp beat · Drop chuyển Ảnh 2: ${appState.dualDropTime.toFixed(1)}s`;
+    $("dual-beat-info").textContent = `${appState.dualBpm} BPM · ${appState.dualPhoto2BeatTimes.length} nhịp Ảnh 2 · Drop: ${appState.dualDropTime.toFixed(1)}s`;
     renderDualPreviewFrame(appState.dualCurrentTimeSec);
   }
 
@@ -461,15 +477,19 @@
 
   function renderDualPreviewFrame(tSec) {
     if (!appState.splitGpu || !window.BeatCutDualHW) return;
+    const hw = window.BeatCutDualHW;
     const t = tSec !== undefined ? tSec : appState.dualCurrentTimeSec;
     appState.dualCurrentTimeSec = t;
-    const fs = window.BeatCutDualHW.computeBlurPulseState(
-      t,
-      appState.dualDurationSec,
-      appState.dualBeatTimes,
-      appState.dualDropTime,
-      $("dual-pulse-strength")?.value || "medium"
-    );
+    const timeline = hw.buildDualPhotoTimeline({
+      durationSec: appState.dualDurationSec,
+      dropTime: appState.dualDropTime,
+      beatTimes: appState.dualBeatTimes,
+      photo1KeyTimes: appState.dualPhoto1KeyTimes,
+      photo2BeatTimes: appState.dualPhoto2BeatTimes,
+      bpm: appState.dualBpm,
+      pulseStrength: $("dual-pulse-strength")?.value || "medium",
+    });
+    const fs = hw.evaluateDualPhotoFrame(timeline, t);
     appState.splitGpu.renderFrame({
       topTransform: appState.topTransform,
       bottomTransform: appState.bottomTransform,
@@ -1038,6 +1058,9 @@
             loopShortMusic: true,
             durationSec: appState.dualDurationSec,
             beatTimes: appState.dualBeatTimes,
+            photo1KeyTimes: appState.dualPhoto1KeyTimes,
+            photo2BeatTimes: appState.dualPhoto2BeatTimes,
+            bpm: appState.dualBpm,
             dropTime: appState.dualDropTime,
             pulseStrength,
             quality,
@@ -1091,6 +1114,9 @@
         fd.append("bottom_transform", JSON.stringify(appState.bottomTransform));
         fd.append("duration_sec", String(appState.dualDurationSec));
         fd.append("beat_times", JSON.stringify(appState.dualBeatTimes));
+        fd.append("photo1_key_times", JSON.stringify(appState.dualPhoto1KeyTimes));
+        fd.append("photo2_beat_times", JSON.stringify(appState.dualPhoto2BeatTimes));
+        fd.append("bpm", String(appState.dualBpm || 124));
         fd.append("drop_time", String(appState.dualDropTime));
         fd.append("pulse_strength", pulseStrength);
         fd.append("quality", quality);
@@ -1237,10 +1263,11 @@
     loadPcSettings();
     updatePanAndSafeZoneUI();
 
-    // Initialize WebGL2 SplitBlurProcessor on #dual-preview-canvas
-    if (window.BeatCutDualHW?.SplitBlurProcessor) {
+    // Initialize WebGL2 PhotoMotionRenderer on #dual-preview-canvas
+    const DualRenderer = window.BeatCutDualHW?.PhotoMotionRenderer || window.BeatCutDualHW?.SplitBlurProcessor;
+    if (DualRenderer) {
       try {
-        appState.splitGpu = new window.BeatCutDualHW.SplitBlurProcessor($("dual-preview-canvas"));
+        appState.splitGpu = new DualRenderer($("dual-preview-canvas"));
         appState.splitGpu.resize(540, 960);
       } catch (err) {
         showToast(`Lỗi WebGL2 2 Ảnh: ${err.message}`, true);
@@ -1500,8 +1527,17 @@
       stopDualPreview();
       appState.dualDropTime = Number($("dual-drop-time").value);
       $("dual-drop-val").textContent = `${appState.dualDropTime.toFixed(1)}s`;
-      if (appState.dualFullAnalysis && window.BeatCutDualHW) {
-        $("dual-smart-summary").textContent = `Bắt đầu ${window.BeatCutDualHW.formatMinSec(appState.dualMusicStartOffset)} → Drop tại ${appState.dualDropTime.toFixed(1)}s`;
+      const hw = window.BeatCutDualHW;
+      if (hw?.buildBpmBeatGrid) {
+        const g = hw.buildBpmBeatGrid(appState.dualBeatTimes, appState.dualDropTime, appState.dualDurationSec);
+        appState.dualBpm = g.bpm;
+        appState.dualPhoto1KeyTimes = g.photo1KeyTimes;
+        appState.dualPhoto2BeatTimes = g.photo2BeatTimes;
+        appState.dualBeatTimes = g.beatTimes;
+        if (appState.dualFullAnalysis) {
+          $("dual-smart-summary").textContent = `Bắt đầu ${hw.formatMinSec(appState.dualMusicStartOffset)} → Drop tại ${appState.dualDropTime.toFixed(1)}s`;
+          $("dual-beat-info").textContent = `${g.bpm} BPM · ${g.photo2BeatTimes.length} nhịp Ảnh 2 · Drop: ${appState.dualDropTime.toFixed(1)}s`;
+        }
       }
       renderDualPreviewFrame(appState.dualDropTime);
     });

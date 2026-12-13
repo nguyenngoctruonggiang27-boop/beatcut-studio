@@ -15,7 +15,9 @@ from PIL import Image
 from assembler.color_filters import build_color_filter_chain
 from assembler.dual_photo_renderer import (
     analyze_beats_and_drop_audio,
-    compute_blur_pulse_state,
+    build_bpm_beat_grid,
+    build_dual_photo_timeline,
+    evaluate_dual_photo_frame,
     render_dual_photo_mp4,
 )
 from assembler.linear_renderer import build_instant_ffmpeg_command
@@ -39,31 +41,37 @@ def _make_wav(path: Path, dur: float = 2.0, sr: int = 44100) -> None:
 
 
 def test_blur_pulse_state_and_film_vintage_sharp_filter():
-    st0 = compute_blur_pulse_state(0.05, 10.0, [2.0, 7.0], 5.0)
-    assert st0["activePhoto"] == 0.0
-    assert st0["fadeDark"] > 0.5
-    assert st0["fadeBlur"] > 0.2
+    grid = build_bpm_beat_grid([1.0, 2.0, 5.0, 5.47, 5.94, 6.41], 5.0, 10.0)
+    assert 85 <= grid["bpm"] <= 155
+    assert grid["photo2BeatTimes"][0] == 5.0
 
-    st_fade_done = compute_blur_pulse_state(0.33, 10.0, [2.0, 7.0], 5.0)
-    assert st_fade_done["fadeDark"] == 0.0
+    p1_keys = [0.0, 0.7, 1.4, 2.1, 2.8, 3.5, 4.2, 4.9, 5.6]
+    p2_beats = [5.6, 6.1, 6.6, 7.1, 7.6, 8.1]
+    tl_light = build_dual_photo_timeline(10.0, 5.6, [], p1_keys, p2_beats, 128, "light")
+    tl_med = build_dual_photo_timeline(10.0, 5.6, [], p1_keys, p2_beats, 128, "medium")
+    tl_strong = build_dual_photo_timeline(10.0, 5.6, [], p1_keys, p2_beats, 128, "strong")
 
-    st_plus = compute_blur_pulse_state(2.2, 10.0, [2.0, 7.0], 5.0)
-    assert st_plus["activePhoto"] == 0.0
-    assert abs(st_plus["swayX"]) < 1e-6 or abs(st_plus["swayY"]) < 1e-6
+    st0 = evaluate_dual_photo_frame(tl_med, 0.0)
+    assert st0["activePhoto"] == 1.0 and st0["fadeAlpha"] == 0.0
+    assert evaluate_dual_photo_frame(tl_med, 0.33)["fadeAlpha"] == 1.0
+    assert abs(evaluate_dual_photo_frame(tl_med, 0.7)["offsetX"] - (-0.042)) < 1e-4
+    assert evaluate_dual_photo_frame(tl_med, 0.73)["blackFlashAlpha"] >= 0.32
+    assert abs(evaluate_dual_photo_frame(tl_med, 2.1)["offsetX"] - 0.042) < 1e-4
+    assert abs(evaluate_dual_photo_frame(tl_med, 3.5)["offsetY"] - 0.036) < 1e-4
 
-    st_cut = compute_blur_pulse_state(5.03, 10.0, [2.0, 7.0], 5.0)
-    assert st_cut["activePhoto"] == 1.0
-    assert st_cut["transitionBlur"] > 0.4
+    st_cut = evaluate_dual_photo_frame(tl_med, 5.6)
+    assert st_cut["activePhoto"] == 2.0 and st_cut["blackFlashAlpha"] >= 0.55
 
-    st_light = compute_blur_pulse_state(7.035, 10.0, [2.0, 7.0], 5.0, pulse_strength="light")
-    st_med = compute_blur_pulse_state(7.035, 10.0, [2.0, 7.0], 5.0, pulse_strength="medium")
-    st_strong = compute_blur_pulse_state(7.035, 10.0, [2.0, 7.0], 5.0, pulse_strength="strong")
-    assert st_med["swayY"] < -0.003
-    assert 1.0 < st_med["breathZoom"] <= 1.03
-    assert abs(st_light["swayY"]) < abs(st_med["swayY"]) < abs(st_strong["swayY"])
+    bl = evaluate_dual_photo_frame(tl_light, 6.625)
+    bm = evaluate_dual_photo_frame(tl_med, 6.625)
+    bs = evaluate_dual_photo_frame(tl_strong, 6.625)
+    assert bm["offsetX"] == 0.0
+    assert bl["offsetY"] < bm["offsetY"] < bs["offsetY"]
+    assert 1.10 < bm["scale"] <= 1.125
+    assert bm["blackFlashAlpha"] >= 0.40
 
-    st_out = compute_blur_pulse_state(9.95, 10.0, [2.0, 7.0], 5.0)
-    assert st_out["fadeDark"] > 0.5
+    st_out = evaluate_dual_photo_frame(tl_med, 9.95)
+    assert st_out["fadeAlpha"] < 0.45
 
     chain = build_color_filter_chain("film_vintage_sharp", 0.85)
     assert "curves=" in chain

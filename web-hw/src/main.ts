@@ -1,7 +1,7 @@
 import "./ui/styles.css";
 import { parseCubeLut } from "./gpu/cubeParser";
 import { COLOR_PRESETS, WebGL2ColorProcessor } from "./gpu/colorShader";
-import { SplitBlurProcessor } from "./gpu/splitBlurShader";
+import { PhotoMotionRenderer } from "./gpu/photoMotionShader";
 import { demuxMp4File } from "./engine/demuxer";
 import { scanBannersHardware } from "./engine/bannerDetector";
 import {
@@ -13,8 +13,8 @@ import {
 } from "./engine/audioEngine";
 import {
   analyzeFullTrackForDualPhoto,
+  buildBpmBeatGrid,
   buildTimelineSegments,
-  computeBlurPulseState,
   computeCutTimestamps,
   formatMinSec,
   nudgeSegmentEdge,
@@ -22,6 +22,7 @@ import {
   splitKeepAndBad,
   toggleSegmentKeep,
 } from "./engine/beatChoreographer";
+import { buildDualPhotoTimeline, evaluateDualPhotoFrame } from "./engine/keyframeTimeline";
 import { exportDualPhotoVideo, exportHardwareMp4 } from "./engine/exporter";
 import {
   deleteFavoriteTrack,
@@ -83,7 +84,7 @@ interface AppState {
   musicStartSec: number;
   customLutContent: string | null;
   gpu: WebGL2ColorProcessor | null;
-  splitGpu: SplitBlurProcessor | null;
+  splitGpu: PhotoMotionRenderer | null;
   bypassColor: boolean;
   exportAbort: AbortController | null;
   syncStopFn: (() => void) | null;
@@ -96,6 +97,9 @@ interface AppState {
   topTransform: PhotoTransform;
   bottomTransform: PhotoTransform;
   dualBeatTimes: number[];
+  dualPhoto1KeyTimes: number[];
+  dualPhoto2BeatTimes: number[];
+  dualBpm: number;
   dualDropTime: number;
   dualDurationSec: number;
   dualCurrentTimeSec: number;
@@ -135,6 +139,9 @@ const state: AppState = {
   topTransform: { panX: 0, panY: 0, zoom: 1.0 },
   bottomTransform: { panX: 0, panY: 0, zoom: 1.0 },
   dualBeatTimes: [],
+  dualPhoto1KeyTimes: [],
+  dualPhoto2BeatTimes: [],
+  dualBpm: 124,
   dualDropTime: 6.0,
   dualDurationSec: 15.0,
   dualCurrentTimeSec: 0,
@@ -274,7 +281,7 @@ function initGpuProcessors(): void {
   try {
     state.gpu = new WebGL2ColorProcessor(canvas);
     state.gpu.resize(640, 360);
-    state.splitGpu = new SplitBlurProcessor(dualCanvas);
+    state.splitGpu = new PhotoMotionRenderer(dualCanvas);
     state.splitGpu.resize(540, 960);
 
     if (typeof VideoEncoder === "undefined") {
@@ -323,13 +330,16 @@ function renderDualPreviewFrame(tSec?: number): void {
   if (!state.splitGpu) return;
   const t = tSec !== undefined ? tSec : state.dualCurrentTimeSec;
   state.dualCurrentTimeSec = t;
-  const fs = computeBlurPulseState(
-    t,
-    state.dualDurationSec,
-    state.dualBeatTimes,
-    state.dualDropTime,
-    $<HTMLSelectElement>("dual-pulse-strength").value as PulseStrength
-  );
+  const timeline = buildDualPhotoTimeline({
+    durationSec: state.dualDurationSec,
+    dropTime: state.dualDropTime,
+    beatTimes: state.dualBeatTimes,
+    photo1KeyTimes: state.dualPhoto1KeyTimes,
+    photo2BeatTimes: state.dualPhoto2BeatTimes,
+    bpm: state.dualBpm,
+    pulseStrength: $<HTMLSelectElement>("dual-pulse-strength").value as PulseStrength,
+  });
+  const fs = evaluateDualPhotoFrame(timeline, t);
   state.splitGpu.renderFrame({
     topTransform: state.topTransform,
     bottomTransform: state.bottomTransform,
@@ -612,8 +622,12 @@ function applyDualWindowFromOffset(offsetSec: number, preferredGlobalDrop?: numb
 
   if (!analysis) {
     state.dualMusicStartOffset = 0;
-    state.dualBeatTimes = [];
     state.dualDropTime = Math.min(Number(dropSlider.max), Number((dur * 0.42).toFixed(1)));
+    const fallbackGrid = buildBpmBeatGrid([], state.dualDropTime, dur);
+    state.dualBpm = fallbackGrid.bpm;
+    state.dualPhoto1KeyTimes = fallbackGrid.photo1KeyTimes;
+    state.dualPhoto2BeatTimes = fallbackGrid.photo2BeatTimes;
+    state.dualBeatTimes = fallbackGrid.beatTimes;
     startSlider.value = "0";
     $("dual-music-start-val").textContent = "0:00.0";
     dropSlider.value = state.dualDropTime.toFixed(1);
@@ -627,6 +641,9 @@ function applyDualWindowFromOffset(offsetSec: number, preferredGlobalDrop?: numb
 
   const sliced = sliceDualWindow(analysis, offsetSec, preferredGlobalDrop);
   state.dualMusicStartOffset = sliced.musicStartOffset;
+  state.dualBpm = sliced.bpm;
+  state.dualPhoto1KeyTimes = sliced.photo1KeyTimes;
+  state.dualPhoto2BeatTimes = sliced.photo2BeatTimes;
   state.dualBeatTimes = sliced.beatTimes;
   state.dualDropTime = Math.min(Number(dropSlider.max), Math.max(0.5, sliced.dropTime));
 
@@ -645,7 +662,7 @@ function applyDualWindowFromOffset(offsetSec: number, preferredGlobalDrop?: numb
   }
 
   $("dual-smart-summary").textContent = `Bắt đầu ${formatMinSec(state.dualMusicStartOffset)} → Drop tại ${state.dualDropTime.toFixed(1)}s`;
-  $("dual-beat-info").textContent = `${sliced.beatTimes.length} nhịp beat · Drop chuyển Ảnh 2: ${state.dualDropTime.toFixed(1)}s`;
+  $("dual-beat-info").textContent = `${sliced.bpm} BPM · ${sliced.photo2BeatTimes.length} nhịp Ảnh 2 · Drop: ${state.dualDropTime.toFixed(1)}s`;
   renderDualPreviewFrame(state.dualCurrentTimeSec);
 }
 
@@ -1150,8 +1167,25 @@ function wireEvents(): void {
     stopDualPreview();
     state.dualDropTime = Number($<HTMLInputElement>("dual-drop-time").value);
     $("dual-drop-val").textContent = `${state.dualDropTime.toFixed(1)}s`;
+    const grid = buildBpmBeatGrid(
+      state.dualFullAnalysis
+        ? state.dualFullAnalysis.allBeatTimes
+            .filter((b) => b >= state.dualMusicStartOffset + 0.1 && b <= state.dualMusicStartOffset + state.dualDurationSec - 0.1)
+            .map((b) => Number((b - state.dualMusicStartOffset).toFixed(3)))
+        : state.dualBeatTimes,
+      state.dualDropTime,
+      state.dualDurationSec,
+      state.dualFullAnalysis?.bassFluxEnv,
+      state.dualFullAnalysis?.envFrameDt ?? 0.02,
+      state.dualMusicStartOffset
+    );
+    state.dualBpm = grid.bpm;
+    state.dualPhoto1KeyTimes = grid.photo1KeyTimes;
+    state.dualPhoto2BeatTimes = grid.photo2BeatTimes;
+    state.dualBeatTimes = grid.beatTimes;
     if (state.dualFullAnalysis) {
       $("dual-smart-summary").textContent = `Bắt đầu ${formatMinSec(state.dualMusicStartOffset)} → Drop tại ${state.dualDropTime.toFixed(1)}s`;
+      $("dual-beat-info").textContent = `${grid.bpm} BPM · ${grid.photo2BeatTimes.length} nhịp Ảnh 2 · Drop: ${state.dualDropTime.toFixed(1)}s`;
     }
     renderDualPreviewFrame(state.dualDropTime);
   });
@@ -1517,6 +1551,9 @@ function wireEvents(): void {
         forceFallbackAudio,
         durationSec: state.dualDurationSec,
         beatTimes: state.dualBeatTimes,
+        photo1KeyTimes: state.dualPhoto1KeyTimes,
+        photo2BeatTimes: state.dualPhoto2BeatTimes,
+        bpm: state.dualBpm,
         dropTime: state.dualDropTime,
         pulseStrength: $<HTMLSelectElement>("dual-pulse-strength").value as PulseStrength,
         quality: $<HTMLSelectElement>("dual-quality").value as DualPhotoQuality,

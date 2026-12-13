@@ -12,8 +12,8 @@ import { buildAacAudioSpecificConfig, stripAdtsHeaderIfPresent } from "../engine
 import {
   analyzeBeatsAndDrop,
   analyzeFullTrackForDualPhoto,
+  buildBpmBeatGrid,
   buildTimelineSegments,
-  computeBlurPulseState,
   computeCutTimestamps,
   formatMinSec,
   nudgeSegmentEdge,
@@ -21,6 +21,7 @@ import {
   splitKeepAndBad,
   toggleSegmentKeep,
 } from "../engine/beatChoreographer";
+import { buildDualPhotoTimeline, evaluateDualPhotoFrame } from "../engine/keyframeTimeline";
 import { DEFAULT_USER_SETTINGS, loadUserSettings, saveUserSettings } from "../engine/storage";
 import {
   computeGameAudioTrimWindow,
@@ -302,40 +303,89 @@ describe("BeatCut Hardware Edition Core Engine", () => {
     expect(res.dropTime).toBeGreaterThanOrEqual(12 * 0.25);
     expect(res.dropTime).toBeLessThanOrEqual(12 * 0.70 + 0.15);
 
-    const stIntro0 = computeBlurPulseState(0.05, 12, res.beatTimes, 6.0);
-    expect(stIntro0.activePhoto).toBe(0);
-    expect(stIntro0.fadeDark).toBeGreaterThan(0.5);
-    expect(stIntro0.fadeBlur).toBeGreaterThan(0.2);
+    // BPM Beat Grid anchored to dropTime + CapCut Keyframe Timeline Engine
+    const grid128 = buildBpmBeatGrid(res.beatTimes, 6.0, 12);
+    expect(grid128.bpm).toBeGreaterThanOrEqual(85);
+    expect(grid128.bpm).toBeLessThanOrEqual(155);
+    expect(grid128.photo2BeatTimes[0]).toBe(6.0);
+    for (let i = 1; i < grid128.photo2BeatTimes.length; i++) {
+      const gap = grid128.photo2BeatTimes[i] - grid128.photo2BeatTimes[i - 1];
+      expect(gap).toBeLessThanOrEqual(0.8);
+      expect(gap).toBeGreaterThanOrEqual(0.36);
+    }
+    const p2Rate = grid128.photo2BeatTimes.length / (12.0 - 6.0);
+    expect(p2Rate).toBeGreaterThanOrEqual(1.4);
+    expect(p2Rate).toBeLessThanOrEqual(2.5);
+    for (let i = 1; i < grid128.photo1KeyTimes.length - 1; i++) {
+      const step = grid128.photo1KeyTimes[i + 1] - grid128.photo1KeyTimes[i];
+      expect(step).toBeGreaterThanOrEqual(0.5);
+      expect(step).toBeLessThanOrEqual(0.78);
+    }
 
-    const stAfterFade = computeBlurPulseState(0.33, 12, res.beatTimes, 6.0);
-    expect(stAfterFade.fadeDark).toBe(0);
+    // Explicit Plus (+) keyframe positions & Black Flash checks
+    const p1Manual = [0, 0.7, 1.4, 2.1, 2.8, 3.5, 4.2, 4.9, 5.6];
+    const p2Manual = [5.6, 6.1, 6.6, 7.1, 7.6, 8.1];
+    const tlMed = buildDualPhotoTimeline({
+      durationSec: 12,
+      dropTime: 5.6,
+      beatTimes: [],
+      photo1KeyTimes: p1Manual,
+      photo2BeatTimes: p2Manual,
+      pulseStrength: "medium",
+    });
+    const tlLight = buildDualPhotoTimeline({
+      durationSec: 12,
+      dropTime: 5.6,
+      beatTimes: [],
+      photo1KeyTimes: p1Manual,
+      photo2BeatTimes: p2Manual,
+      pulseStrength: "light",
+    });
+    const tlStrong = buildDualPhotoTimeline({
+      durationSec: 12,
+      dropTime: 5.6,
+      beatTimes: [],
+      photo1KeyTimes: p1Manual,
+      photo2BeatTimes: p2Manual,
+      pulseStrength: "strong",
+    });
 
-    // Photo 1 (t < dropTime): smooth orthogonal Plus (+) motion
-    const stPlus = computeBlurPulseState(2.2, 12, [2.0, 8.0], 6.0);
-    expect(stPlus.activePhoto).toBe(0);
-    expect(Math.abs(stPlus.swayX) < 1e-6 || Math.abs(stPlus.swayY) < 1e-6).toBe(true);
-    expect(Math.max(Math.abs(stPlus.swayX), Math.abs(stPlus.swayY))).toBeLessThanOrEqual(0.016);
+    const stIntro0 = evaluateDualPhotoFrame(tlMed, 0.0);
+    expect(stIntro0.activePhoto).toBe(1);
+    expect(stIntro0.fadeAlpha).toBe(0);
+    const stIntroDone = evaluateDualPhotoFrame(tlMed, 0.33);
+    expect(stIntroDone.fadeAlpha).toBe(1);
 
-    // Cut at dropTime: switches to Photo 2 with short 0.17s transition blur
-    const stCut = computeBlurPulseState(6.03, 12, [2.0, 8.0], 6.0);
-    expect(stCut.activePhoto).toBe(1);
-    expect(stCut.transitionBlur).toBeGreaterThan(0.4);
+    // KF1 Left (-0.042, 0), KF3 Right (+0.042, 0), KF5 Up (0, +0.036), KF7 Down (0, -0.036)
+    expect(evaluateDualPhotoFrame(tlMed, 0.7).offsetX).toBeCloseTo(-0.042, 4);
+    expect(evaluateDualPhotoFrame(tlMed, 0.73).blackFlashAlpha).toBeGreaterThanOrEqual(0.32);
+    expect(evaluateDualPhotoFrame(tlMed, 1.4).offsetX).toBeCloseTo(0, 4);
+    expect(evaluateDualPhotoFrame(tlMed, 2.1).offsetX).toBeCloseTo(0.042, 4);
+    expect(evaluateDualPhotoFrame(tlMed, 3.5).offsetY).toBeCloseTo(0.036, 4);
+    expect(evaluateDualPhotoFrame(tlMed, 4.9).offsetY).toBeCloseTo(-0.036, 4);
 
-    // Beat inside Photo 2: subtle ~10-unit upward kick (swayY < 0), zoom <= 1.5%, bounded strength scaling
-    const stLight = computeBlurPulseState(8.035, 12, [2.0, 8.0], 6.0, "light");
-    const stMed = computeBlurPulseState(8.035, 12, [2.0, 8.0], 6.0, "medium");
-    const stStrong = computeBlurPulseState(8.035, 12, [2.0, 8.0], 6.0, "strong");
-    expect(stMed.activePhoto).toBe(1);
-    expect(stMed.swayY).toBeLessThan(-0.003);
-    expect(stMed.breathZoom).toBeGreaterThan(1.0);
-    expect(stMed.breathZoom).toBeLessThanOrEqual(1.03);
-    expect(Math.abs(stLight.swayY)).toBeLessThan(Math.abs(stMed.swayY));
-    expect(Math.abs(stMed.swayY)).toBeLessThan(Math.abs(stStrong.swayY));
-    expect(stStrong.breathZoom).toBeLessThanOrEqual(1.035);
+    // Drop cut Black Flash = 0.60 on cut and holds through 25ms
+    const stCut = evaluateDualPhotoFrame(tlMed, 5.6);
+    expect(stCut.activePhoto).toBe(2);
+    expect(stCut.blackFlashAlpha).toBeCloseTo(0.6, 2);
+    expect(evaluateDualPhotoFrame(tlMed, 5.625).blackFlashAlpha).toBeCloseTo(0.6, 2);
 
-    // Ending 0.40s smooth fade-out
-    const stOutro = computeBlurPulseState(11.95, 12, [2.0, 8.0], 6.0);
-    expect(stOutro.fadeDark).toBeGreaterThan(0.5);
+    // Photo 2 beat kick: +offsetY UPWARD, offsetX == 0, zoom 1.100 -> 1.124, Black Flash 0.44
+    const stBeatL = evaluateDualPhotoFrame(tlLight, 6.625);
+    const stBeatM = evaluateDualPhotoFrame(tlMed, 6.625);
+    const stBeatS = evaluateDualPhotoFrame(tlStrong, 6.625);
+    expect(stBeatM.offsetX).toBe(0);
+    expect(stBeatM.offsetY).toBeGreaterThan(0.01);
+    expect(stBeatM.scale).toBeGreaterThan(1.115);
+    expect(stBeatM.scale).toBeLessThanOrEqual(1.125);
+    expect(stBeatM.blackFlashAlpha).toBeCloseTo(0.44, 2);
+    expect(stBeatM.motionBlurY).toBeLessThanOrEqual(0.0025);
+    expect(stBeatL.offsetY).toBeLessThan(stBeatM.offsetY);
+    expect(stBeatM.offsetY).toBeLessThan(stBeatS.offsetY);
+
+    // Outro 0.40s smooth fade-out
+    const stOutro = evaluateDualPhotoFrame(tlMed, 11.95);
+    expect(stOutro.fadeAlpha).toBeLessThan(0.45);
 
     // Ambient steady vocal tone without bass kicks should not spam false beat pulses
     const ambient = new Float32Array(sr * 6);

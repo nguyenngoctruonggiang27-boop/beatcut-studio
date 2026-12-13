@@ -1,11 +1,12 @@
 import { ArrayBufferTarget, Muxer } from "mp4-muxer";
 import { parseCubeLut } from "../gpu/cubeParser";
 import { WebGL2ColorProcessor } from "../gpu/colorShader";
-import { SplitBlurProcessor } from "../gpu/splitBlurShader";
+import { PhotoMotionRenderer } from "../gpu/photoMotionShader";
 import { encodePcmToAacLC, type AacEncodeOutput } from "./aacUtils";
 import { buildGopDecodeRanges, resolveTargetFps } from "./demuxer";
 import { audioBufferToStereoPCM, mixStereoAudioPCM, renderMixedAudioPCM } from "./audioEngine";
-import { computeBlurPulseState, computeCutTimestamps } from "./beatChoreographer";
+import { computeCutTimestamps } from "./beatChoreographer";
+import { buildDualPhotoTimeline, evaluateDualPhotoFrame } from "./keyframeTimeline";
 import type {
   AspectMode,
   DualPhotoExportOptions,
@@ -452,13 +453,23 @@ export async function exportDualPhotoVideo(opts: DualPhotoExportOptions): Promis
   });
 
   const gpuCanvas = createGpuCanvas(outW, outH);
-  const gpu = new SplitBlurProcessor(gpuCanvas);
+  const gpu = new PhotoMotionRenderer(gpuCanvas);
   gpu.resize(outW, outH);
   gpu.setTopImage(opts.topImage, opts.topImage.width, opts.topImage.height);
   gpu.setBottomImage(opts.bottomImage, opts.bottomImage.width, opts.bottomImage.height);
   if (opts.colorFilter === "custom_cube" && opts.customLutContent) {
     gpu.setCustomCubeLut(parseCubeLut(opts.customLutContent));
   }
+
+  const timeline = buildDualPhotoTimeline({
+    durationSec,
+    dropTime: opts.dropTime,
+    beatTimes: opts.beatTimes,
+    photo1KeyTimes: opts.photo1KeyTimes,
+    photo2BeatTimes: opts.photo2BeatTimes,
+    bpm: opts.bpm,
+    pulseStrength: opts.pulseStrength ?? "medium",
+  });
 
   let encError: Error | null = null;
   const videoEncoder = new VideoEncoder({
@@ -483,13 +494,7 @@ export async function exportDualPhotoVideo(opts: DualPhotoExportOptions): Promis
       }
 
       const tSec = f / targetFps;
-      const frameState = computeBlurPulseState(
-        tSec,
-        durationSec,
-        opts.beatTimes,
-        opts.dropTime,
-        opts.pulseStrength ?? "medium"
-      );
+      const frameState = evaluateDualPhotoFrame(timeline, tSec);
       gpu.renderFrame({
         topTransform: opts.topTransform,
         bottomTransform: opts.bottomTransform,
