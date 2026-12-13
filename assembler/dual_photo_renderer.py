@@ -468,6 +468,7 @@ def render_dual_photo_mp4(
     color_filter: ColorFilterId = "film_vintage_sharp",
     color_intensity: float = 0.85,
     music_volume: float = 1.0,
+    music_start_sec: float = 0.0,
     progress_cb: Callable[[float, str], None] | None = None,
 ) -> Path:
     """Render calibrated 9:16 Dual-Photo Split Blur-Pulse MP4 via local FFmpeg pipe."""
@@ -540,11 +541,23 @@ def render_dual_photo_mp4(
     if has_audio:
         a_path = Path(audio_path)
         ap = probe_media(a_path)
-        if ap.duration_sec > 0.2 and ap.duration_sec < dur - 0.05:
-            cmd.extend(["-stream_loop", "-1"])
-        cmd.extend(["-i", str(a_path)])
-        fade_d = min(0.8, dur * 0.2)
-        fade_st = max(0.0, dur - fade_d)
+        m_start = max(0.0, float(music_start_sec))
+        if ap.duration_sec > 0.2 and m_start >= ap.duration_sec - 0.1:
+            m_start = max(0.0, ap.duration_sec - min(dur, ap.duration_sec * 0.5))
+
+        need_loop = bool(ap.duration_sec > 0.2 and (ap.duration_sec - m_start) < dur - 0.05)
+        if need_loop:
+            cmd.extend(["-stream_loop", "-1", "-i", str(a_path)])
+            trim_filter = f"atrim=start={m_start:.4f},asetpts=PTS-STARTPTS,atrim=0:{dur:.4f},asetpts=PTS-STARTPTS"
+        else:
+            if m_start > 0.005:
+                cmd.extend(["-ss", f"{m_start:.4f}"])
+            cmd.extend(["-t", f"{dur + 0.1:.4f}", "-i", str(a_path)])
+            trim_filter = f"atrim=0:{dur:.4f},asetpts=PTS-STARTPTS"
+
+        fade_in_d = min(0.08, dur * 0.05)
+        fade_out_d = min(0.50, dur * 0.2)
+        fade_out_st = max(0.0, dur - fade_out_d)
         cmd.extend(
             [
                 "-map",
@@ -552,7 +565,7 @@ def render_dual_photo_mp4(
                 "-map",
                 "1:a:0",
                 "-af",
-                f"atrim=0:{dur:.4f},asetpts=PTS-STARTPTS,afade=t=out:st={fade_st:.3f}:d={fade_d:.3f},volume={max(0.0, min(2.0, music_volume)):.3f}",
+                f"{trim_filter},afade=t=in:st=0:d={fade_in_d:.3f},afade=t=out:st={fade_out_st:.3f}:d={fade_out_d:.3f},volume={max(0.0, min(2.0, music_volume)):.3f}",
                 "-c:a",
                 "aac",
                 "-b:a",

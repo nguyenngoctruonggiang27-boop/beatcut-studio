@@ -239,6 +239,23 @@
               </div>
             </div>
 
+            <label class="field-label" for="dual-music-mode">Điểm vào nhạc</label>
+            <select id="dual-music-mode" class="input-select">
+              <option value="auto_drop" selected>Tự động canh khúc dạo + Drop</option>
+              <option value="start_zero">Lấy từ đầu bài (0:00)</option>
+            </select>
+
+            <div class="vault-head">
+              <span class="dz-sub" id="dual-smart-summary">Chưa nạp nhạc · Tự tìm đoạn build-up &amp; Drop</span>
+              <button id="btn-dual-next-drop" class="btn btn-ghost btn-xs hidden" type="button">Đổi khúc Drop khác</button>
+            </div>
+
+            <div class="slider-row">
+              <span>Vào nhạc</span>
+              <input type="range" id="dual-music-start" min="0" max="0" step="0.1" value="0" />
+              <span id="dual-music-start-val">0:00.0</span>
+            </div>
+
             <div class="slider-row">
               <span>Điểm Drop</span>
               <input type="range" id="dual-drop-time" min="0.5" max="30" step="0.1" value="6.0" />

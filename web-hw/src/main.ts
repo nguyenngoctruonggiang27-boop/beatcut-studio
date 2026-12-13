@@ -12,11 +12,13 @@ import {
   scanMusicPCM,
 } from "./engine/audioEngine";
 import {
-  analyzeBeatsAndDrop,
+  analyzeFullTrackForDualPhoto,
   buildTimelineSegments,
   computeBlurPulseState,
   computeCutTimestamps,
+  formatMinSec,
   nudgeSegmentEdge,
+  sliceDualWindow,
   splitKeepAndBad,
   toggleSegmentKeep,
 } from "./engine/beatChoreographer";
@@ -34,9 +36,11 @@ import type {
   ColorFilterId,
   CutSegment,
   DemuxedVideoTrack,
+  DualMusicStartMode,
   DualPhotoDurationMode,
   DualPhotoQuality,
   FavoriteTrackMeta,
+  FullTrackDualAnalysis,
   ImpactMode,
   MusicScanResult,
   PhotoTransform,
@@ -95,6 +99,9 @@ interface AppState {
   dualDropTime: number;
   dualDurationSec: number;
   dualCurrentTimeSec: number;
+  dualMusicStartOffset: number;
+  dualFullAnalysis: FullTrackDualAnalysis | null;
+  dualActiveCandIdx: number;
   dualPlay: DualPlaySession | null;
 }
 
@@ -131,6 +138,9 @@ const state: AppState = {
   dualDropTime: 6.0,
   dualDurationSec: 15.0,
   dualCurrentTimeSec: 0,
+  dualMusicStartOffset: 0,
+  dualFullAnalysis: null,
+  dualActiveCandIdx: 0,
   dualPlay: null,
 };
 
@@ -509,10 +519,13 @@ function startDualPreview(): void {
       source.buffer = state.musicAudio;
       source.loop = true;
       const gain = ctx.createGain();
-      gain.gain.value = Math.min(1.5, Number($<HTMLInputElement>("dual-vol-music").value) / 100);
+      const targetVol = Math.min(1.5, Number($<HTMLInputElement>("dual-vol-music").value) / 100);
+      gain.gain.setValueAtTime(0, ctx.currentTime);
+      gain.gain.linearRampToValueAtTime(targetVol, ctx.currentTime + 0.04);
       source.connect(gain);
       gain.connect(ctx.destination);
-      const offsetInAudio = startOffset % Math.max(0.1, state.musicAudio.duration);
+      const audioDur = Math.max(0.1, state.musicAudio.duration);
+      const offsetInAudio = (state.dualMusicStartOffset + startOffset) % audioDur;
       source.start(0, offsetInAudio);
     } catch {
       // Fallback visual-only preview if audio device blocked
@@ -591,6 +604,51 @@ function switchMode(mode: AppMode): void {
   }
 }
 
+function applyDualWindowFromOffset(offsetSec: number, preferredGlobalDrop?: number): void {
+  const analysis = state.dualFullAnalysis;
+  const dropSlider = $<HTMLInputElement>("dual-drop-time");
+  const startSlider = $<HTMLInputElement>("dual-music-start");
+  const dur = state.dualDurationSec;
+
+  if (!analysis) {
+    state.dualMusicStartOffset = 0;
+    state.dualBeatTimes = [];
+    state.dualDropTime = Math.min(Number(dropSlider.max), Number((dur * 0.42).toFixed(1)));
+    startSlider.value = "0";
+    $("dual-music-start-val").textContent = "0:00.0";
+    dropSlider.value = state.dualDropTime.toFixed(1);
+    $("dual-drop-val").textContent = `${state.dualDropTime.toFixed(1)}s`;
+    $("dual-smart-summary").textContent = "Chưa nạp nhạc · Tự tìm đoạn build-up & Drop";
+    $("btn-dual-next-drop").classList.add("hidden");
+    $("dual-beat-info").textContent = `Chế độ ${dur.toFixed(1)}s · Chọn nhạc để tự bắt nhịp & Drop`;
+    renderDualPreviewFrame(state.dualCurrentTimeSec);
+    return;
+  }
+
+  const sliced = sliceDualWindow(analysis, offsetSec, preferredGlobalDrop);
+  state.dualMusicStartOffset = sliced.musicStartOffset;
+  state.dualBeatTimes = sliced.beatTimes;
+  state.dualDropTime = Math.min(Number(dropSlider.max), Math.max(0.5, sliced.dropTime));
+
+  startSlider.value = state.dualMusicStartOffset.toFixed(1);
+  $("dual-music-start-val").textContent = formatMinSec(state.dualMusicStartOffset);
+  dropSlider.value = state.dualDropTime.toFixed(1);
+  $("dual-drop-val").textContent = `${state.dualDropTime.toFixed(1)}s`;
+
+  const cands = analysis.dropCandidates;
+  const nextBtn = $("btn-dual-next-drop");
+  if (cands.length >= 2) {
+    nextBtn.classList.remove("hidden");
+    nextBtn.textContent = `Đổi khúc Drop (${state.dualActiveCandIdx + 1}/${cands.length})`;
+  } else {
+    nextBtn.classList.add("hidden");
+  }
+
+  $("dual-smart-summary").textContent = `Bắt đầu ${formatMinSec(state.dualMusicStartOffset)} → Drop tại ${state.dualDropTime.toFixed(1)}s`;
+  $("dual-beat-info").textContent = `${sliced.beatTimes.length} nhịp beat · Drop chuyển Ảnh 2: ${state.dualDropTime.toFixed(1)}s`;
+  renderDualPreviewFrame(state.dualCurrentTimeSec);
+}
+
 function recomputeDualDurationAndBeats(): void {
   const mode = $<HTMLSelectElement>("dual-duration").value as DualPhotoDurationMode;
   const audioDur = state.musicAudio?.duration ?? 15;
@@ -608,23 +666,26 @@ function recomputeDualDurationAndBeats(): void {
 
   const dropSlider = $<HTMLInputElement>("dual-drop-time");
   dropSlider.max = String(Math.max(1, dur - 0.5).toFixed(1));
+  const startSlider = $<HTMLInputElement>("dual-music-start");
+  startSlider.max = state.musicAudio ? String(Math.max(0, audioDur - 1.0).toFixed(1)) : "0";
 
   if (state.musicAudio) {
     const mono = audioBufferToMono(state.musicAudio);
-    const choreo = analyzeBeatsAndDrop(mono, state.musicAudio.sampleRate, dur);
-    state.dualBeatTimes = choreo.beatTimes;
-    state.dualDropTime = Math.min(Number(dropSlider.max), choreo.dropTime);
-    dropSlider.value = state.dualDropTime.toFixed(1);
-    $("dual-drop-val").textContent = `${state.dualDropTime.toFixed(1)}s`;
-    $("dual-beat-info").textContent = `${choreo.beatTimes.length} nhịp beat · Drop chuyển Ảnh 2: ${state.dualDropTime.toFixed(1)}s`;
+    const analysis = analyzeFullTrackForDualPhoto(mono, state.musicAudio.sampleRate, dur);
+    state.dualFullAnalysis = analysis;
+    state.dualActiveCandIdx = 0;
+    const startMode = $<HTMLSelectElement>("dual-music-mode").value as DualMusicStartMode;
+    if (startMode === "auto_drop") {
+      const c0 = analysis.dropCandidates[0];
+      applyDualWindowFromOffset(c0.musicStartOffset, c0.globalDropTime);
+    } else {
+      applyDualWindowFromOffset(0);
+    }
   } else {
-    state.dualBeatTimes = [];
-    state.dualDropTime = Math.min(Number(dropSlider.max), Number((dur * 0.42).toFixed(1)));
-    dropSlider.value = state.dualDropTime.toFixed(1);
-    $("dual-drop-val").textContent = `${state.dualDropTime.toFixed(1)}s`;
-    $("dual-beat-info").textContent = `Chế độ ${dur.toFixed(1)}s · Chọn nhạc để tự bắt nhịp & Drop`;
+    state.dualFullAnalysis = null;
+    state.dualActiveCandIdx = 0;
+    applyDualWindowFromOffset(0);
   }
-  renderDualPreviewFrame(state.dualCurrentTimeSec);
 }
 
 function syncAudioLoadedUI(name: string): void {
@@ -838,6 +899,7 @@ function applyPersistedSettings(): void {
   $<HTMLSelectElement>("dual-duration").value = s.dualDurationMode;
   $<HTMLSelectElement>("dual-quality").value = s.dualQuality;
   $<HTMLSelectElement>("dual-pulse-strength").value = s.dualPulseStrength;
+  $<HTMLSelectElement>("dual-music-mode").value = s.dualMusicStartMode;
   updateSafeZoneVisibility();
 }
 
@@ -856,6 +918,7 @@ function persistCurrentSettings(): void {
     dualDurationMode: $<HTMLSelectElement>("dual-duration").value as DualPhotoDurationMode,
     dualQuality: $<HTMLSelectElement>("dual-quality").value as DualPhotoQuality,
     dualPulseStrength: $<HTMLSelectElement>("dual-pulse-strength").value as PulseStrength,
+    dualMusicStartMode: $<HTMLSelectElement>("dual-music-mode").value as DualMusicStartMode,
   });
 }
 
@@ -1054,9 +1117,42 @@ function wireEvents(): void {
     persistCurrentSettings();
     renderDualPreviewFrame();
   });
+  $("dual-music-mode").addEventListener("change", () => {
+    stopDualPreview();
+    persistCurrentSettings();
+    if (!state.dualFullAnalysis) return;
+    const m = $<HTMLSelectElement>("dual-music-mode").value as DualMusicStartMode;
+    if (m === "auto_drop") {
+      const cands = state.dualFullAnalysis.dropCandidates;
+      const cand = cands[state.dualActiveCandIdx % cands.length];
+      applyDualWindowFromOffset(cand.musicStartOffset, cand.globalDropTime);
+    } else {
+      applyDualWindowFromOffset(0);
+    }
+  });
+  $("btn-dual-next-drop").addEventListener("click", () => {
+    stopDualPreview();
+    const analysis = state.dualFullAnalysis;
+    if (!analysis || analysis.dropCandidates.length < 2) return;
+    state.dualActiveCandIdx = (state.dualActiveCandIdx + 1) % analysis.dropCandidates.length;
+    $<HTMLSelectElement>("dual-music-mode").value = "auto_drop";
+    persistCurrentSettings();
+    const cand = analysis.dropCandidates[state.dualActiveCandIdx];
+    applyDualWindowFromOffset(cand.musicStartOffset, cand.globalDropTime);
+    showToast(`Đã chuyển sang ${cand.label} · Bắt đầu ${formatMinSec(state.dualMusicStartOffset)}`);
+  });
+  $("dual-music-start").addEventListener("input", () => {
+    stopDualPreview();
+    const val = Number($<HTMLInputElement>("dual-music-start").value);
+    applyDualWindowFromOffset(val);
+  });
   $("dual-drop-time").addEventListener("input", () => {
+    stopDualPreview();
     state.dualDropTime = Number($<HTMLInputElement>("dual-drop-time").value);
     $("dual-drop-val").textContent = `${state.dualDropTime.toFixed(1)}s`;
+    if (state.dualFullAnalysis) {
+      $("dual-smart-summary").textContent = `Bắt đầu ${formatMinSec(state.dualMusicStartOffset)} → Drop tại ${state.dualDropTime.toFixed(1)}s`;
+    }
     renderDualPreviewFrame(state.dualDropTime);
   });
 
@@ -1415,7 +1511,7 @@ function wireEvents(): void {
         topTransform: { ...state.topTransform },
         bottomTransform: { ...state.bottomTransform },
         musicAudio: state.musicAudio,
-        musicStartSec: 0,
+        musicStartSec: state.dualMusicStartOffset,
         musicVolume: Number($<HTMLInputElement>("dual-vol-music").value) / 100,
         loopShortMusic: true,
         forceFallbackAudio,

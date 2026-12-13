@@ -1465,6 +1465,7 @@ async def api_dual_photo_export(
     color_filter: ColorFilterId = Form("film_vintage_sharp"),
     color_intensity: float = Form(0.85),
     music_volume: float = Form(1.0),
+    music_start_sec: float = Form(0.0),
 ) -> dict[str, Any]:
     """FFmpeg PC local fallback/primary renderer for 2 Ảnh Giật Mờ (H.264 yuv420p + AAC stereo)."""
     sess = _get_session(request)
@@ -1521,6 +1522,7 @@ async def api_dual_photo_export(
                 color_filter=color_filter,
                 color_intensity=float(color_intensity),
                 music_volume=float(music_volume),
+                music_start_sec=float(music_start_sec),
                 progress_cb=lambda pct, msg: state.set_progress("dual_photo", pct, msg, sid=sid),
             )
     except Exception as exc:

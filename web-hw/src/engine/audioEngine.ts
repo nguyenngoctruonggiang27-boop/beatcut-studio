@@ -722,6 +722,9 @@ export function mixStereoAudioPCM(opts: {
   musicVolume: number;
   gameAudioOffsetMs: number;
   loopShortMusic?: boolean;
+  respectExactMusicStart?: boolean;
+  fadeInSec?: number;
+  fadeOutSec?: number;
   targetSampleRate?: number;
 }): MixedAudioPCM | null {
   const totalDur = opts.keepSegments.reduce((acc, s) => acc + Math.max(0, s.end - s.start), 0);
@@ -768,15 +771,23 @@ export function mixStereoAudioPCM(opts: {
     const mDur = mLen / mSr;
 
     let mStart = Math.max(0, Math.min(opts.musicStartSec, Math.max(0, mDur - 0.05)));
-    if (mDur <= totalDur || mDur - mStart < totalDur) {
+    if (!opts.respectExactMusicStart && (mDur <= totalDur || mDur - mStart < totalDur)) {
       mStart = Math.max(0, mDur - totalDur);
     }
 
-    const fadeInFrames = mStart > 0.1 ? Math.min(Math.round(0.2 * targetSr), Math.floor(totalFrames * 0.2)) : 0;
+    const fadeInFrames =
+      opts.fadeInSec !== undefined
+        ? opts.fadeInSec > 0
+          ? Math.min(Math.round(opts.fadeInSec * targetSr), Math.floor(totalFrames * 0.2))
+          : 0
+        : mStart > 0.1
+          ? Math.min(Math.round(0.2 * targetSr), Math.floor(totalFrames * 0.2))
+          : 0;
     const loopMusic = opts.loopShortMusic !== false;
 
     if (loopMusic) {
-      const fadeOutFrames = Math.min(Math.round(0.6 * targetSr), Math.floor(totalFrames * 0.25));
+      const targetFadeOut = opts.fadeOutSec !== undefined ? opts.fadeOutSec : 0.6;
+      const fadeOutFrames = Math.min(Math.round(targetFadeOut * targetSr), Math.floor(totalFrames * 0.25));
       const fadeOutStart = Math.max(0, totalFrames - fadeOutFrames);
       const xfadeFrames = Math.min(Math.round(0.08 * targetSr), Math.floor(mLen * 0.15));
 
@@ -806,7 +817,8 @@ export function mixStereoAudioPCM(opts: {
     } else {
       const playDur = Math.min(totalDur, Math.max(0, mDur - mStart));
       const musicFrames = Math.min(totalFrames, Math.max(0, Math.floor(playDur * targetSr)));
-      const fadeOutFrames = Math.min(Math.round(0.5 * targetSr), Math.floor(musicFrames * 0.25));
+      const targetFadeOut = opts.fadeOutSec !== undefined ? opts.fadeOutSec : 0.5;
+      const fadeOutFrames = Math.min(Math.round(targetFadeOut * targetSr), Math.floor(musicFrames * 0.25));
       const fadeOutStart = Math.max(0, musicFrames - fadeOutFrames);
 
       for (let i = 0; i < musicFrames; i++) {

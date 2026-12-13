@@ -11,10 +11,13 @@ import {
 import { buildAacAudioSpecificConfig, stripAdtsHeaderIfPresent } from "../engine/aacUtils";
 import {
   analyzeBeatsAndDrop,
+  analyzeFullTrackForDualPhoto,
   buildTimelineSegments,
   computeBlurPulseState,
   computeCutTimestamps,
+  formatMinSec,
   nudgeSegmentEdge,
+  sliceDualWindow,
   splitKeepAndBad,
   toggleSegmentKeep,
 } from "../engine/beatChoreographer";
@@ -392,5 +395,87 @@ describe("BeatCut Hardware Edition Core Engine", () => {
     expect(updated.colorIntensity).toBe(100);
     expect(loadUserSettings(fakeStore).impactMode).toBe("zoom_punch");
     expect(loadUserSettings(fakeStore).dualPulseStrength).toBe("strong");
+    expect(init.dualMusicStartMode).toBe("auto_drop");
+  });
+
+  it("scans full 60s track to auto-select build-up + drop at 35s and keeps 15s short track at 0s", () => {
+    const sr = 16000;
+
+    // 1) 60s track: 0-30s quiet ambient, 30-35s build-up kicks, 35.0-54s sustained strong drop
+    const longPcm = new Float32Array(sr * 60);
+    for (let i = 0; i < longPcm.length; i++) {
+      longPcm[i] = 0.06 * Math.sin((2 * Math.PI * 330 * i) / sr);
+    }
+    for (let sec = 30.0; sec < 34.4; sec += 0.5) {
+      const i0 = Math.floor(sec * sr);
+      for (let k = 0; k < Math.floor(0.14 * sr); k++) {
+        longPcm[i0 + k] += 0.24 * Math.sin((2 * Math.PI * 82 * k) / sr) * Math.exp(-k / 1100);
+      }
+    }
+    for (let sec = 35.0; sec < 55.0; sec += 0.5) {
+      const i0 = Math.floor(sec * sr);
+      for (let k = 0; k < Math.floor(0.24 * sr) && i0 + k < longPcm.length; k++) {
+        longPcm[i0 + k] += 0.90 * Math.sin((2 * Math.PI * 68 * k) / sr) * Math.exp(-k / 2300);
+      }
+    }
+
+    const resLong = analyzeFullTrackForDualPhoto(longPcm, sr, 15);
+    expect(resLong.musicStartOffset).toBeGreaterThanOrEqual(28.5);
+    expect(resLong.musicStartOffset).toBeLessThanOrEqual(31.5);
+    expect(Math.abs(resLong.dropTime - (35.0 - resLong.musicStartOffset))).toBeLessThan(0.15);
+    expect(resLong.beatTimes.length).toBeGreaterThanOrEqual(6);
+    expect(resLong.beatTimes.every((b) => b > 0 && b < 15)).toBe(true);
+    expect(formatMinSec(resLong.musicStartOffset)).toMatch(/^\d+:\d\d\.\d$/);
+
+    // Slicing manually at 29.0s shifts beats & relative dropTime cleanly without re-decoding
+    const sliced = sliceDualWindow(resLong, 29.0, resLong.dropCandidates[0].globalDropTime);
+    expect(sliced.musicStartOffset).toBe(29.0);
+    expect(Math.abs(sliced.dropTime - (resLong.dropCandidates[0].globalDropTime - 29.0))).toBeLessThan(0.05);
+
+    // 2) Short 15s track with Drop at 4.5s keeps musicStartOffset === 0
+    const shortPcm = new Float32Array(sr * 15);
+    for (let sec = 1.0; sec < 4.0; sec += 0.5) {
+      const i0 = Math.floor(sec * sr);
+      for (let k = 0; k < Math.floor(0.14 * sr); k++) {
+        shortPcm[i0 + k] += 0.20 * Math.sin((2 * Math.PI * 82 * k) / sr) * Math.exp(-k / 1100);
+      }
+    }
+    for (let sec = 4.5; sec < 13.5; sec += 0.5) {
+      const i0 = Math.floor(sec * sr);
+      for (let k = 0; k < Math.floor(0.24 * sr) && i0 + k < shortPcm.length; k++) {
+        shortPcm[i0 + k] += 0.90 * Math.sin((2 * Math.PI * 68 * k) / sr) * Math.exp(-k / 2300);
+      }
+    }
+    const resShort = analyzeFullTrackForDualPhoto(shortPcm, sr, 15);
+    expect(resShort.musicStartOffset).toBe(0);
+    expect(Math.abs(resShort.dropTime - 4.5)).toBeLessThan(0.25);
+
+    // 3) mixStereoAudioPCM with respectExactMusicStart + click-free 0.08s fadeIn & 0.50s fadeOut
+    const mSr = 48000;
+    const mLen = 10 * mSr;
+    const mL = new Float32Array(mLen);
+    for (let i = 0; i < mLen; i++) {
+      // Silence 0..4s, loud tone 4..10s
+      mL[i] = i >= 4 * mSr ? 0.6 * Math.sin((2 * Math.PI * 100 * i) / mSr) : 0;
+    }
+    const mixedExact = mixStereoAudioPCM({
+      keepSegments: [{ start: 0, end: 8, label: "clean" }],
+      gamePCM: null,
+      musicPCM: { left: mL, right: mL, sampleRate: mSr },
+      musicStartSec: 4.0, // 6s remaining < 8s clip: MUST NOT pull backward into silence!
+      gameVolume: 0,
+      musicVolume: 1.0,
+      gameAudioOffsetMs: 0,
+      loopShortMusic: true,
+      respectExactMusicStart: true,
+      fadeInSec: 0.08,
+      fadeOutSec: 0.5,
+      targetSampleRate: mSr,
+    });
+    expect(mixedExact).not.toBeNull();
+    expect(mixedExact!.left[0]).toBe(0); // click-free fade-in start
+    let sqFirstSec = 0;
+    for (let i = Math.floor(0.1 * mSr); i < mSr; i++) sqFirstSec += mixedExact!.left[i] ** 2;
+    expect(Math.sqrt(sqFirstSec / (0.9 * mSr))).toBeGreaterThan(0.2);
   });
 });

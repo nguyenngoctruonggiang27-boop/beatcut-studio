@@ -422,6 +422,9 @@ export async function exportDualPhotoVideo(opts: DualPhotoExportOptions): Promis
       musicVolume: opts.musicVolume,
       gameAudioOffsetMs: 0,
       loopShortMusic: opts.loopShortMusic,
+      respectExactMusicStart: true,
+      fadeInSec: 0.08,
+      fadeOutSec: 0.50,
       targetSampleRate: 48000,
     });
     if (signal?.aborted) throw new Error("Đã hủy xuất video.");

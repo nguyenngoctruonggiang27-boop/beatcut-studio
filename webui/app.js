@@ -53,6 +53,9 @@
     dualBeatTimes: [],
     dualDropTime: 6.0,
     dualCurrentTimeSec: 0,
+    dualMusicStartOffset: 0,
+    dualFullAnalysis: null,
+    dualActiveCandIdx: 0,
     dualPlay: null,
   };
 
@@ -127,6 +130,7 @@
         dualColorFilter: $("dual-color-filter").value,
         dualColorIntensity: $("dual-color-intensity").value,
         dualPulseStrength: $("dual-pulse-strength").value,
+        dualMusicStartMode: $("dual-music-mode").value,
       };
       localStorage.setItem(PC_SETTINGS_KEY, JSON.stringify(payload));
     } catch (_) {}
@@ -163,6 +167,7 @@
       setIfOpt("dual-color-filter", s.dualColorFilter);
       setIfOpt("dual-color-intensity", s.dualColorIntensity);
       setIfOpt("dual-pulse-strength", s.dualPulseStrength);
+      setIfOpt("dual-music-mode", s.dualMusicStartMode);
 
       $("pan-x-val").textContent = `${$("pan-x").value}%`;
       $("color-intensity-val").textContent = `${$("color-intensity").value}%`;
@@ -373,6 +378,52 @@
     $("music-start-label").textContent = `Vào nhạc: ${appState.musicStartSec.toFixed(1)}s / ${dur.toFixed(1)}s`;
   }
 
+  function applyDualWindowFromOffset(offsetSec, preferredGlobalDrop) {
+    const hw = window.BeatCutDualHW;
+    const analysis = appState.dualFullAnalysis;
+    const dropSlider = $("dual-drop-time");
+    const startSlider = $("dual-music-start");
+    const dur = appState.dualDurationSec;
+
+    if (!hw || !analysis) {
+      appState.dualMusicStartOffset = 0;
+      appState.dualBeatTimes = [];
+      appState.dualDropTime = Math.min(Number(dropSlider.max), Number((dur * 0.42).toFixed(1)));
+      startSlider.value = "0";
+      $("dual-music-start-val").textContent = "0:00.0";
+      dropSlider.value = appState.dualDropTime.toFixed(1);
+      $("dual-drop-val").textContent = `${appState.dualDropTime.toFixed(1)}s`;
+      $("dual-smart-summary").textContent = "Chưa nạp nhạc · Tự tìm đoạn build-up & Drop";
+      $("btn-dual-next-drop").classList.add("hidden");
+      $("dual-beat-info").textContent = `Chế độ ${dur.toFixed(1)}s · Chọn nhạc để tự bắt nhịp & Drop`;
+      renderDualPreviewFrame(appState.dualCurrentTimeSec);
+      return;
+    }
+
+    const sliced = hw.sliceDualWindow(analysis, offsetSec, preferredGlobalDrop);
+    appState.dualMusicStartOffset = sliced.musicStartOffset;
+    appState.dualBeatTimes = sliced.beatTimes;
+    appState.dualDropTime = Math.min(Number(dropSlider.max), Math.max(0.5, sliced.dropTime));
+
+    startSlider.value = appState.dualMusicStartOffset.toFixed(1);
+    $("dual-music-start-val").textContent = hw.formatMinSec(appState.dualMusicStartOffset);
+    dropSlider.value = appState.dualDropTime.toFixed(1);
+    $("dual-drop-val").textContent = `${appState.dualDropTime.toFixed(1)}s`;
+
+    const cands = analysis.dropCandidates;
+    const nextBtn = $("btn-dual-next-drop");
+    if (cands.length >= 2) {
+      nextBtn.classList.remove("hidden");
+      nextBtn.textContent = `Đổi khúc Drop (${appState.dualActiveCandIdx + 1}/${cands.length})`;
+    } else {
+      nextBtn.classList.add("hidden");
+    }
+
+    $("dual-smart-summary").textContent = `Bắt đầu ${hw.formatMinSec(appState.dualMusicStartOffset)} → Drop tại ${appState.dualDropTime.toFixed(1)}s`;
+    $("dual-beat-info").textContent = `${sliced.beatTimes.length} nhịp beat · Drop chuyển Ảnh 2: ${appState.dualDropTime.toFixed(1)}s`;
+    renderDualPreviewFrame(appState.dualCurrentTimeSec);
+  }
+
   function recomputeDualBeats() {
     const hw = window.BeatCutDualHW;
     const mode = $("dual-duration").value;
@@ -386,23 +437,26 @@
 
     const dropSlider = $("dual-drop-time");
     dropSlider.max = String(Math.max(1, dur - 0.5).toFixed(1));
+    const startSlider = $("dual-music-start");
+    startSlider.max = appState.musicAudioBuffer ? String(Math.max(0, audioDur - 1.0).toFixed(1)) : "0";
 
-    if (hw && appState.musicAudioBuffer) {
+    if (hw && appState.musicAudioBuffer && hw.analyzeFullTrackForDualPhoto) {
       const mono = hw.audioBufferToMono(appState.musicAudioBuffer);
-      const choreo = hw.analyzeBeatsAndDrop(mono, appState.musicAudioBuffer.sampleRate, dur);
-      appState.dualBeatTimes = choreo.beatTimes;
-      appState.dualDropTime = Math.min(Number(dropSlider.max), choreo.dropTime);
-      dropSlider.value = appState.dualDropTime.toFixed(1);
-      $("dual-drop-val").textContent = `${appState.dualDropTime.toFixed(1)}s`;
-      $("dual-beat-info").textContent = `${choreo.beatTimes.length} nhịp beat · Drop chuyển Ảnh 2: ${appState.dualDropTime.toFixed(1)}s`;
+      const analysis = hw.analyzeFullTrackForDualPhoto(mono, appState.musicAudioBuffer.sampleRate, dur);
+      appState.dualFullAnalysis = analysis;
+      appState.dualActiveCandIdx = 0;
+      const startMode = $("dual-music-mode").value;
+      if (startMode === "auto_drop") {
+        const c0 = analysis.dropCandidates[0];
+        applyDualWindowFromOffset(c0.musicStartOffset, c0.globalDropTime);
+      } else {
+        applyDualWindowFromOffset(0);
+      }
     } else {
-      appState.dualBeatTimes = [];
-      appState.dualDropTime = Math.min(Number(dropSlider.max), Number((dur * 0.42).toFixed(1)));
-      dropSlider.value = appState.dualDropTime.toFixed(1);
-      $("dual-drop-val").textContent = `${appState.dualDropTime.toFixed(1)}s`;
-      $("dual-beat-info").textContent = `Chế độ ${dur.toFixed(1)}s · Chọn nhạc để tự bắt nhịp & Drop`;
+      appState.dualFullAnalysis = null;
+      appState.dualActiveCandIdx = 0;
+      applyDualWindowFromOffset(0);
     }
-    renderDualPreviewFrame(appState.dualCurrentTimeSec);
   }
 
   function renderDualPreviewFrame(tSec) {
@@ -476,10 +530,13 @@
         source.buffer = appState.musicAudioBuffer;
         source.loop = true;
         const gain = ctx.createGain();
-        gain.gain.value = Math.min(1.5, Number($("dual-vol-music").value) / 100);
+        const targetVol = Math.min(1.5, Number($("dual-vol-music").value) / 100);
+        gain.gain.setValueAtTime(0, ctx.currentTime);
+        gain.gain.linearRampToValueAtTime(targetVol, ctx.currentTime + 0.04);
         source.connect(gain);
         gain.connect(ctx.destination);
-        source.start(0, startOffset % Math.max(0.1, appState.musicAudioBuffer.duration));
+        const audioDur = Math.max(0.1, appState.musicAudioBuffer.duration);
+        source.start(0, (appState.dualMusicStartOffset + startOffset) % audioDur);
       } catch (_) {}
     }
 
@@ -976,7 +1033,7 @@
             topTransform: { ...appState.topTransform },
             bottomTransform: { ...appState.bottomTransform },
             musicAudio: appState.musicAudioBuffer,
-            musicStartSec: 0,
+            musicStartSec: appState.dualMusicStartOffset,
             musicVolume: musicVol,
             loopShortMusic: true,
             durationSec: appState.dualDurationSec,
@@ -1040,6 +1097,7 @@
         fd.append("color_filter", pcFilter);
         fd.append("color_intensity", String(intensity));
         fd.append("music_volume", String(musicVol));
+        fd.append("music_start_sec", String(appState.dualMusicStartOffset));
 
         const expResp = await fetch("/api/dual-photo/export", {
           method: "POST",
@@ -1411,9 +1469,40 @@
     $("dual-quality").addEventListener("change", savePcSettings);
     $("dual-pulse-strength").addEventListener("change", () => { savePcSettings(); renderDualPreviewFrame(); });
     $("dual-export-engine").addEventListener("change", savePcSettings);
+    $("dual-music-mode").addEventListener("change", () => {
+      stopDualPreview();
+      savePcSettings();
+      if (!appState.dualFullAnalysis) return;
+      if ($("dual-music-mode").value === "auto_drop") {
+        const cands = appState.dualFullAnalysis.dropCandidates;
+        const cand = cands[appState.dualActiveCandIdx % cands.length];
+        applyDualWindowFromOffset(cand.musicStartOffset, cand.globalDropTime);
+      } else {
+        applyDualWindowFromOffset(0);
+      }
+    });
+    $("btn-dual-next-drop").addEventListener("click", () => {
+      stopDualPreview();
+      const analysis = appState.dualFullAnalysis;
+      if (!analysis || analysis.dropCandidates.length < 2) return;
+      appState.dualActiveCandIdx = (appState.dualActiveCandIdx + 1) % analysis.dropCandidates.length;
+      $("dual-music-mode").value = "auto_drop";
+      savePcSettings();
+      const cand = analysis.dropCandidates[appState.dualActiveCandIdx];
+      applyDualWindowFromOffset(cand.musicStartOffset, cand.globalDropTime);
+      showToast(`Đã chuyển sang ${cand.label}`);
+    });
+    $("dual-music-start").addEventListener("input", () => {
+      stopDualPreview();
+      applyDualWindowFromOffset(Number($("dual-music-start").value));
+    });
     $("dual-drop-time").addEventListener("input", () => {
+      stopDualPreview();
       appState.dualDropTime = Number($("dual-drop-time").value);
       $("dual-drop-val").textContent = `${appState.dualDropTime.toFixed(1)}s`;
+      if (appState.dualFullAnalysis && window.BeatCutDualHW) {
+        $("dual-smart-summary").textContent = `Bắt đầu ${window.BeatCutDualHW.formatMinSec(appState.dualMusicStartOffset)} → Drop tại ${appState.dualDropTime.toFixed(1)}s`;
+      }
       renderDualPreviewFrame(appState.dualDropTime);
     });
     $("dual-vol-music").addEventListener("input", () => {

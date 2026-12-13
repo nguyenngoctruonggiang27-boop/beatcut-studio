@@ -125,7 +125,7 @@ def test_render_dual_photo_mp4_produces_valid_h264_and_aac(tmp_path: Path):
 
     Image.new("RGB", (400, 400), (220, 120, 45)).save(top_img)
     Image.new("RGB", (400, 400), (40, 130, 225)).save(bot_img)
-    _make_wav(wav_file, dur=2.2)
+    _make_wav(wav_file, dur=3.0)
 
     render_dual_photo_mp4(
         top_image_path=top_img,
@@ -141,6 +141,7 @@ def test_render_dual_photo_mp4_produces_valid_h264_and_aac(tmp_path: Path):
         color_filter="none",
         color_intensity=0.0,
         music_volume=1.0,
+        music_start_sec=0.5,
     )
     assert out_mp4.is_file() and out_mp4.stat().st_size > 10_000
     probe = probe_media(out_mp4)
@@ -198,6 +199,7 @@ def test_api_dual_photo_export_endpoint(tmp_path: Path):
                         "color_filter": "ig_plum_rose_matte",
                         "color_intensity": "0.85",
                         "music_volume": "1.0",
+                        "music_start_sec": "0.6",
                     },
                 )
             assert resp.status_code == 200, resp.text

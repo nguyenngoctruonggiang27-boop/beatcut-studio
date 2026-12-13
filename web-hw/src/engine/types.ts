@@ -38,6 +38,28 @@ export type DualPhotoQuality = "1080p60" | "720p30";
 
 export type PulseStrength = "light" | "medium" | "strong";
 
+export type DualMusicStartMode = "auto_drop" | "start_zero";
+
+export interface DualDropCandidate {
+  globalDropTime: number;
+  musicStartOffset: number;
+  dropTime: number;
+  leadInSec: number;
+  score: number;
+  label: string;
+}
+
+export interface FullTrackDualAnalysis {
+  trackDurationSec: number;
+  clipDurationSec: number;
+  musicStartOffset: number;
+  dropTime: number;
+  beatTimes: number[];
+  allBeatTimes: number[];
+  dropCandidates: DualDropCandidate[];
+  activeCandidateIndex: number;
+}
+
 export interface UserSettings {
   colorFilter: ColorFilterId;
   colorIntensity: number;
@@ -52,6 +74,7 @@ export interface UserSettings {
   dualDurationMode: DualPhotoDurationMode;
   dualQuality: DualPhotoQuality;
   dualPulseStrength: PulseStrength;
+  dualMusicStartMode: DualMusicStartMode;
 }
 
 export interface FavoriteTrackMeta {

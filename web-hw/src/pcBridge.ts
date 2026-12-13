@@ -7,10 +7,13 @@ import {
 } from "./engine/audioEngine";
 import {
   analyzeBeatsAndDrop,
+  analyzeFullTrackForDualPhoto,
   buildTimelineSegments,
   computeBlurPulseState,
   computeCutTimestamps,
+  formatMinSec,
   nudgeSegmentEdge,
+  sliceDualWindow,
   splitKeepAndBad,
   toggleSegmentKeep,
 } from "./engine/beatChoreographer";
@@ -132,6 +135,9 @@ async function exportDualPhotoWebCodecs(opts: PcDualExportRequest): Promise<Expo
       musicVolume: opts.musicVolume,
       gameAudioOffsetMs: 0,
       loopShortMusic: opts.loopShortMusic,
+      respectExactMusicStart: true,
+      fadeInSec: 0.08,
+      fadeOutSec: 0.50,
       targetSampleRate: 48000,
     });
     if (mixed && mixed.left.length > 0) {
@@ -278,6 +284,7 @@ export {
   MAX_FAVORITE_TRACKS,
   SplitBlurProcessor,
   analyzeBeatsAndDrop,
+  analyzeFullTrackForDualPhoto,
   audioBufferToMono,
   buildTimelineSegments,
   computeBlurPulseState,
@@ -285,10 +292,12 @@ export {
   decodeAudioFromFile,
   deleteFavoriteTrack,
   exportDualPhotoWebCodecs,
+  formatMinSec,
   getFavoriteTrack,
   listFavoriteTracks,
   nudgeSegmentEdge,
   saveFavoriteTrack,
+  sliceDualWindow,
   splitKeepAndBad,
   toggleSegmentKeep,
 };

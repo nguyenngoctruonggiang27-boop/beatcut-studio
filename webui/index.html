@@ -276,6 +276,22 @@
 
             <div class="weights-box">
               <div class="weight-row">
+                <span>Điểm vào nhạc</span>
+                <select id="dual-music-mode" class="input-select" style="flex:1">
+                  <option value="auto_drop" selected>Tự động canh khúc dạo + Drop</option>
+                  <option value="start_zero">Lấy từ đầu bài (0:00)</option>
+                </select>
+              </div>
+              <div class="vault-head">
+                <span class="dz-meta" id="dual-smart-summary">Chưa nạp nhạc · Tự tìm đoạn build-up &amp; Drop</span>
+                <button class="btn btn-ghost btn-xs hidden" id="btn-dual-next-drop" type="button">Đổi khúc Drop khác</button>
+              </div>
+              <div class="weight-row">
+                <span>Vào nhạc</span>
+                <input type="range" id="dual-music-start" min="0" max="0" step="0.1" value="0" />
+                <span id="dual-music-start-val">0:00.0</span>
+              </div>
+              <div class="weight-row">
                 <span>Điểm Drop</span>
                 <input type="range" id="dual-drop-time" min="0.5" max="30" step="0.1" value="6.0" />
                 <span id="dual-drop-val">6.0s</span>

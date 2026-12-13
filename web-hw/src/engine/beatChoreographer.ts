@@ -2,6 +2,8 @@ import type {
   BeatChoreography,
   BlurPulseFrameState,
   CutSegment,
+  DualDropCandidate,
+  FullTrackDualAnalysis,
   PulseStrength,
   TimeInterval,
 } from "./types";
@@ -214,6 +216,382 @@ export function analyzeBeatsAndDrop(
   }
 
   return { durationSec, beatTimes, dropTime };
+}
+
+export function formatMinSec(sec: number): string {
+  const s = Math.max(0, Number.isFinite(sec) ? sec : 0);
+  const mins = Math.floor(s / 60);
+  const rem = s - mins * 60;
+  return `${mins}:${rem.toFixed(1).padStart(4, "0")}`;
+}
+
+/**
+ * Re-slice beats & relative dropTime inside [musicStartOffset, musicStartOffset + clipDurationSec]
+ * without re-decoding audio.
+ */
+export function sliceDualWindow(
+  analysis: Pick<
+    FullTrackDualAnalysis,
+    "trackDurationSec" | "clipDurationSec" | "allBeatTimes" | "dropCandidates"
+  >,
+  musicStartOffset: number,
+  preferredGlobalDrop?: number
+): { musicStartOffset: number; dropTime: number; beatTimes: number[] } {
+  const clipDur = Math.max(1.0, analysis.clipDurationSec);
+  const maxOff = Math.max(0, analysis.trackDurationSec - 1.0);
+  const offset = Number(Math.max(0, Math.min(maxOff, musicStartOffset)).toFixed(2));
+  const winEnd = offset + clipDur;
+
+  const beatTimes = analysis.allBeatTimes
+    .filter((b) => b >= offset + 0.15 && b <= winEnd - 0.15)
+    .map((b) => Number((b - offset).toFixed(3)));
+
+  let dropTime: number | null = null;
+  if (
+    preferredGlobalDrop !== undefined &&
+    preferredGlobalDrop >= offset + 0.8 &&
+    preferredGlobalDrop <= winEnd - 0.5
+  ) {
+    dropTime = Number((preferredGlobalDrop - offset).toFixed(3));
+  } else {
+    for (const c of analysis.dropCandidates) {
+      if (c.globalDropTime >= offset + 0.8 && c.globalDropTime <= winEnd - 0.5) {
+        dropTime = Number((c.globalDropTime - offset).toFixed(3));
+        break;
+      }
+    }
+  }
+
+  if (dropTime === null) {
+    const targetRel = Math.min(clipDur - 0.6, Math.max(1.0, clipDur * 0.36));
+    let bestBeat: number | null = null;
+    let bestDist = 1.6;
+    for (const b of beatTimes) {
+      if (b >= 1.0 && b <= clipDur - 0.8) {
+        const d = Math.abs(b - targetRel);
+        if (d < bestDist) {
+          bestDist = d;
+          bestBeat = b;
+        }
+      }
+    }
+    dropTime = Number((bestBeat ?? targetRel).toFixed(3));
+  }
+
+  return { musicStartOffset: offset, dropTime, beatTimes };
+}
+
+/**
+ * Scan the ENTIRE AudioBuffer to find up to 3 top structural "Build-Up -> Drop" candidates:
+ * 1) Strongest bass/RMS contrast vs preceding 1.5s-4.5s build-up (and optional 0.1-0.6s pre-drop breath)
+ * 2) Sustained post-drop energy >= 4s-6s (rejects lone intro hits)
+ * 3) Auto-computes lead-in musicStartOffset (4.0s-6.5s before Drop, beat-snapped) or 0s for short tracks
+ */
+export function analyzeFullTrackForDualPhoto(
+  mono: Float32Array,
+  sampleRate: number,
+  clipDurationSec = 15
+): FullTrackDualAnalysis {
+  const sr = Math.max(8000, sampleRate);
+  const trackDurationSec = Number(Math.max(0.5, mono.length / sr).toFixed(3));
+  const clipDur = Math.min(30, Math.max(1.0, clipDurationSec > 0 ? Math.min(trackDurationSec, clipDurationSec) : 15));
+
+  if (mono.length < 512) {
+    const fallbackDrop = Number((clipDur * 0.42).toFixed(3));
+    return {
+      trackDurationSec,
+      clipDurationSec: clipDur,
+      musicStartOffset: 0,
+      dropTime: fallbackDrop,
+      beatTimes: [],
+      allBeatTimes: [],
+      dropCandidates: [
+        {
+          globalDropTime: fallbackDrop,
+          musicStartOffset: 0,
+          dropTime: fallbackDrop,
+          leadInSec: fallbackDrop,
+          score: 0,
+          label: `Drop #1 (${formatMinSec(fallbackDrop)})`,
+        },
+      ],
+      activeCandidateIndex: 0,
+    };
+  }
+
+  // Downsample gently via box-averaging toward ~16kHz so full 3-5 min scans finish in <25ms
+  const decim = Math.max(1, Math.floor(sr / 16000));
+  let workMono: Float32Array;
+  let effSr: number;
+  if (decim > 1) {
+    const outLen = Math.floor(mono.length / decim);
+    workMono = new Float32Array(outLen);
+    for (let i = 0; i < outLen; i++) {
+      let acc = 0;
+      const base = i * decim;
+      for (let k = 0; k < decim; k++) {
+        const v = mono[base + k];
+        acc += Number.isFinite(v) ? v : 0;
+      }
+      workMono[i] = acc / decim;
+    }
+    effSr = sr / decim;
+  } else {
+    workMono = mono;
+    effSr = sr;
+  }
+
+  const bass = extractBassBandPCM(workMono, effSr);
+  const frameLen = Math.max(96, Math.round(0.020 * effSr));
+  const nFrames = Math.max(4, Math.floor(workMono.length / frameLen));
+  const frameDt = frameLen / effSr;
+
+  const fullEnv = new Float32Array(nFrames);
+  const bassEnv = new Float32Array(nFrames);
+  const bassFlux = new Float32Array(nFrames);
+
+  let maxBass = 1e-6;
+  let maxFull = 1e-6;
+  let maxFlux = 1e-6;
+
+  for (let f = 0; f < nFrames; f++) {
+    const start = f * frameLen;
+    let sqFull = 0;
+    let sqBass = 0;
+    for (let i = 0; i < frameLen; i++) {
+      const v = Number.isFinite(workMono[start + i]) ? workMono[start + i] : 0;
+      const b = bass[start + i];
+      sqFull += v * v;
+      sqBass += b * b;
+    }
+    fullEnv[f] = Math.sqrt(sqFull / frameLen);
+    bassEnv[f] = Math.sqrt(sqBass / frameLen);
+    if (fullEnv[f] > maxFull) maxFull = fullEnv[f];
+    if (bassEnv[f] > maxBass) maxBass = bassEnv[f];
+  }
+
+  for (let f = 1; f < nFrames; f++) {
+    const delta = Math.max(0, bassEnv[f] - bassEnv[f - 1]);
+    const normalizedBass = bassEnv[f] / maxBass;
+    bassFlux[f] = (delta / maxBass) * (0.4 + 0.6 * normalizedBass);
+    if (bassFlux[f] > maxFlux) maxFlux = bassFlux[f];
+  }
+
+  // Full-track adaptive 40-150Hz kick onset picking
+  const winHalf = Math.max(8, Math.round(0.50 / frameDt));
+  const minSpacingSec = 0.28;
+  const allBeatTimes: number[] = [];
+  const allBeatScores: number[] = [];
+
+  if (maxFlux > 1e-5 && maxBass >= Math.max(1e-3, 0.04 * maxFull)) {
+    for (let f = 1; f < nFrames - 1; f++) {
+      const t = f * frameDt;
+      if (t < 0.15 || t > trackDurationSec - 0.15) continue;
+      if (bassFlux[f] < bassFlux[f - 1] || bassFlux[f] <= bassFlux[f + 1]) continue;
+      if (bassEnv[f] < 0.14 * maxBass) continue;
+      if (bassEnv[f] - bassEnv[f - 1] < 0.12 * bassEnv[f]) continue;
+
+      let localSum = 0;
+      let cnt = 0;
+      const w0 = Math.max(0, f - winHalf);
+      const w1 = Math.min(nFrames - 1, f + winHalf);
+      for (let k = w0; k <= w1; k++) {
+        localSum += bassFlux[k];
+        cnt++;
+      }
+      const localMean = localSum / Math.max(1, cnt);
+      const threshold = Math.max(0.08 * maxFlux, localMean * 1.40);
+      if (bassFlux[f] <= threshold) continue;
+
+      const tRounded = Number(t.toFixed(3));
+      if (allBeatTimes.length === 0 || tRounded - allBeatTimes[allBeatTimes.length - 1] >= minSpacingSec) {
+        allBeatTimes.push(tRounded);
+        allBeatScores.push(bassFlux[f]);
+      } else if (bassFlux[f] > allBeatScores[allBeatScores.length - 1]) {
+        allBeatTimes[allBeatTimes.length - 1] = tRounded;
+        allBeatScores[allBeatScores.length - 1] = bassFlux[f];
+      }
+    }
+  }
+
+  // O(1) prefix sums for full-track structural Drop scoring
+  const prefFull = new Float64Array(nFrames + 1);
+  const prefBass = new Float64Array(nFrames + 1);
+  for (let f = 0; f < nFrames; f++) {
+    prefFull[f + 1] = prefFull[f] + fullEnv[f] / maxFull;
+    prefBass[f + 1] = prefBass[f] + bassEnv[f] / maxBass;
+  }
+  const winMean = (pref: Float64Array, i0: number, i1: number): number => {
+    const a = Math.max(0, i0);
+    const b = Math.min(nFrames, i1);
+    return b > a ? (pref[b] - pref[a]) / (b - a) : 0;
+  };
+
+  const minDropSec = Math.min(2.0, Math.max(0.8, trackDurationSec * 0.25));
+  const maxDropSec = Math.max(minDropSec + 0.2, trackDurationSec - Math.min(clipDur * 0.35, 4.0));
+  const minIdx = Math.max(2, Math.floor(minDropSec / frameDt));
+  const maxIdx = Math.min(nFrames - 3, Math.ceil(maxDropSec / frameDt));
+
+  const n4s = Math.round(4.0 / frameDt);
+  const nHalfS = Math.round(0.50 / frameDt);
+  const nPauseStart = Math.round(0.50 / frameDt);
+  const nPauseEnd = Math.round(0.06 / frameDt);
+  const nImm = Math.round(0.70 / frameDt);
+  const nSustLateStart = Math.round(1.50 / frameDt);
+
+  const rawScores = new Float32Array(nFrames);
+  const hasRealBass = maxBass >= Math.max(1e-3, 0.04 * maxFull) && allBeatTimes.length > 0;
+
+  if (hasRealBass) {
+    for (let f = minIdx; f <= maxIdx; f++) {
+      const t = f * frameDt;
+      const preBassLong = winMean(prefBass, f - n4s, f - nHalfS);
+      const preFullLong = winMean(prefFull, f - n4s, f - nHalfS);
+      const prePauseBass = winMean(prefBass, f - nPauseStart, f - nPauseEnd);
+      const preImmBass = winMean(prefBass, f - nImm, f - 1);
+
+      const postWinSec = Math.min(6.0, Math.max(2.0, trackDurationSec - t));
+      const nPost = Math.max(nImm, Math.round(postWinSec / frameDt));
+      const postBassSust = winMean(prefBass, f, f + nPost);
+      const postFullSust = winMean(prefFull, f, f + nPost);
+      const postImmBass = winMean(prefBass, f, f + nImm);
+      const lateBassSust =
+        nPost > nSustLateStart + 10 ? winMean(prefBass, f + nSustLateStart, f + nPost) : postBassSust;
+
+      // Reject lone intro hits or brief pops that die within 1.5s
+      const sustainGuard = postBassSust < 0.14 || lateBassSust < 0.22 * postBassSust ? 0.12 : 1.0;
+
+      let localFlux = 0;
+      for (let k = Math.max(1, f - 2); k <= Math.min(nFrames - 1, f + 2); k++) {
+        if (bassFlux[k] > localFlux) localFlux = bassFlux[k];
+      }
+      const fluxBoost = localFlux / maxFlux;
+
+      const bassContrast = Math.max(0, postBassSust - preBassLong * 0.78);
+      const fullContrast = Math.max(0, postFullSust - preFullLong * 0.75);
+      const edgeJump = Math.max(0, postImmBass - preImmBass);
+      const pauseBonus = postBassSust > 0.26 ? Math.max(0, 0.35 - prePauseBass) * 0.45 : 0;
+      const tailFactor = trackDurationSec - t >= Math.min(clipDur - 4.0, 6.0) ? 1.0 : 0.6;
+
+      rawScores[f] =
+        (bassContrast * 1.4 + fullContrast * 0.55 + edgeJump * 1.15 + fluxBoost * 0.5 + pauseBonus) *
+        (0.4 + 0.85 * (0.65 * postBassSust + 0.35 * postFullSust)) *
+        sustainGuard *
+        tailFactor;
+    }
+  }
+
+  // Pick local maxima across entire track
+  const peakHalf = Math.max(6, Math.round(0.45 / frameDt));
+  const rawPeaks: { idx: number; score: number }[] = [];
+  for (let f = minIdx; f <= maxIdx; f++) {
+    const sc = rawScores[f];
+    if (sc <= 0.04) continue;
+    let isMax = true;
+    const p0 = Math.max(minIdx, f - peakHalf);
+    const p1 = Math.min(maxIdx, f + peakHalf);
+    for (let k = p0; k <= p1; k++) {
+      if (rawScores[k] > sc) {
+        isMax = false;
+        break;
+      }
+    }
+    if (isMax) rawPeaks.push({ idx: f, score: sc });
+  }
+  rawPeaks.sort((a, b) => b.score - a.score);
+
+  // Deduplicate (>= 8.0s separation) and snap each globalDropTime to nearest true kick onset
+  const chosenGlobals: { globalDropTime: number; score: number }[] = [];
+  for (const pk of rawPeaks) {
+    const rawT = pk.idx * frameDt;
+    if (chosenGlobals.some((c) => Math.abs(c.globalDropTime - rawT) < 8.0)) continue;
+
+    // Snap cleanly to the strongest bass onset within [-0.25s, +0.25s]
+    let snappedT = Number(rawT.toFixed(3));
+    let bestBeatMetric = -Infinity;
+    for (let bi = 0; bi < allBeatTimes.length; bi++) {
+      const bt = allBeatTimes[bi];
+      if (Math.abs(bt - rawT) <= 0.25) {
+        const bf = Math.min(nFrames - 1, Math.max(1, Math.round(bt / frameDt)));
+        const preLocal = winMean(prefBass, bf - Math.round(0.35 / frameDt), bf - 1);
+        const postLocal = winMean(prefBass, bf, bf + Math.round(0.35 / frameDt));
+        const bMetric = (postLocal - preLocal) * 1.5 + allBeatScores[bi] / maxFlux;
+        if (bMetric > bestBeatMetric) {
+          bestBeatMetric = bMetric;
+          snappedT = bt;
+        }
+      }
+    }
+
+    chosenGlobals.push({ globalDropTime: snappedT, score: Number(pk.score.toFixed(4)) });
+    if (chosenGlobals.length >= 3) break;
+  }
+
+  // Fallback for tracks without distinct drops
+  if (chosenGlobals.length === 0) {
+    const fallbackGlobal = Number(Math.min(Math.max(1.2, clipDur * 0.42), trackDurationSec * 0.5).toFixed(3));
+    chosenGlobals.push({ globalDropTime: fallbackGlobal, score: 0 });
+  }
+
+  const dropCandidates: DualDropCandidate[] = chosenGlobals.map((c, idx) => {
+    const gDrop = c.globalDropTime;
+    const keepFromZero =
+      trackDurationSec <= clipDur + 3.0 || (gDrop >= 2.5 && gDrop <= 7.5 && trackDurationSec <= 24.0);
+
+    let offset = 0;
+    if (!keepFromZero) {
+      const targetLead = clipDur <= 12 ? 4.5 : 5.0;
+      const minStart = Math.max(0, gDrop - 6.5);
+      const maxStart = Math.max(minStart, gDrop - 4.0);
+      const idealStart = Math.max(minStart, Math.min(maxStart, gDrop - targetLead));
+
+      let bestBeat: number | null = null;
+      let bestDist = Infinity;
+      for (const bt of allBeatTimes) {
+        if (bt >= minStart && bt <= maxStart) {
+          const d = Math.abs(bt - idealStart);
+          if (d < bestDist) {
+            bestDist = d;
+            bestBeat = bt;
+          }
+        }
+      }
+      offset = Number((bestBeat ?? idealStart).toFixed(2));
+    }
+
+    const relDrop = Number(Math.max(0.5, Math.min(clipDur - 0.5, gDrop - offset)).toFixed(3));
+    return {
+      globalDropTime: gDrop,
+      musicStartOffset: offset,
+      dropTime: relDrop,
+      leadInSec: relDrop,
+      score: c.score,
+      label: `Drop #${idx + 1} (${formatMinSec(gDrop)})`,
+    };
+  });
+
+  const topCand = dropCandidates[0];
+  const sliced = sliceDualWindow(
+    {
+      trackDurationSec,
+      clipDurationSec: clipDur,
+      allBeatTimes,
+      dropCandidates,
+    },
+    topCand.musicStartOffset,
+    topCand.globalDropTime
+  );
+
+  return {
+    trackDurationSec,
+    clipDurationSec: clipDur,
+    musicStartOffset: sliced.musicStartOffset,
+    dropTime: sliced.dropTime,
+    beatTimes: sliced.beatTimes,
+    allBeatTimes,
+    dropCandidates,
+    activeCandidateIndex: 0,
+  };
 }
 
 /**
