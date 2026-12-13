@@ -43,6 +43,17 @@ export type DualMusicStartMode = "auto_drop" | "start_zero";
 
 export type BeatDensity = "0.5x" | "1x" | "2x";
 
+export type TransitionStyle = "double_flash" | "soft_blur" | "none";
+
+export interface DoubleFlashTransitionState {
+  photoMix: number;
+  blurAmount: number;
+  bloomGain: number;
+  darkDip: number;
+  rgbSplit: number;
+  zoomPulse: number;
+}
+
 export interface DualDropCandidate {
   globalDropTime: number;
   musicStartOffset: number;
@@ -98,6 +109,7 @@ export interface UserSettings {
   dualPhoto2KeepOriginal: boolean;
   dualPhoto2SmoothTilt: boolean;
   dualVignetteEnabled: boolean;
+  dualTransitionStyle: TransitionStyle;
 }
 
 export interface FavoriteTrackMeta {
@@ -137,6 +149,7 @@ export interface DualPhotoTimeline {
   photo2KeepOriginalColor: boolean;
   photo2SmoothTilt: boolean;
   vignetteEnabled: boolean;
+  transitionStyle: TransitionStyle;
   photo1Keyframes: DualPhotoKeyframe[];
   photo1FlashTimes: number[];
   photo2BeatTimes: number[];
@@ -145,6 +158,8 @@ export interface DualPhotoTimeline {
 export interface DualPhotoFrameState {
   activePhoto: 1 | 2;
   applyPhoto1Filter: boolean;
+  photo2Filtered: boolean;
+  photoMix: number;
   vignetteEnabled: boolean;
   offsetX: number;
   offsetY: number;
@@ -154,6 +169,8 @@ export interface DualPhotoFrameState {
   blurAmount: number;
   blurAngle: number;
   rgbSplit: number;
+  bloomGain: number;
+  darkDip: number;
   blackFlashAlpha: number;
   fadeAlpha: number;
   timeSec: number;
@@ -264,6 +281,7 @@ export interface DualPhotoExportOptions {
   photo2KeepOriginalColor?: boolean;
   photo2SmoothTilt?: boolean;
   vignetteEnabled?: boolean;
+  transitionStyle?: TransitionStyle;
   quality: DualPhotoQuality;
   colorFilter: ColorFilterId;
   colorIntensity: number;

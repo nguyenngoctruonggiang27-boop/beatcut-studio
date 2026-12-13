@@ -21,7 +21,11 @@ import {
   splitKeepAndBad,
   toggleSegmentKeep,
 } from "../engine/beatChoreographer";
-import { buildDualPhotoTimeline, evaluateDualPhotoFrame } from "../engine/keyframeTimeline";
+import {
+  buildDualPhotoTimeline,
+  evaluateDoubleFlashTransition,
+  evaluateDualPhotoFrame,
+} from "../engine/keyframeTimeline";
 import { DEFAULT_USER_SETTINGS, loadUserSettings, saveUserSettings } from "../engine/storage";
 import {
   computeGameAudioTrimWindow,
@@ -409,8 +413,9 @@ describe("BeatCut Hardware Edition Core Engine", () => {
     expect(evaluateDualPhotoFrame(tlMed, 1.35).offsetX).toBeCloseTo(0.032, 4);
     expect(evaluateDualPhotoFrame(tlMed, 2.25).offsetY).toBeCloseTo(0.028, 4);
     expect(evaluateDualPhotoFrame(tlMed, 3.15).offsetY).toBeCloseTo(-0.028, 4);
+    expect(evaluateDualPhotoFrame(tlMed, 3.60 - 0.18).darkDip).toBeGreaterThanOrEqual(0.45);
     expect(evaluateDualPhotoFrame(tlMed, 3.55).rgbSplit).toBeGreaterThan(0.002);
-    expect(evaluateDualPhotoFrame(tlMed, 3.59).blackFlashAlpha).toBeGreaterThan(0.25);
+    expect(evaluateDualPhotoFrame(tlMed, 3.59).bloomGain).toBeGreaterThan(0.14);
 
     // 2) Drop transition & Photo 2 unfiltered color switch + Global Vignette stays active on BOTH photos
     const stCut = evaluateDualPhotoFrame(tlMed, 3.60);
@@ -520,6 +525,7 @@ describe("BeatCut Hardware Edition Core Engine", () => {
     expect(init.dualPulseStrength).toBe("medium");
     expect(init.dualFlashPercent).toBe(24);
     expect(init.dualVignetteEnabled).toBe(true);
+    expect(init.dualTransitionStyle).toBe("double_flash");
 
     const updated = saveUserSettings(
       { colorFilter: "ig_mist_pink", impactMode: "zoom_punch", colorIntensity: 120, dualPulseStrength: "strong" },
@@ -633,5 +639,52 @@ describe("BeatCut Hardware Edition Core Engine", () => {
     let sqFirstSec = 0;
     for (let i = Math.floor(0.1 * mSr); i < mSr; i++) sqFirstSec += mixedExact!.left[i] ** 2;
     expect(Math.sqrt(sqFirstSec / (0.9 * mSr))).toBeGreaterThan(0.2);
+  });
+
+  it("evaluates CapCut Double-Flash Drop transition curve across all 6 phases", () => {
+    const dropT = 5.0;
+
+    // 1) Opening dark blink at dt = -0.18s
+    const stDip = evaluateDoubleFlashTransition(dropT - 0.18, dropT, "double_flash");
+    expect(stDip.darkDip).toBeGreaterThanOrEqual(0.45);
+    expect(stDip.photoMix).toBe(0);
+
+    // 2) Peak 1 at dt = 0.00s (mid dissolve, strong blur + bloom + rgbSplit)
+    const stPeak1 = evaluateDoubleFlashTransition(dropT, dropT, "double_flash");
+    expect(stPeak1.blurAmount).toBeGreaterThanOrEqual(0.025);
+    expect(stPeak1.bloomGain).toBeGreaterThanOrEqual(0.25);
+    expect(stPeak1.rgbSplit).toBeGreaterThanOrEqual(0.008);
+    expect(stPeak1.photoMix).toBeCloseTo(0.5, 2);
+
+    // 3) Focus Lock 1 valley at dt = +0.11s
+    const stValley = evaluateDoubleFlashTransition(dropT + 0.11, dropT, "double_flash");
+    expect(stValley.blurAmount).toBeLessThan(0.011);
+    expect(stValley.bloomGain).toBeLessThan(0.08);
+    expect(stValley.photoMix).toBe(1);
+
+    // 4) Peak 2 Double Flash bounce at dt = +0.18s (>= 1.8x valley!)
+    const stPeak2 = evaluateDoubleFlashTransition(dropT + 0.18, dropT, "double_flash");
+    expect(stPeak2.blurAmount).toBeGreaterThanOrEqual(0.015);
+    expect(stPeak2.bloomGain).toBeGreaterThanOrEqual(0.14);
+    expect(stPeak2.blurAmount).toBeGreaterThanOrEqual(stValley.blurAmount * 1.8);
+    expect(stPeak2.bloomGain).toBeGreaterThanOrEqual(stValley.bloomGain * 1.8);
+
+    // 5) Settled cleanly at dt >= +0.36s
+    const stEnd = evaluateDoubleFlashTransition(dropT + 0.36, dropT, "double_flash");
+    expect(stEnd.blurAmount).toBe(0);
+    expect(stEnd.bloomGain).toBe(0);
+    expect(stEnd.rgbSplit).toBe(0);
+    expect(stEnd.darkDip).toBe(0);
+    expect(stEnd.zoomPulse).toBe(0);
+    expect(stEnd.photoMix).toBe(1);
+
+    // Soft blur & none modes
+    const stSoft = evaluateDoubleFlashTransition(dropT, dropT, "soft_blur");
+    expect(stSoft.blurAmount).toBeGreaterThan(0.01);
+    expect(stSoft.bloomGain).toBeLessThan(0.12);
+    const stNone = evaluateDoubleFlashTransition(dropT, dropT, "none");
+    expect(stNone.blurAmount).toBe(0);
+    expect(stNone.bloomGain).toBe(0);
+    expect(stNone.photoMix).toBe(1);
   });
 });

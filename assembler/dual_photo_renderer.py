@@ -21,6 +21,16 @@ from core.models import ColorFilterId
 
 DualQuality = Literal["1080p60", "720p30"]
 PulseStrength = Literal["light", "medium", "strong"]
+TransitionStyle = Literal["double_flash", "soft_blur", "none"]
+
+
+def _lerp(a: float, b: float, u: float) -> float:
+    return a + (b - a) * u
+
+
+def _smooth01(x: float) -> float:
+    u = max(0.0, min(1.0, float(x)))
+    return u * u * (3.0 - 2.0 * u)
 
 
 def _out_cubic(x: float) -> float:
@@ -325,6 +335,7 @@ def build_dual_photo_timeline(
     photo2_keep_original_color: bool = True,
     photo2_smooth_tilt: bool = True,
     vignette_enabled: bool = True,
+    transition_style: TransitionStyle = "double_flash",
 ) -> dict[str, Any]:
     dur = max(1.0, float(duration_sec))
     cut_t = round(max(0.4, min(dur - 0.3, float(drop_time))), 3)
@@ -372,9 +383,165 @@ def build_dual_photo_timeline(
         "photo2KeepOriginalColor": bool(photo2_keep_original_color),
         "photo2SmoothTilt": bool(photo2_smooth_tilt),
         "vignetteEnabled": bool(vignette_enabled),
+        "transitionStyle": transition_style if transition_style in ("double_flash", "soft_blur", "none") else "double_flash",
         "photo1Keyframes": p1_kfs,
         "photo1FlashTimes": all_overlay_kf,
         "photo2BeatTimes": p2_times,
+    }
+
+
+def evaluate_double_flash_transition(
+    t_sec: float,
+    drop_time: float,
+    style: TransitionStyle = "double_flash",
+) -> dict[str, float]:
+    """Python parity of TypeScript evaluateDoubleFlashTransition."""
+    dt = float(t_sec) - float(drop_time)
+    if style == "none":
+        return {
+            "photoMix": 1.0 if dt >= 0.0 else 0.0,
+            "blurAmount": 0.0,
+            "bloomGain": 0.0,
+            "darkDip": 0.0,
+            "rgbSplit": 0.0,
+            "zoomPulse": 0.0,
+        }
+
+    if style == "soft_blur":
+        photo_mix = 0.0 if dt <= -0.02 else (1.0 if dt >= 0.02 else _smooth01((dt + 0.02) / 0.04))
+        if dt < -0.14 or dt >= 0.36:
+            return {
+                "photoMix": 1.0 if dt >= 0.0 else 0.0,
+                "blurAmount": 0.0,
+                "bloomGain": 0.0,
+                "darkDip": 0.0,
+                "rgbSplit": 0.0,
+                "zoomPulse": 0.0,
+            }
+        if dt < 0.0:
+            u = _smooth01((dt + 0.14) / 0.14)
+            return {
+                "photoMix": photo_mix,
+                "blurAmount": 0.020 * u,
+                "bloomGain": 0.06 * u,
+                "darkDip": 0.16 * u,
+                "rgbSplit": 0.004 * u,
+                "zoomPulse": 0.03 * u,
+            }
+        q = 1.0 - _out_cubic(dt / 0.36)
+        return {
+            "photoMix": photo_mix,
+            "blurAmount": 0.022 * q,
+            "bloomGain": 0.08 * q,
+            "darkDip": 0.0,
+            "rgbSplit": 0.004 * q,
+            "zoomPulse": 0.03 * q,
+        }
+
+    if dt < -0.20 or dt >= 0.36:
+        return {
+            "photoMix": 1.0 if dt >= 0.0 else 0.0,
+            "blurAmount": 0.0,
+            "bloomGain": 0.0,
+            "darkDip": 0.0,
+            "rgbSplit": 0.0,
+            "zoomPulse": 0.0,
+        }
+
+    photo_mix = 0.0 if dt <= -0.02 else (1.0 if dt >= 0.02 else _smooth01((dt + 0.02) / 0.04))
+    if dt < -0.14:
+        dark_dip = (
+            0.58 * _out_cubic((dt + 0.20) / 0.02)
+            if dt < -0.18
+            else _lerp(0.58, 0.10, _out_cubic((dt + 0.18) / 0.04))
+        )
+        return {
+            "photoMix": photo_mix,
+            "blurAmount": _lerp(0.0, 0.008, _smooth01((dt + 0.20) / 0.06)),
+            "bloomGain": 0.0,
+            "darkDip": dark_dip,
+            "rgbSplit": 0.0,
+            "zoomPulse": 0.0,
+        }
+
+    if dt < 0.0:
+        dark_dip = 0.0
+        if dt < -0.07:
+            dark_dip = _lerp(0.10, 0.22, _smooth01((dt + 0.14) / 0.07))
+        elif dt < -0.02:
+            dark_dip = _lerp(0.22, 0.0, _smooth01((dt + 0.07) / 0.05))
+        if dt < -0.02:
+            u = _smooth01((dt + 0.14) / 0.12)
+            bloom_g = _lerp(0.0, 0.14, _smooth01((dt + 0.04) / 0.02)) if dt > -0.04 else 0.0
+            return {
+                "photoMix": photo_mix,
+                "blurAmount": _lerp(0.008, 0.028, u),
+                "bloomGain": bloom_g,
+                "darkDip": dark_dip,
+                "rgbSplit": _lerp(0.0, 0.009, u),
+                "zoomPulse": _lerp(0.0, 0.05, u),
+            }
+        u = _smooth01((dt + 0.02) / 0.02)
+        return {
+            "photoMix": photo_mix,
+            "blurAmount": _lerp(0.028, 0.032, u),
+            "bloomGain": _lerp(0.14, 0.32, u),
+            "darkDip": 0.0,
+            "rgbSplit": _lerp(0.009, 0.011, u),
+            "zoomPulse": _lerp(0.05, 0.06, u),
+        }
+
+    if dt < 0.05:
+        u = _smooth01(dt / 0.05)
+        return {
+            "photoMix": photo_mix,
+            "blurAmount": _lerp(0.032, 0.029, u),
+            "bloomGain": _lerp(0.32, 0.28, u),
+            "darkDip": 0.0,
+            "rgbSplit": _lerp(0.011, 0.0095, u),
+            "zoomPulse": _lerp(0.06, 0.052, u),
+        }
+
+    if dt < 0.13:
+        u = _out_cubic((dt - 0.05) / 0.08)
+        return {
+            "photoMix": photo_mix,
+            "blurAmount": _lerp(0.029, 0.0065, u),
+            "bloomGain": _lerp(0.28, 0.035, u),
+            "darkDip": 0.0,
+            "rgbSplit": _lerp(0.0095, 0.0018, u),
+            "zoomPulse": _lerp(0.052, 0.010, u),
+        }
+
+    if dt < 0.23:
+        if dt < 0.18:
+            u = _smooth01((dt - 0.13) / 0.05)
+            return {
+                "photoMix": photo_mix,
+                "blurAmount": _lerp(0.0065, 0.019, u),
+                "bloomGain": _lerp(0.035, 0.19, u),
+                "darkDip": 0.0,
+                "rgbSplit": _lerp(0.0018, 0.0058, u),
+                "zoomPulse": _lerp(0.010, 0.026, u),
+            }
+        u = _smooth01((dt - 0.18) / 0.05)
+        return {
+            "photoMix": photo_mix,
+            "blurAmount": _lerp(0.019, 0.013, u),
+            "bloomGain": _lerp(0.19, 0.12, u),
+            "darkDip": 0.0,
+            "rgbSplit": _lerp(0.0058, 0.0038, u),
+            "zoomPulse": _lerp(0.026, 0.016, u),
+        }
+
+    q = 1.0 - _out_cubic((dt - 0.23) / 0.13)
+    return {
+        "photoMix": photo_mix,
+        "blurAmount": 0.013 * q,
+        "bloomGain": 0.12 * q,
+        "darkDip": 0.0,
+        "rgbSplit": 0.0038 * q,
+        "zoomPulse": 0.016 * q,
     }
 
 
@@ -406,7 +573,16 @@ def evaluate_dual_photo_frame(timeline: dict[str, Any], t_sec: float) -> dict[st
     vignette_enabled = bool(timeline.get("vignetteEnabled", True))
     blur_angle = 0.42
 
+    t_style: TransitionStyle = timeline.get("transitionStyle", "double_flash")
+    tr = evaluate_double_flash_transition(t, cut_t, t_style)
+    dt_rel = t - cut_t
+
     overlay_alpha = _compute_full_interval_black_overlay(timeline["photo1FlashTimes"], t, dur, peak_alpha)
+    if t_style == "double_flash" and -0.02 <= dt_rel < 0.36:
+        mask = 0.0 if dt_rel < 0.24 else _smooth01((dt_rel - 0.24) / 0.12)
+        overlay_alpha *= mask
+
+    photo2_filtered = not timeline.get("photo2KeepOriginalColor", True)
 
     if t < cut_t:
         intro_u = _out_cubic(t / 0.33) if t < 0.33 else 1.0
@@ -427,50 +603,28 @@ def evaluate_dual_photo_frame(timeline: dict[str, Any], t_sec: float) -> dict[st
             offset_x = a["offsetX"] + (b["offsetX"] - a["offsetX"]) * u
             offset_y = a["offsetY"] + (b["offsetY"] - a["offsetY"]) * u
 
-        scale = 1.14
-        blur_amount = intro_blur
-        rgb_split = 0.0
-        pre_drop_flash = 0.0
-        pre_start = max(0.35, cut_t - 0.14)
-        if t >= pre_start:
-            u = max(0.0, min(1.0, (t - pre_start) / max(1e-4, cut_t - pre_start)))
-            pre_drop_flash = (0.34 * min(1.3, 0.4 + 0.6 * flash_scale) if flash_scale > 0.01 else 0.24) * u * u
-            scale = 1.14 + 0.04 * u
-            blur_amount = max(intro_blur, 0.014 * u)
-            rgb_split = 0.004 * u
-
         return {
             "activePhoto": 1,
             "applyPhoto1Filter": True,
+            "photo2Filtered": photo2_filtered,
+            "photoMix": tr["photoMix"],
             "vignetteEnabled": vignette_enabled,
             "offsetX": offset_x,
             "offsetY": offset_y,
             "visualZoom": 1.0,
-            "scale": scale,
+            "scale": 1.14 + tr["zoomPulse"],
             "rotationRad": 0.0,
-            "blurAmount": blur_amount,
+            "blurAmount": max(intro_blur, tr["blurAmount"]),
             "blurAngle": blur_angle,
-            "rgbSplit": rgb_split,
-            "blackFlashAlpha": max(overlay_alpha, pre_drop_flash),
+            "rgbSplit": tr["rgbSplit"],
+            "bloomGain": tr["bloomGain"],
+            "darkDip": tr["darkDip"],
+            "blackFlashAlpha": overlay_alpha,
             "fadeAlpha": fade_alpha,
             "timeSec": t,
         }
 
     dt_drop = t - cut_t
-    drop_blur = 0.0
-    rgb_split = 0.0
-    drop_flash = 0.0
-    drop_zoom_extra = 0.0
-    if dt_drop <= 0.36:
-        q = 1.0 - _out_quart(dt_drop / 0.36)
-        drop_blur = 0.026 * q
-        rgb_split = 0.0065 * q
-    if dt_drop <= 0.28:
-        drop_zoom_extra = 0.06 * (1.0 - _out_quart(dt_drop / 0.28))
-    if dt_drop <= 0.14:
-        d_peak = min(0.45, 0.34 * min(1.25, 0.5 + 0.5 * flash_scale)) if flash_scale > 0.01 else 0.20
-        drop_flash = d_peak * (1.0 - _out_cubic(dt_drop / 0.14))
-
     safe_base_scale = 1.08
     t2 = max(0.2, dur - cut_t)
     p = max(0.0, min(1.0, dt_drop / t2))
@@ -483,7 +637,7 @@ def evaluate_dual_photo_frame(timeline: dict[str, Any], t_sec: float) -> dict[st
         visual_zoom = 1.05 - 0.05 * u
         rot_deg = 2.0 - 4.0 * (0.5 - 0.5 * math.cos(math.pi * u))
 
-    scale = safe_base_scale * (visual_zoom + drop_zoom_extra)
+    scale = safe_base_scale * (visual_zoom + tr["zoomPulse"])
     rotation_rad = math.radians(rot_deg) if timeline.get("photo2SmoothTilt", True) else 0.0
 
     strength = timeline["pulseStrength"]
@@ -513,17 +667,21 @@ def evaluate_dual_photo_frame(timeline: dict[str, Any], t_sec: float) -> dict[st
 
     return {
         "activePhoto": 2,
-        "applyPhoto1Filter": not timeline.get("photo2KeepOriginalColor", True),
+        "applyPhoto1Filter": photo2_filtered,
+        "photo2Filtered": photo2_filtered,
+        "photoMix": tr["photoMix"],
         "vignetteEnabled": vignette_enabled,
         "offsetX": 0.0,
         "offsetY": offset_y,
         "visualZoom": visual_zoom,
         "scale": scale,
         "rotationRad": rotation_rad,
-        "blurAmount": max(drop_blur, outro_blur),
+        "blurAmount": max(tr["blurAmount"], outro_blur),
         "blurAngle": blur_angle,
-        "rgbSplit": rgb_split,
-        "blackFlashAlpha": max(overlay_alpha, drop_flash),
+        "rgbSplit": tr["rgbSplit"],
+        "bloomGain": tr["bloomGain"],
+        "darkDip": tr["darkDip"],
+        "blackFlashAlpha": overlay_alpha,
         "fadeAlpha": fade_alpha,
         "timeSec": t,
     }
@@ -753,6 +911,7 @@ def render_dual_photo_mp4(
     photo2_keep_original_color: bool = True,
     photo2_smooth_tilt: bool = True,
     vignette_enabled: bool = True,
+    transition_style: TransitionStyle = "double_flash",
     quality: DualQuality = "720p30",
     color_filter: ColorFilterId = "film_vintage_sharp",
     color_intensity: float = 0.85,
@@ -790,6 +949,7 @@ def render_dual_photo_mp4(
         photo2_keep_original_color=photo2_keep_original_color,
         photo2_smooth_tilt=photo2_smooth_tilt,
         vignette_enabled=vignette_enabled,
+        transition_style=transition_style,
     )
 
     if progress_cb:
@@ -941,43 +1101,35 @@ def render_dual_photo_mp4(
             t_sec = f / fps
             st = evaluate_dual_photo_frame(timeline, t_sec)
 
-            src_buf = photo1_src if st["activePhoto"] == 1 else photo2_src
-            xf_active = xform1 if st["activePhoto"] == 1 else xform2
-            frame = _sample_fullscreen_affine(
-                src_buf,
-                w,
-                h,
-                xf_active,
-                st["scale"],
-                st["offsetX"],
-                st["offsetY"],
-                st["rotationRad"],
-            )
+            mix_w = float(st.get("photoMix", 0.0 if st["activePhoto"] == 1 else 1.0))
+            if mix_w < 0.999:
+                f1 = _sample_fullscreen_affine(
+                    photo1_src, w, h, xform1, st["scale"], st["offsetX"], st["offsetY"], st["rotationRad"]
+                )
+            if mix_w > 0.001:
+                f2 = _sample_fullscreen_affine(
+                    photo2_src, w, h, xform2, st["scale"], st["offsetX"], st["offsetY"], st["rotationRad"]
+                )
+            if mix_w <= 0.001:
+                frame = f1
+            elif mix_w >= 0.999:
+                frame = f2
+            else:
+                frame = f1 * (1.0 - mix_w) + f2 * mix_w
 
             blur_amt = float(st.get("blurAmount", 0.0))
             if blur_amt > 0.00025:
-                ang = float(st.get("blurAngle", 0.42))
-                dx = math.cos(ang) * blur_amt * w
-                dy = math.sin(ang) * blur_amt * h
-                weights = (0.28, 0.22, 0.10, 0.04)
-                acc = frame * weights[0]
-                for step_i, wt in enumerate(weights[1:], start=1):
-                    f_s = step_i / 3.0
-                    m_pos = np.array([[1.0, 0.0, dx * f_s], [0.0, 1.0, dy * f_s]], dtype=np.float32)
-                    m_neg = np.array([[1.0, 0.0, -dx * f_s], [0.0, 1.0, -dy * f_s]], dtype=np.float32)
-                    acc += (
-                        cv2.warpAffine(frame, m_pos, (w, h), borderMode=cv2.BORDER_REPLICATE)
-                        + cv2.warpAffine(frame, m_neg, (w, h), borderMode=cv2.BORDER_REPLICATE)
-                    ) * wt
-                frame = acc
+                sigma_px = max(0.8, blur_amt * w * 0.42)
+                g_blur = cv2.GaussianBlur(frame, (0, 0), sigmaX=sigma_px, sigmaY=sigma_px)
+                z_step = 1.0 + blur_amt * 1.1
+                m_rad = cv2.getRotationMatrix2D((w * 0.5, h * 0.5), 0.0, z_step)
+                r_blur = cv2.warpAffine(g_blur, m_rad, (w, h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+                frame = g_blur * 0.45 + r_blur * 0.55
 
             rgb_sp = float(st.get("rgbSplit", 0.0))
             if rgb_sp > 0.0002:
-                ang = float(st.get("blurAngle", 0.42))
-                sx_px = math.cos(ang) * rgb_sp * w
-                sy_px = math.sin(ang) * rgb_sp * h
-                m_r = np.array([[1.0, 0.0, sx_px], [0.0, 1.0, sy_px]], dtype=np.float32)
-                m_b = np.array([[1.0, 0.0, -sx_px], [0.0, 1.0, -sy_px]], dtype=np.float32)
+                m_r = cv2.getRotationMatrix2D((w * 0.5, h * 0.5), 0.0, 1.0 + rgb_sp * 0.9)
+                m_b = cv2.getRotationMatrix2D((w * 0.5, h * 0.5), 0.0, max(0.85, 1.0 - rgb_sp * 0.9))
                 frame = np.stack(
                     [
                         cv2.warpAffine(frame[..., 0], m_r, (w, h), borderMode=cv2.BORDER_REPLICATE),
@@ -987,18 +1139,25 @@ def render_dual_photo_mp4(
                     axis=-1,
                 )
 
-            if st.get("applyPhoto1Filter", True):
+            if st.get("applyPhoto1Filter", True) and mix_w < 0.5:
                 for idx_d in range(n_dust):
                     cx_d = int((dust_x[idx_d] + dust_vx[idx_d] * t_sec) % w)
                     cy_d = int((dust_y[idx_d] + dust_vy[idx_d] * t_sec) % h)
                     frame[cy_d, cx_d] = frame[cy_d, cx_d] * 0.86 + 0.14
 
+            bloom_g = float(st.get("bloomGain", 0.0))
+            if bloom_g > 0.0005:
+                lum_b = 0.2126 * frame[..., 0] + 0.7152 * frame[..., 1] + 0.0722 * frame[..., 2]
+                bloom_tint = np.array([1.04, 0.99, 0.96], dtype=np.float32)
+                frame = frame + frame * bloom_tint * min(0.55, bloom_g) * (0.45 + 0.55 * lum_b[..., None])
+
             # Rule 5: Global Soft Dark Vignette applied to BOTH Photo 1 & Photo 2
             if st.get("vignetteEnabled", True):
                 frame = frame * vignette
 
-            # MANDATORY FINAL PASS: Full-interval Black Overlay Fade & Clip Fade applied LAST
-            frame *= (1.0 - max(0.0, min(0.85, st["blackFlashAlpha"])))
+            # MANDATORY FINAL PASS: Combine beat black overlay + Double-Flash dark dip, then fade
+            eff_dark = max(0.0, min(0.85, max(st["blackFlashAlpha"], float(st.get("darkDip", 0.0)))))
+            frame *= (1.0 - eff_dark)
             frame *= max(0.0, min(1.0, st["fadeAlpha"]))
 
             out_u8 = np.clip(frame * 255.0, 0.0, 255.0).astype(np.uint8)

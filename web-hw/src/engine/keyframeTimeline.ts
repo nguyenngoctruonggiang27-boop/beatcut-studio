@@ -1,22 +1,28 @@
 import type {
+  DoubleFlashTransitionState,
   DualPhotoFrameState,
   DualPhotoKeyframe,
   DualPhotoTimeline,
   PulseStrength,
+  TransitionStyle,
 } from "./types";
 
 function clamp01(v: number): number {
   return v < 0 ? 0 : v > 1 ? 1 : v;
 }
 
+function lerp(a: number, b: number, u: number): number {
+  return a + (b - a) * u;
+}
+
+function smooth01(x: number): number {
+  const u = clamp01(x);
+  return u * u * (3 - 2 * u);
+}
+
 function outCubic(x: number): number {
   const t = clamp01(x);
   return 1 - Math.pow(1 - t, 3);
-}
-
-function outQuart(x: number): number {
-  const t = clamp01(x);
-  return 1 - Math.pow(1 - t, 4);
 }
 
 /** Rule 1: CapCut "Ra chạm dần" (Ease-Out) curve: fast start at keyframe, smooth deceleration. */
@@ -54,6 +60,8 @@ export interface BuildTimelineInput {
   photo2SmoothTilt?: boolean;
   /** Default true: Soft dark vignette across BOTH Photo 1 and Photo 2. */
   vignetteEnabled?: boolean;
+  /** Drop transition style: 'double_flash' (default CapCut Double Flash), 'soft_blur', or 'none'. */
+  transitionStyle?: TransitionStyle;
 }
 
 function deriveFallbackGrid(
@@ -172,9 +180,188 @@ export function buildDualPhotoTimeline(input: BuildTimelineInput): DualPhotoTime
     photo2KeepOriginalColor: input.photo2KeepOriginalColor ?? true,
     photo2SmoothTilt: input.photo2SmoothTilt ?? true,
     vignetteEnabled: input.vignetteEnabled ?? true,
+    transitionStyle: input.transitionStyle ?? "double_flash",
     photo1Keyframes,
     photo1FlashTimes: allOverlayKf,
     photo2BeatTimes: p2Times,
+  };
+}
+
+/**
+ * Evaluate CapCut 0.56s Double Flash ("Nháy đúp") Drop transition curve around dropTime.
+ * Window: dt in [-0.20s, +0.36s]:
+ *  1) dt [-0.20..-0.14]: Opening sharp dark blink (darkDip peak ~0.58 at -0.18s)
+ *  2) dt [-0.14..0.00]: Build-up + secondary pre-drop dip (-0.07s) + smooth cross-dissolve (-0.02..+0.02s)
+ *  3) dt [0.00..+0.05]: Peak 1 flash glow + blur (blur 0.032, bloom +0.32, rgbSplit 0.011, zoom +0.06)
+ *  4) dt [+0.05..+0.13]: Rapid Focus Lock 1 (blur ~0.0065, bloom ~0.035)
+ *  5) dt [+0.13..+0.23]: Double Flash Bounce #2 peaking at +0.18s (blur ~0.019, bloom +0.19)
+ *  6) dt [+0.23..+0.36]: Smooth Ease-Out Cubic landing to 0.0
+ */
+export function evaluateDoubleFlashTransition(
+  tSec: number,
+  dropTime: number,
+  style: TransitionStyle = "double_flash"
+): DoubleFlashTransitionState {
+  const dt = tSec - dropTime;
+  if (style === "none") {
+    return {
+      photoMix: dt >= 0 ? 1 : 0,
+      blurAmount: 0,
+      bloomGain: 0,
+      darkDip: 0,
+      rgbSplit: 0,
+      zoomPulse: 0,
+    };
+  }
+
+  if (style === "soft_blur") {
+    const photoMix = dt <= -0.02 ? 0 : dt >= 0.02 ? 1 : smooth01((dt + 0.02) / 0.04);
+    if (dt < -0.14 || dt >= 0.36) {
+      return {
+        photoMix: dt >= 0 ? 1 : 0,
+        blurAmount: 0,
+        bloomGain: 0,
+        darkDip: 0,
+        rgbSplit: 0,
+        zoomPulse: 0,
+      };
+    }
+    if (dt < 0) {
+      const u = smooth01((dt + 0.14) / 0.14);
+      return {
+        photoMix,
+        blurAmount: 0.020 * u,
+        bloomGain: 0.06 * u,
+        darkDip: 0.16 * u,
+        rgbSplit: 0.004 * u,
+        zoomPulse: 0.03 * u,
+      };
+    }
+    const q = 1.0 - outCubic(dt / 0.36);
+    return {
+      photoMix,
+      blurAmount: 0.022 * q,
+      bloomGain: 0.08 * q,
+      darkDip: 0,
+      rgbSplit: 0.004 * q,
+      zoomPulse: 0.03 * q,
+    };
+  }
+
+  // 'double_flash' (0.56s: dropTime - 0.20s .. dropTime + 0.36s)
+  if (dt < -0.20 || dt >= 0.36) {
+    return {
+      photoMix: dt >= 0 ? 1 : 0,
+      blurAmount: 0,
+      bloomGain: 0,
+      darkDip: 0,
+      rgbSplit: 0,
+      zoomPulse: 0,
+    };
+  }
+
+  const photoMix = dt <= -0.02 ? 0 : dt >= 0.02 ? 1 : smooth01((dt + 0.02) / 0.04);
+
+  // Phase 1: dt [-0.20 .. -0.14) Opening sharp dark flash
+  if (dt < -0.14) {
+    const darkDip =
+      dt < -0.18
+        ? 0.58 * outCubic((dt + 0.20) / 0.02)
+        : lerp(0.58, 0.10, outCubic((dt + 0.18) / 0.04));
+    const blurAmount = lerp(0.0, 0.008, smooth01((dt + 0.20) / 0.06));
+    return { photoMix, blurAmount, bloomGain: 0, darkDip, rgbSplit: 0, zoomPulse: 0 };
+  }
+
+  // Phase 2: dt [-0.14 .. 0.00) Build-up + secondary dip at -0.07s + flash onset into Peak 1
+  if (dt < 0.0) {
+    let darkDip = 0;
+    if (dt < -0.07) {
+      darkDip = lerp(0.10, 0.22, smooth01((dt + 0.14) / 0.07));
+    } else if (dt < -0.02) {
+      darkDip = lerp(0.22, 0.0, smooth01((dt + 0.07) / 0.05));
+    }
+    if (dt < -0.02) {
+      const u = smooth01((dt + 0.14) / 0.12);
+      const bloomGain = dt > -0.04 ? lerp(0.0, 0.14, smooth01((dt + 0.04) / 0.02)) : 0;
+      return {
+        photoMix,
+        blurAmount: lerp(0.008, 0.028, u),
+        bloomGain,
+        darkDip,
+        rgbSplit: lerp(0.0, 0.009, u),
+        zoomPulse: lerp(0.0, 0.05, u),
+      };
+    }
+    const u = smooth01((dt + 0.02) / 0.02);
+    return {
+      photoMix,
+      blurAmount: lerp(0.028, 0.032, u),
+      bloomGain: lerp(0.14, 0.32, u),
+      darkDip: 0,
+      rgbSplit: lerp(0.009, 0.011, u),
+      zoomPulse: lerp(0.05, 0.06, u),
+    };
+  }
+
+  // Phase 3: dt [0.00 .. +0.05) Peak 1 Bloom & Blur
+  if (dt < 0.05) {
+    const u = smooth01(dt / 0.05);
+    return {
+      photoMix,
+      blurAmount: lerp(0.032, 0.029, u),
+      bloomGain: lerp(0.32, 0.28, u),
+      darkDip: 0,
+      rgbSplit: lerp(0.011, 0.0095, u),
+      zoomPulse: lerp(0.06, 0.052, u),
+    };
+  }
+
+  // Phase 4: dt [+0.05 .. +0.13) Focus Lock 1 Valley
+  if (dt < 0.13) {
+    const u = outCubic((dt - 0.05) / 0.08);
+    return {
+      photoMix,
+      blurAmount: lerp(0.029, 0.0065, u),
+      bloomGain: lerp(0.28, 0.035, u),
+      darkDip: 0,
+      rgbSplit: lerp(0.0095, 0.0018, u),
+      zoomPulse: lerp(0.052, 0.010, u),
+    };
+  }
+
+  // Phase 5: dt [+0.13 .. +0.23) Double Flash Bounce #2 (Peak at +0.18s)
+  if (dt < 0.23) {
+    if (dt < 0.18) {
+      const u = smooth01((dt - 0.13) / 0.05);
+      return {
+        photoMix,
+        blurAmount: lerp(0.0065, 0.019, u),
+        bloomGain: lerp(0.035, 0.19, u),
+        darkDip: 0,
+        rgbSplit: lerp(0.0018, 0.0058, u),
+        zoomPulse: lerp(0.010, 0.026, u),
+      };
+    }
+    const u = smooth01((dt - 0.18) / 0.05);
+    return {
+      photoMix,
+      blurAmount: lerp(0.019, 0.013, u),
+      bloomGain: lerp(0.19, 0.12, u),
+      darkDip: 0,
+      rgbSplit: lerp(0.0058, 0.0038, u),
+      zoomPulse: lerp(0.026, 0.016, u),
+    };
+  }
+
+  // Phase 6: dt [+0.23 .. +0.36) Smooth Ease-Out Cubic Landing to 0.0
+  const q = 1.0 - outCubic((dt - 0.23) / 0.13);
+  return {
+    photoMix,
+    blurAmount: 0.013 * q,
+    bloomGain: 0.12 * q,
+    darkDip: 0,
+    rgbSplit: 0.0038 * q,
+    zoomPulse: 0.016 * q,
   };
 }
 
@@ -216,12 +403,22 @@ export function evaluateDualPhotoFrame(
   const peakAlpha = Math.max(0, Math.min(0.45, 0.24 * flashScale));
   const blurAngle = 0.42;
 
-  const overlayAlpha = computeFullIntervalBlackOverlay(
+  const tStyle: TransitionStyle = timeline.transitionStyle ?? "double_flash";
+  const tr = evaluateDoubleFlashTransition(t, cutT, tStyle);
+  const dtRel = t - cutT;
+
+  let overlayAlpha = computeFullIntervalBlackOverlay(
     timeline.photo1FlashTimes,
     t,
     dur,
     peakAlpha
   );
+  if (tStyle === "double_flash" && dtRel >= -0.02 && dtRel < 0.36) {
+    const mask = dtRel < 0.24 ? 0 : smooth01((dtRel - 0.24) / 0.12);
+    overlayAlpha *= mask;
+  }
+
+  const photo2Filtered = !timeline.photo2KeepOriginalColor;
 
   if (t < cutT) {
     // -------------------- SEGMENT 1: PHOTO 1 (FILTERED + EASE-OUT) --------------------
@@ -249,33 +446,23 @@ export function evaluateDualPhotoFrame(
       offsetY = a.offsetY + (b.offsetY - a.offsetY) * u;
     }
 
-    // Brief pre-drop anticipation right before cut (dropTime - 0.14s -> dropTime)
-    let scale = 1.14;
-    let blurAmount = introBlur;
-    let rgbSplit = 0;
-    let preDropFlash = 0;
-    const preStart = Math.max(0.35, cutT - 0.14);
-    if (t >= preStart) {
-      const u = clamp01((t - preStart) / Math.max(1e-4, cutT - preStart));
-      preDropFlash = (flashScale > 0.01 ? 0.34 * Math.min(1.3, 0.4 + 0.6 * flashScale) : 0.24) * u * u;
-      scale = 1.14 + 0.04 * u;
-      blurAmount = Math.max(introBlur, 0.014 * u);
-      rgbSplit = 0.004 * u;
-    }
-
     return {
       activePhoto: 1,
       applyPhoto1Filter: true,
+      photo2Filtered,
+      photoMix: tr.photoMix,
       vignetteEnabled: timeline.vignetteEnabled,
       offsetX,
       offsetY,
       visualZoom: 1.0,
-      scale,
+      scale: 1.14 + tr.zoomPulse,
       rotationRad: 0,
-      blurAmount,
+      blurAmount: Math.max(introBlur, tr.blurAmount),
       blurAngle,
-      rgbSplit,
-      blackFlashAlpha: Math.max(overlayAlpha, preDropFlash),
+      rgbSplit: tr.rgbSplit,
+      bloomGain: tr.bloomGain,
+      darkDip: tr.darkDip,
+      blackFlashAlpha: overlayAlpha,
       fadeAlpha,
       timeSec: t,
     };
@@ -283,24 +470,6 @@ export function evaluateDualPhotoFrame(
 
   // -------------------- SEGMENT 2: PHOTO 2 (UNFILTERED + ZOOM-OUT + HALF-TILT + Y=0/Y=5 LIFT) --------------------
   const dtDrop = t - cutT;
-
-  // Drop burst (0.00s -> 0.36s after dropTime): strong diagonal blur + RGB split settling cleanly
-  let dropBlur = 0;
-  let rgbSplit = 0;
-  let dropFlash = 0;
-  let dropZoomExtra = 0;
-  if (dtDrop <= 0.36) {
-    const q = 1.0 - outQuart(dtDrop / 0.36);
-    dropBlur = 0.026 * q;
-    rgbSplit = 0.0065 * q;
-  }
-  if (dtDrop <= 0.28) {
-    dropZoomExtra = 0.06 * (1.0 - outQuart(dtDrop / 0.28));
-  }
-  if (dtDrop <= 0.14) {
-    const dPeak = flashScale > 0.01 ? Math.min(0.45, 0.34 * Math.min(1.25, 0.5 + 0.5 * flashScale)) : 0.20;
-    dropFlash = dPeak * (1.0 - outCubic(dtDrop / 0.14));
-  }
 
   // Rule 4: Continuous Zoom-Out 110% -> 105% -> 100% + Smooth Tilt 0 -> +2 -> -2 deg
   const safeBaseScale = 1.08;
@@ -317,7 +486,7 @@ export function evaluateDualPhotoFrame(
     visualZoom = 1.05 - 0.05 * u;
     rotDeg = 2.0 - 4.0 * (0.5 - 0.5 * Math.cos(Math.PI * u));
   }
-  const scale = safeBaseScale * (visualZoom + dropZoomExtra);
+  const scale = safeBaseScale * (visualZoom + tr.zoomPulse);
   const rotationRad = timeline.photo2SmoothTilt ? (rotDeg * Math.PI) / 180 : 0;
 
   // Rule 3: Photo 2 Y=0 on beats, Y=5 (+liftY) midway between beats, Ease-Out split interpolation
@@ -363,17 +532,21 @@ export function evaluateDualPhotoFrame(
 
   return {
     activePhoto: 2,
-    applyPhoto1Filter: !timeline.photo2KeepOriginalColor,
+    applyPhoto1Filter: photo2Filtered,
+    photo2Filtered,
+    photoMix: tr.photoMix,
     vignetteEnabled: timeline.vignetteEnabled,
     offsetX: 0,
     offsetY,
     visualZoom,
     scale,
     rotationRad,
-    blurAmount: Math.max(dropBlur, outroBlur),
+    blurAmount: Math.max(tr.blurAmount, outroBlur),
     blurAngle,
-    rgbSplit,
-    blackFlashAlpha: Math.max(overlayAlpha, dropFlash),
+    rgbSplit: tr.rgbSplit,
+    bloomGain: tr.bloomGain,
+    darkDip: tr.darkDip,
+    blackFlashAlpha: overlayAlpha,
     fadeAlpha,
     timeSec: t,
   };

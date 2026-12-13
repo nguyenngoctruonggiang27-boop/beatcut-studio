@@ -17,6 +17,7 @@ from assembler.dual_photo_renderer import (
     analyze_beats_and_drop_audio,
     build_bpm_beat_grid,
     build_dual_photo_timeline,
+    evaluate_double_flash_transition,
     evaluate_dual_photo_frame,
     pick_music_keyframes,
     render_dual_photo_mp4,
@@ -111,6 +112,27 @@ def test_blur_pulse_state_and_film_vintage_sharp_filter():
     chain_cool = build_color_filter_chain("film_cool", 0.85)
     assert "curves=" in chain_warm and "eq=" in chain_warm
     assert "curves=" in chain_cool and "eq=" in chain_cool
+
+
+def test_double_flash_transition_curve():
+    drop_t = 5.0
+    st_dip = evaluate_double_flash_transition(drop_t - 0.18, drop_t, "double_flash")
+    assert st_dip["darkDip"] >= 0.45
+
+    st_p1 = evaluate_double_flash_transition(drop_t, drop_t, "double_flash")
+    assert st_p1["blurAmount"] >= 0.025 and st_p1["bloomGain"] >= 0.25 and st_p1["rgbSplit"] >= 0.008
+
+    st_val = evaluate_double_flash_transition(drop_t + 0.11, drop_t, "double_flash")
+    assert st_val["blurAmount"] < 0.011 and st_val["bloomGain"] < 0.08
+
+    st_p2 = evaluate_double_flash_transition(drop_t + 0.18, drop_t, "double_flash")
+    assert st_p2["blurAmount"] >= 0.015 and st_p2["bloomGain"] >= 0.14
+    assert st_p2["blurAmount"] >= st_val["blurAmount"] * 1.8
+    assert st_p2["bloomGain"] >= st_val["bloomGain"] * 1.8
+
+    st_end = evaluate_double_flash_transition(drop_t + 0.36, drop_t, "double_flash")
+    assert st_end["blurAmount"] == 0.0 and st_end["bloomGain"] == 0.0 and st_end["darkDip"] == 0.0
+    assert st_end["rgbSplit"] == 0.0 and st_end["zoomPulse"] == 0.0 and st_end["photoMix"] == 1.0
 
 
 def test_pc_bass_kick_analyzer_detects_kicks_and_drop(tmp_path: Path):

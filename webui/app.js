@@ -141,6 +141,7 @@
         dualPhoto2KeepOriginal: Boolean($("dual-p2-clean")?.checked ?? true),
         dualPhoto2SmoothTilt: Boolean($("dual-p2-tilt")?.checked ?? true),
         dualVignetteEnabled: Boolean($("dual-vignette")?.checked ?? true),
+        dualTransitionStyle: $("dual-transition-style")?.value || "double_flash",
       };
       localStorage.setItem(PC_SETTINGS_KEY, JSON.stringify(payload));
     } catch (_) {}
@@ -177,6 +178,7 @@
       setIfOpt("dual-color-filter", s.dualColorFilter);
       setIfOpt("dual-color-intensity", s.dualColorIntensity);
       setIfOpt("dual-pulse-strength", s.dualPulseStrength);
+      setIfOpt("dual-transition-style", s.dualTransitionStyle);
       setIfOpt("dual-music-mode", s.dualMusicStartMode);
       if (["0.5x", "1x", "2x"].includes(s.dualBeatDensity)) {
         appState.dualBeatDensity = s.dualBeatDensity;
@@ -604,6 +606,7 @@
       photo2KeepOriginalColor: Boolean($("dual-p2-clean")?.checked ?? true),
       photo2SmoothTilt: Boolean($("dual-p2-tilt")?.checked ?? true),
       vignetteEnabled: Boolean($("dual-vignette")?.checked ?? true),
+      transitionStyle: $("dual-transition-style")?.value || "double_flash",
     });
     const fs = hw.evaluateDualPhotoFrame(timeline, t);
     const effTopXf = appState.topBitmap ? appState.topTransform : appState.bottomTransform;
@@ -1162,6 +1165,7 @@
     const p2Clean = Boolean($("dual-p2-clean")?.checked ?? true);
     const p2Tilt = Boolean($("dual-p2-tilt")?.checked ?? true);
     const vignetteOn = Boolean($("dual-vignette")?.checked ?? true);
+    const transitionStyle = $("dual-transition-style")?.value || "double_flash";
     const musicVol = Number($("dual-vol-music").value) / 100;
     const engineChoice = $("dual-export-engine").value;
     const forceFfmpeg = new URLSearchParams(location.search).get("forceFfmpegDual") === "1";
@@ -1195,6 +1199,7 @@
             photo2KeepOriginalColor: p2Clean,
             photo2SmoothTilt: p2Tilt,
             vignetteEnabled: vignetteOn,
+            transitionStyle,
             quality,
             colorFilter: gpuFilter,
             colorIntensity: intensity,
@@ -1255,6 +1260,7 @@
         fd.append("photo2_keep_original_color", String(p2Clean));
         fd.append("photo2_smooth_tilt", String(p2Tilt));
         fd.append("vignette_enabled", String(vignetteOn));
+        fd.append("transition_style", transitionStyle);
         fd.append("quality", quality);
         fd.append("color_filter", pcFilter);
         fd.append("color_intensity", String(intensity));
@@ -1673,6 +1679,12 @@
     }
     if ($("dual-vignette")) {
       $("dual-vignette").addEventListener("change", () => {
+        savePcSettings();
+        renderDualPreviewFrame();
+      });
+    }
+    if ($("dual-transition-style")) {
+      $("dual-transition-style").addEventListener("change", () => {
         savePcSettings();
         renderDualPreviewFrame();
       });

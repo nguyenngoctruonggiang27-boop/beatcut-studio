@@ -19,32 +19,39 @@ void main() {
   gl_Position = vec4(a_pos, 0.0, 1.0);
 }`;
 
-// Clean v2 Sequential 9:16 CapCut Keyframe Shader:
-// - Aspect-corrected smooth rotation (+u_rotation = counterclockwise tilt on screen, zero corner clipping)
-// - Safe overscan >= 1.14x with upward +u_offset.y lift cleanly separated from user pan
-// - 9-tap directional motion blur + chromatic RGB split for Drop burst & fade transitions
-// - Color grading & subtle vignette applied ONLY when u_applyFilter > 0.5 (Photo 1 filtered, Photo 2 clean original)
-// - MANDATORY FINAL PASS: Black Flash & Fade applied LAST so LUTs never wash out flashes
+// Sequential 9:16 CapCut Keyframe & Double-Flash Shader:
+// - Simultaneous dual-texture cross-dissolve (u_tex1 + u_tex2 + u_photoMix) with per-photo user transforms
+// - Smooth 20-tap Radial (60%) + Golden-Angle Spiral Gaussian Blur (40%) -> zero ghosting streaks
+// - Radial chromatic aberration (u_rgbSplit) + warm film Highlight Bloom (u_bloomGain)
+// - Separate Photo 1 / Photo 2 LUT gating + Global Soft Dark Vignette (u_vignetteEnabled)
+// - MANDATORY FINAL PASS: clamp(max(u_blackFlash, u_darkDip), 0.0, 0.85) & u_fade applied LAST
 const PHOTO_MOTION_FRAG_SRC = `#version 300 es
 precision highp float;
 precision highp sampler3D;
 
 in vec2 v_uv;
-uniform sampler2D u_tex;
+uniform sampler2D u_tex1;
+uniform sampler2D u_tex2;
 uniform sampler3D u_lut;
 uniform vec2 u_resolution;
-uniform vec2 u_imgSize;
-uniform vec3 u_userTransform; // panX, panY (screen right/down), zoom
-uniform vec2 u_offset;        // offsetX (+right), offsetY (+UPWARD)
-uniform float u_scale;        // >= 1.14 overscan
-uniform float u_rotation;     // radians (+CCW on screen)
-uniform float u_blurAmount;   // directional motion blur UV radius
-uniform float u_blurAngle;    // radians
-uniform float u_rgbSplit;     // chromatic split UV offset
-uniform float u_applyFilter;  // >0.5 apply Photo 1 preset, <=0.5 crisp unfiltered original
-uniform float u_vignetteEnabled; // >0.5 apply global soft dark vignette across BOTH Photo 1 & Photo 2
-uniform float u_blackFlash;   // 0..0.85 applied LAST
-uniform float u_fade;         // 0..1 intro/outro fade applied LAST
+uniform vec2 u_imgSize1;
+uniform vec2 u_imgSize2;
+uniform vec3 u_userTransform1; // panX, panY, zoom for Photo 1
+uniform vec3 u_userTransform2; // panX, panY, zoom for Photo 2
+uniform vec2 u_offset;         // offsetX (+right), offsetY (+UPWARD)
+uniform float u_scale;
+uniform float u_rotation;      // radians (+CCW on screen)
+uniform float u_blurAmount;
+uniform float u_blurAngle;
+uniform float u_rgbSplit;
+uniform float u_photoMix;        // 0.0 = Photo 1, 1.0 = Photo 2
+uniform float u_bloomGain;       // warm highlight bloom gain
+uniform float u_darkDip;         // Double-Flash opening dark blink 0..0.85
+uniform float u_applyFilter1;    // >0.5 apply LUT/dust to Photo 1
+uniform float u_applyFilter2;    // >0.5 apply LUT to Photo 2
+uniform float u_vignetteEnabled; // >0.5 apply global soft dark vignette across BOTH photos
+uniform float u_blackFlash;      // 0..0.85 applied LAST
+uniform float u_fade;            // 0..1 intro/outro fade applied LAST
 uniform int u_mode;
 uniform float u_intensity;
 uniform float u_lutSize;
@@ -68,17 +75,17 @@ float filmDustPinpoints(vec2 uv, float t) {
   return clamp(step(0.968, hA) * smoothstep(1.5, 0.35, dA) * 0.14, 0.0, 0.14);
 }
 
-vec2 computeSafeCoverUv(vec2 imgLocal) {
+vec2 computeSafeCoverUv(vec2 imgLocal, vec2 imgSize, vec3 userTransform) {
   float frameAspect = max(0.01, u_resolution.x / max(1.0, u_resolution.y));
-  float imgAspect = max(0.01, u_imgSize.x / max(1.0, u_imgSize.y));
+  float imgAspect = max(0.01, imgSize.x / max(1.0, imgSize.y));
   vec2 coverScale = imgAspect > frameAspect
     ? vec2(frameAspect / imgAspect, 1.0)
     : vec2(1.0, imgAspect / frameAspect);
 
-  float z = max(1.0, u_userTransform.z) * max(1.06, u_scale);
+  float z = max(1.0, userTransform.z) * max(1.06, u_scale);
   vec2 maxTotalShift = max(vec2(0.0), 0.498 * (z / coverScale) - 0.5);
   vec2 maxUserShift = max(vec2(0.0), maxTotalShift - vec2(0.036, 0.024));
-  vec2 userShift = clamp(u_userTransform.xy, -maxUserShift, maxUserShift);
+  vec2 userShift = clamp(userTransform.xy, -maxUserShift, maxUserShift);
   vec2 screenShiftDown = vec2(u_offset.x, -u_offset.y);
   vec2 totalShift = clamp(userShift + screenShiftDown, -maxTotalShift, maxTotalShift);
 
@@ -93,50 +100,88 @@ vec2 computeSafeCoverUv(vec2 imgLocal) {
   return clamp(uv, 0.002, 0.998);
 }
 
-vec3 sampleWithSplit(vec2 uv, vec2 splitVec) {
-  vec3 c = texture(u_tex, clamp(uv, 0.002, 0.998)).rgb;
+vec3 sampleSplit(sampler2D tex, vec2 uv, vec2 splitVec) {
+  vec3 c = texture(tex, clamp(uv, 0.002, 0.998)).rgb;
   if (dot(splitVec, splitVec) > 1e-10) {
-    float r = texture(u_tex, clamp(uv + splitVec, 0.002, 0.998)).r;
-    float b = texture(u_tex, clamp(uv - splitVec, 0.002, 0.998)).b;
+    float r = texture(tex, clamp(uv + splitVec, 0.002, 0.998)).r;
+    float b = texture(tex, clamp(uv - splitVec, 0.002, 0.998)).b;
     c = vec3(r, c.g, b);
   }
   return c;
 }
 
+vec3 sample20TapRadialSpiralBlur(sampler2D tex, vec2 baseUv, vec2 radDir, float distC, float bAmt, float splitAmt) {
+  vec2 splitVec = radDir * (0.35 + 0.65 * clamp(distC * 2.0, 0.0, 1.4)) * clamp(splitAmt, 0.0, 0.025);
+  if (bAmt <= 0.00025) {
+    return sampleSplit(tex, baseUv, splitVec);
+  }
+
+  float radAmp = bAmt * (0.45 + 1.25 * clamp(distC * 1.8, 0.0, 1.2));
+  float spiralAmp = bAmt * 0.75;
+  vec3 acc = vec3(0.0);
+  float wSum = 0.0;
+  for (int i = 0; i < 20; i++) {
+    float fi = (float(i) + 0.5) / 20.0;
+    float r = sqrt(fi);
+    float ang = float(i) * 2.39996323; // golden angle
+    vec2 spiralOff = vec2(cos(ang), sin(ang)) * (r * spiralAmp);
+    vec2 radialOff = radDir * ((r - 0.30) * radAmp);
+    vec2 offset = radialOff * 0.60 + spiralOff * 0.40;
+    float w = exp(-2.2 * fi);
+    acc += sampleSplit(tex, baseUv + offset, splitVec) * w;
+    wSum += w;
+  }
+  return acc / max(wSum, 1e-5);
+}
+
 void main() {
   vec2 imgLocal = vec2(v_uv.x, 1.0 - v_uv.y);
-  vec2 baseUv = computeSafeCoverUv(imgLocal);
-  vec2 dir = vec2(cos(u_blurAngle), sin(u_blurAngle));
-  vec2 splitVec = dir * clamp(u_rgbSplit, 0.0, 0.025);
+  vec2 relCenter = v_uv - 0.5;
+  float distC = length(relCenter);
+  vec2 radDir = distC > 1e-4 ? relCenter / distC : vec2(0.0, 1.0);
 
-  vec3 col = sampleWithSplit(baseUv, splitVec);
   float bAmt = clamp(u_blurAmount, 0.0, 0.06);
-  if (bAmt > 0.00025) {
-    vec2 stepV = dir * bAmt;
-    vec3 acc = col * 0.24;
-    acc += (sampleWithSplit(baseUv + stepV * 0.25, splitVec) + sampleWithSplit(baseUv - stepV * 0.25, splitVec)) * 0.17;
-    acc += (sampleWithSplit(baseUv + stepV * 0.50, splitVec) + sampleWithSplit(baseUv - stepV * 0.50, splitVec)) * 0.11;
-    acc += (sampleWithSplit(baseUv + stepV * 0.75, splitVec) + sampleWithSplit(baseUv - stepV * 0.75, splitVec)) * 0.065;
-    acc += (sampleWithSplit(baseUv + stepV, splitVec) + sampleWithSplit(baseUv - stepV, splitVec)) * 0.035;
-    col = acc;
+  float splitAmt = clamp(u_rgbSplit, 0.0, 0.025);
+  float mixW = clamp(u_photoMix, 0.0, 1.0);
+
+  vec3 col = vec3(0.0);
+  if (mixW < 0.999) {
+    vec2 uv1 = computeSafeCoverUv(imgLocal, u_imgSize1, u_userTransform1);
+    vec3 c1 = sample20TapRadialSpiralBlur(u_tex1, uv1, radDir, distC, bAmt, splitAmt);
+    if (u_applyFilter1 > 0.5) {
+      c1 = applyColorPreset(c1, u_mode, u_intensity, u_lut, u_lutSize);
+      float dust = filmDustPinpoints(v_uv, u_time);
+      c1 = mix(c1, vec3(0.95, 0.93, 0.90), dust);
+    }
+    col = c1;
   }
 
-  // Apply Photo 1 color preset + subtle analog dust ONLY when u_applyFilter > 0.5
-  if (u_applyFilter > 0.5) {
-    col = applyColorPreset(col, u_mode, u_intensity, u_lut, u_lutSize);
-    float dust = filmDustPinpoints(v_uv, u_time);
-    col = mix(col, vec3(0.95, 0.93, 0.90), dust);
+  if (mixW > 0.001) {
+    vec2 uv2 = computeSafeCoverUv(imgLocal, u_imgSize2, u_userTransform2);
+    vec3 c2 = sample20TapRadialSpiralBlur(u_tex2, uv2, radDir, distC, bAmt, splitAmt);
+    if (u_applyFilter2 > 0.5) {
+      c2 = applyColorPreset(c2, u_mode, u_intensity, u_lut, u_lutSize);
+    }
+    col = mixW >= 0.999 ? c2 : mix(col, c2, mixW);
   }
 
-  // Rule 5: Soft Dark Vignette applied across BOTH Photo 1 & Photo 2 (~34% subtle corner falloff)
+  // Soft Highlight Bloom (preserves detail without clipping solids flat white)
+  float bloom = clamp(u_bloomGain, 0.0, 0.55);
+  if (bloom > 0.0005) {
+    float lumB = dot(col, vec3(0.2126, 0.7152, 0.0722));
+    col += col * vec3(1.04, 0.99, 0.96) * bloom * (0.45 + 0.55 * lumB);
+  }
+
+  // Rule 5: Soft Dark Vignette applied across BOTH Photo 1 & Photo 2
   if (u_vignetteEnabled > 0.5) {
-    float vigDist = length((v_uv - 0.5) * vec2(1.15, 1.05));
+    float vigDist = length(relCenter * vec2(1.15, 1.05));
     float vignetteMask = smoothstep(0.45, 0.82, vigDist);
     col *= (1.0 - 0.36 * vignetteMask);
   }
 
-  // MANDATORY FINAL PASS: Full-interval Black Overlay Fade & Fade applied LAST
-  col *= (1.0 - clamp(u_blackFlash, 0.0, 0.85));
+  // MANDATORY FINAL PASS: Combine beat overlay & Double-Flash dark dip, then clip fade
+  float effectiveDark = clamp(max(u_blackFlash, u_darkDip), 0.0, 0.85);
+  col *= (1.0 - effectiveDark);
   col *= clamp(u_fade, 0.0, 1.0);
 
   fragColor = vec4(clamp(col, 0.0, 1.0), 1.0);
@@ -273,13 +318,8 @@ export class PhotoMotionRenderer {
     const rawMode = presetToModeInt(opts.preset, this.hasCustomLut);
     const mode = opts.bypassColor ? 0 : rawMode;
     const intensity = opts.bypassColor ? 0 : Math.max(0, Math.min(1, opts.intensity));
-    const applyFilter = st.applyPhoto1Filter && !opts.bypassColor ? 1.0 : 0.0;
-
-    const isPhoto1 = st.activePhoto === 1;
-    const activeTex = isPhoto1 ? this.texTop : this.texBottom;
-    const activeW = isPhoto1 ? this.topW : this.botW;
-    const activeH = isPhoto1 ? this.topH : this.botH;
-    const xform = isPhoto1 ? opts.topTransform : opts.bottomTransform;
+    const applyFilter1 = !opts.bypassColor ? 1.0 : 0.0;
+    const applyFilter2 = st.photo2Filtered && !opts.bypassColor ? 1.0 : 0.0;
 
     gl.bindVertexArray(this.vao);
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
@@ -287,23 +327,43 @@ export class PhotoMotionRenderer {
     gl.useProgram(this.prog);
 
     gl.activeTexture(gl.TEXTURE0);
-    gl.bindTexture(gl.TEXTURE_2D, activeTex);
-    gl.uniform1i(gl.getUniformLocation(this.prog, "u_tex"), 0);
+    gl.bindTexture(gl.TEXTURE_2D, this.texTop);
+    gl.uniform1i(gl.getUniformLocation(this.prog, "u_tex1"), 0);
 
     gl.activeTexture(gl.TEXTURE1);
+    gl.bindTexture(gl.TEXTURE_2D, this.texBottom);
+    gl.uniform1i(gl.getUniformLocation(this.prog, "u_tex2"), 1);
+
+    gl.activeTexture(gl.TEXTURE2);
     gl.bindTexture(gl.TEXTURE_3D, this.lutTex);
-    gl.uniform1i(gl.getUniformLocation(this.prog, "u_lut"), 1);
+    gl.uniform1i(gl.getUniformLocation(this.prog, "u_lut"), 2);
 
     gl.uniform2f(gl.getUniformLocation(this.prog, "u_resolution"), this.width, this.height);
-    gl.uniform2f(gl.getUniformLocation(this.prog, "u_imgSize"), activeW, activeH);
-    gl.uniform3f(gl.getUniformLocation(this.prog, "u_userTransform"), xform.panX, xform.panY, xform.zoom);
+    gl.uniform2f(gl.getUniformLocation(this.prog, "u_imgSize1"), this.topW, this.topH);
+    gl.uniform2f(gl.getUniformLocation(this.prog, "u_imgSize2"), this.botW, this.botH);
+    gl.uniform3f(
+      gl.getUniformLocation(this.prog, "u_userTransform1"),
+      opts.topTransform.panX,
+      opts.topTransform.panY,
+      opts.topTransform.zoom
+    );
+    gl.uniform3f(
+      gl.getUniformLocation(this.prog, "u_userTransform2"),
+      opts.bottomTransform.panX,
+      opts.bottomTransform.panY,
+      opts.bottomTransform.zoom
+    );
     gl.uniform2f(gl.getUniformLocation(this.prog, "u_offset"), st.offsetX, st.offsetY);
     gl.uniform1f(gl.getUniformLocation(this.prog, "u_scale"), st.scale);
     gl.uniform1f(gl.getUniformLocation(this.prog, "u_rotation"), st.rotationRad);
     gl.uniform1f(gl.getUniformLocation(this.prog, "u_blurAmount"), st.blurAmount);
     gl.uniform1f(gl.getUniformLocation(this.prog, "u_blurAngle"), st.blurAngle);
     gl.uniform1f(gl.getUniformLocation(this.prog, "u_rgbSplit"), st.rgbSplit);
-    gl.uniform1f(gl.getUniformLocation(this.prog, "u_applyFilter"), applyFilter);
+    gl.uniform1f(gl.getUniformLocation(this.prog, "u_photoMix"), st.photoMix);
+    gl.uniform1f(gl.getUniformLocation(this.prog, "u_bloomGain"), st.bloomGain);
+    gl.uniform1f(gl.getUniformLocation(this.prog, "u_darkDip"), st.darkDip);
+    gl.uniform1f(gl.getUniformLocation(this.prog, "u_applyFilter1"), applyFilter1);
+    gl.uniform1f(gl.getUniformLocation(this.prog, "u_applyFilter2"), applyFilter2);
     gl.uniform1f(gl.getUniformLocation(this.prog, "u_vignetteEnabled"), st.vignetteEnabled ? 1.0 : 0.0);
     gl.uniform1f(gl.getUniformLocation(this.prog, "u_blackFlash"), st.blackFlashAlpha);
     gl.uniform1f(gl.getUniformLocation(this.prog, "u_fade"), st.fadeAlpha);

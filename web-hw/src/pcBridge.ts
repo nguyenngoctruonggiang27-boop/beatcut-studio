@@ -18,7 +18,11 @@ import {
   splitKeepAndBad,
   toggleSegmentKeep,
 } from "./engine/beatChoreographer";
-import { buildDualPhotoTimeline, evaluateDualPhotoFrame } from "./engine/keyframeTimeline";
+import {
+  buildDualPhotoTimeline,
+  evaluateDoubleFlashTransition,
+  evaluateDualPhotoFrame,
+} from "./engine/keyframeTimeline";
 import { tryNativeWebCodecsAac, type AacEncodeOutput } from "./engine/nativeAac";
 import {
   MAX_FAVORITE_TRACKS,
@@ -34,6 +38,7 @@ import type {
   ExportResult,
   PhotoTransform,
   PulseStrength,
+  TransitionStyle,
 } from "./engine/types";
 import { COLOR_PRESETS } from "./gpu/colorShader";
 import { PhotoMotionRenderer } from "./gpu/photoMotionShader";
@@ -62,6 +67,7 @@ export interface PcDualExportRequest {
   photo2KeepOriginalColor?: boolean;
   photo2SmoothTilt?: boolean;
   vignetteEnabled?: boolean;
+  transitionStyle?: TransitionStyle;
   quality: DualPhotoQuality;
   colorFilter: ColorFilterId;
   colorIntensity: number;
@@ -198,6 +204,7 @@ async function exportDualPhotoWebCodecs(opts: PcDualExportRequest): Promise<Expo
     photo2KeepOriginalColor: opts.photo2KeepOriginalColor ?? true,
     photo2SmoothTilt: opts.photo2SmoothTilt ?? true,
     vignetteEnabled: opts.vignetteEnabled ?? true,
+    transitionStyle: opts.transitionStyle ?? "double_flash",
   });
 
   let encError: Error | null = null;
@@ -309,6 +316,7 @@ export {
   computeCutTimestamps,
   decodeAudioFromFile,
   deleteFavoriteTrack,
+  evaluateDoubleFlashTransition,
   evaluateDualPhotoFrame,
   exportDualPhotoWebCodecs,
   formatMinSec,

@@ -10,6 +10,7 @@ import type {
   ImpactMode,
   PulseStrength,
   QualityPreset,
+  TransitionStyle,
   UserSettings,
 } from "./types";
 
@@ -39,6 +40,7 @@ export const DEFAULT_USER_SETTINGS: UserSettings = {
   dualPhoto2KeepOriginal: true,
   dualPhoto2SmoothTilt: true,
   dualVignetteEnabled: true,
+  dualTransitionStyle: "double_flash",
 };
 
 const VALID_FILTERS = new Set<ColorFilterId>([
@@ -59,6 +61,7 @@ const VALID_DUAL_QUALS = new Set<DualPhotoQuality>(["1080p60", "720p30"]);
 const VALID_PULSE_STRENGTHS = new Set<PulseStrength>(["light", "medium", "strong"]);
 const VALID_MUSIC_START_MODES = new Set<DualMusicStartMode>(["auto_drop", "start_zero"]);
 const VALID_BEAT_DENSITIES = new Set<BeatDensity>(["0.5x", "1x", "2x"]);
+const VALID_TRANSITION_STYLES = new Set<TransitionStyle>(["double_flash", "soft_blur", "none"]);
 
 function clampNum(v: unknown, min: number, max: number, fallback: number): number {
   const n = typeof v === "number" ? v : Number(v);
@@ -113,6 +116,9 @@ export function sanitizeUserSettings(raw: Partial<UserSettings> | null | undefin
       typeof raw.dualPhoto2SmoothTilt === "boolean" ? raw.dualPhoto2SmoothTilt : d.dualPhoto2SmoothTilt,
     dualVignetteEnabled:
       typeof raw.dualVignetteEnabled === "boolean" ? raw.dualVignetteEnabled : d.dualVignetteEnabled,
+    dualTransitionStyle: VALID_TRANSITION_STYLES.has(raw.dualTransitionStyle as TransitionStyle)
+      ? (raw.dualTransitionStyle as TransitionStyle)
+      : d.dualTransitionStyle,
   };
 }
 

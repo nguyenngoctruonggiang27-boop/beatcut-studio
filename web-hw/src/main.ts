@@ -49,6 +49,7 @@ import type {
   PulseStrength,
   QualityPreset,
   TimeInterval,
+  TransitionStyle,
 } from "./engine/types";
 
 const $ = <T extends HTMLElement = HTMLElement>(id: string): T => {
@@ -347,6 +348,7 @@ function renderDualPreviewFrame(tSec?: number): void {
     photo2KeepOriginalColor: $<HTMLInputElement>("dual-p2-clean").checked,
     photo2SmoothTilt: $<HTMLInputElement>("dual-p2-tilt").checked,
     vignetteEnabled: $<HTMLInputElement>("dual-vignette").checked,
+    transitionStyle: $<HTMLSelectElement>("dual-transition-style").value as TransitionStyle,
   });
   const fs = evaluateDualPhotoFrame(timeline, t);
   const effTopTransform = state.topBitmap ? state.topTransform : state.bottomTransform;
@@ -1036,6 +1038,7 @@ function applyPersistedSettings(): void {
   $<HTMLInputElement>("dual-p2-clean").checked = s.dualPhoto2KeepOriginal;
   $<HTMLInputElement>("dual-p2-tilt").checked = s.dualPhoto2SmoothTilt;
   $<HTMLInputElement>("dual-vignette").checked = s.dualVignetteEnabled;
+  $<HTMLSelectElement>("dual-transition-style").value = s.dualTransitionStyle;
   updateSafeZoneVisibility();
 }
 
@@ -1060,6 +1063,7 @@ function persistCurrentSettings(): void {
     dualPhoto2KeepOriginal: $<HTMLInputElement>("dual-p2-clean").checked,
     dualPhoto2SmoothTilt: $<HTMLInputElement>("dual-p2-tilt").checked,
     dualVignetteEnabled: $<HTMLInputElement>("dual-vignette").checked,
+    dualTransitionStyle: $<HTMLSelectElement>("dual-transition-style").value as TransitionStyle,
   });
 }
 
@@ -1300,6 +1304,10 @@ function wireEvents(): void {
     renderDualPreviewFrame();
   });
   $("dual-vignette").addEventListener("change", () => {
+    persistCurrentSettings();
+    renderDualPreviewFrame();
+  });
+  $("dual-transition-style").addEventListener("change", () => {
     persistCurrentSettings();
     renderDualPreviewFrame();
   });
@@ -1776,6 +1784,7 @@ function wireEvents(): void {
         photo2KeepOriginalColor: $<HTMLInputElement>("dual-p2-clean").checked,
         photo2SmoothTilt: $<HTMLInputElement>("dual-p2-tilt").checked,
         vignetteEnabled: $<HTMLInputElement>("dual-vignette").checked,
+        transitionStyle: $<HTMLSelectElement>("dual-transition-style").value as TransitionStyle,
         quality: $<HTMLSelectElement>("dual-quality").value as DualPhotoQuality,
         colorFilter: dualFilterSel.value as ColorFilterId,
         colorIntensity: Number($<HTMLInputElement>("dual-color-intensity").value) / 100,
