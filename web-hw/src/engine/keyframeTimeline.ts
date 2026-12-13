@@ -14,22 +14,40 @@ function outCubic(x: number): number {
   return 1 - Math.pow(1 - t, 3);
 }
 
-function inOutCubic(x: number): number {
-  const u = clamp01(x);
-  return u < 0.5 ? 4 * u * u * u : 1 - Math.pow(-2 * u + 2, 3) / 2;
+/**
+ * CapCut snappy Cubic Bezier (0.16, 1.0, 0.3, 1.0):
+ * Covers >85% of the travel cleanly in the first half of each 1-beat interval, then eases softly to rest.
+ */
+export function cubicBezierSnap(x: number): number {
+  const target = clamp01(x);
+  if (target <= 0) return 0;
+  if (target >= 1) return 1;
+  const p1x = 0.16;
+  const p2x = 0.30;
+  let u = target;
+  for (let i = 0; i < 5; i++) {
+    const inv = 1 - u;
+    const bx = 3 * inv * inv * u * p1x + 3 * inv * u * u * p2x + u * u * u;
+    const dbx = 3 * inv * inv * p1x + 6 * inv * u * (p2x - p1x) + 3 * u * u * (1 - p2x);
+    if (Math.abs(dbx) < 1e-5) break;
+    u = clamp01(u - (bx - target) / dbx);
+  }
+  const inv = 1 - u;
+  // Since p1y = 1.0 and p2y = 1.0, By(u) = 1 - (1 - u)^3
+  return clamp01(1 - inv * inv * inv);
 }
 
-// CapCut Plus (+) Keyframe sequence alternating through Center:
+// CapCut Plus (+) Keyframe sequence alternating cleanly through Center (1 beat = 1 complete step):
 // Center -> Left -> Center -> Right -> Center -> Up -> Center -> Down -> repeat
 const PHOTO1_PLUS_PATTERN: readonly { x: number; y: number }[] = [
   { x: 0, y: 0 },
-  { x: -0.042, y: 0 },
+  { x: -0.035, y: 0 },
   { x: 0, y: 0 },
-  { x: 0.042, y: 0 },
+  { x: 0.035, y: 0 },
   { x: 0, y: 0 },
-  { x: 0, y: 0.036 },
+  { x: 0, y: 0.030 },
   { x: 0, y: 0 },
-  { x: 0, y: -0.036 },
+  { x: 0, y: -0.030 },
 ];
 
 export interface BuildTimelineInput {
@@ -40,52 +58,58 @@ export interface BuildTimelineInput {
   photo2BeatTimes?: number[];
   bpm?: number;
   pulseStrength?: PulseStrength;
+  /** UI multiplier (1.0 = default 15% setting -> 10-18% subtle CapCut flash; 0.0 = off). */
+  flashIntensity?: number;
 }
 
 function deriveFallbackGrid(
   dur: number,
   cutT: number,
   beatTimes: number[],
-  bpm = 124
+  bpm = 130
 ): { p1Times: number[]; p2Times: number[] } {
-  const period = Math.max(0.41, Math.min(0.66, 60 / Math.max(85, Math.min(155, bpm))));
-  const p1Step = period < 0.52 ? Math.min(0.75, Math.max(0.55, period * 1.5)) : Math.min(0.75, Math.max(0.55, period));
+  let period = 60 / Math.max(65, Math.min(175, bpm));
+  while (period > 0.62) period *= 0.5;
+  while (period < 0.36) period *= 2.0;
+  period = Math.max(0.36, Math.min(0.56, period));
 
   const p1Rev: number[] = [];
-  let cursor = cutT - p1Step;
-  while (cursor >= 0.40) {
+  let cursor = cutT - period;
+  while (cursor >= 0.28) {
     p1Rev.push(Number(cursor.toFixed(3)));
-    cursor -= p1Step;
+    cursor -= period;
   }
   const p1Times = [0, ...p1Rev.reverse(), cutT];
 
   const p2Times: number[] = [cutT];
-  let k = 1;
-  while (cutT + k * period <= dur - 0.14) {
-    let t = cutT + k * period;
-    // Slight micro-snap to nearest raw beat if cleanly inside +-0.06s
+  let prev = cutT;
+  while (prev + period <= dur - 0.12) {
+    let t = prev + period;
     let bestB: number | null = null;
-    let bestD = 0.06;
+    let bestD = 0.08;
     for (const b of beatTimes) {
       const d = Math.abs(b - t);
-      if (d <= bestD && b - p2Times[p2Times.length - 1] >= 0.36) {
+      if (d <= bestD && b - prev >= 0.30 && b - prev <= 0.60) {
         bestD = d;
         bestB = b;
       }
     }
     if (bestB !== null) t = bestB;
-    p2Times.push(Number(t.toFixed(3)));
-    k++;
+    prev = Number(t.toFixed(3));
+    p2Times.push(prev);
   }
   return { p1Times, p2Times };
 }
 
-/** Build explicit CapCut-style keyframe timeline for sequential 9:16 2-Photo playback & export. */
+/** Build explicit CapCut-style 1-beat keyframe timeline for sequential 9:16 2-Photo playback & export. */
 export function buildDualPhotoTimeline(input: BuildTimelineInput): DualPhotoTimeline {
   const dur = Math.max(1.0, input.durationSec);
   const cutT = Number(Math.max(0.4, Math.min(dur - 0.3, input.dropTime)).toFixed(3));
-  const bpm = input.bpm && input.bpm >= 85 && input.bpm <= 155 ? input.bpm : 124;
+  const bpm = input.bpm && input.bpm >= 65 && input.bpm <= 175 ? input.bpm : 130;
   const pulseStrength: PulseStrength = input.pulseStrength ?? "medium";
+  const rawFlash = input.flashIntensity;
+  const flashIntensity =
+    typeof rawFlash === "number" && Number.isFinite(rawFlash) ? Math.max(0, Math.min(2.5, rawFlash)) : 1.0;
 
   let p1Times =
     input.photo1KeyTimes && input.photo1KeyTimes.length >= 2
@@ -97,7 +121,6 @@ export function buildDualPhotoTimeline(input: BuildTimelineInput): DualPhotoTime
       ? [...input.photo2BeatTimes]
       : deriveFallbackGrid(dur, cutT, input.beatTimes, bpm).p2Times;
 
-  // Ensure monotonic valid bounds
   p1Times = Array.from(
     new Set(
       p1Times
@@ -132,7 +155,7 @@ export function buildDualPhotoTimeline(input: BuildTimelineInput): DualPhotoTime
     };
   });
 
-  // Photo 1 directional keyframes strictly after 0.33s fade-in and before drop cut trigger Black Flash
+  // Photo 1 directional keyframes after 0.33s fade-in and before drop cut trigger subtle Black Flash
   const photo1FlashTimes = p1Times.filter((t) => t > 0.33 && t < cutT - 0.05);
 
   return {
@@ -140,6 +163,7 @@ export function buildDualPhotoTimeline(input: BuildTimelineInput): DualPhotoTime
     dropTime: cutT,
     bpm,
     pulseStrength,
+    flashIntensity,
     photo1Keyframes,
     photo1FlashTimes,
     photo2BeatTimes: p2Times,
@@ -148,10 +172,9 @@ export function buildDualPhotoTimeline(input: BuildTimelineInput): DualPhotoTime
 
 /**
  * Single authoritative evaluator used by BOTH 60fps Live Preview and MP4 Hardware Export:
- * - +offsetX = Right on screen
- * - +offsetY = UPWARD on screen
- * - scale >= 1.10 (guaranteed zero black borders)
- * - blackFlashAlpha applied AFTER color grading / vignette in shader & Python renderer
+ * - Every 1 keyframe interval completes 1 snappy Plus step in Photo 1 (cubicBezierSnap 0.16,1,0.3,1)
+ * - Every Photo 2 beat completes 1 clean +offsetY kick + zoom inside < 0.22s (< 60% beat interval)
+ * - Subtle CapCut Black Flash: 10-13% Photo 1, 24% drop cut, 14-18% Photo 2 (scaled by flashIntensity)
  */
 export function evaluateDualPhotoFrame(
   timeline: DualPhotoTimeline,
@@ -160,12 +183,12 @@ export function evaluateDualPhotoFrame(
   const dur = Math.max(1.0, timeline.durationSec);
   const t = Math.max(0, Math.min(dur, tSec));
   const cutT = timeline.dropTime;
+  const flashScale = timeline.flashIntensity ?? 1.0;
 
   if (t < cutT) {
     // -------------------- SEGMENT 1: PHOTO 1 --------------------
     const fadeAlpha = t < 0.33 ? outCubic(t / 0.33) : 1.0;
 
-    // Interpolate CapCut Plus (+) keyframes with Ease-In-Out Cubic
     const kfs = timeline.photo1Keyframes;
     let offsetX = 0;
     let offsetY = 0;
@@ -182,24 +205,26 @@ export function evaluateDualPhotoFrame(
       const a = kfs[segIdx];
       const b = kfs[segIdx + 1];
       const span = Math.max(1e-4, b.timeSec - a.timeSec);
-      const u = inOutCubic((t - a.timeSec) / span);
+      const u = cubicBezierSnap((t - a.timeSec) / span);
       offsetX = a.offsetX + (b.offsetX - a.offsetX) * u;
       offsetY = a.offsetY + (b.offsetY - a.offsetY) * u;
     }
 
-    // Photo 1 Black Flash at keyframe direction flips after 0.33s intro
+    // Subtle Photo 1 Black Flash (10-13% default, clears in ~0.10s)
     let blackFlashAlpha = 0;
-    const fTimes = timeline.photo1FlashTimes;
-    for (let i = fTimes.length - 1; i >= 0; i--) {
-      if (fTimes[i] <= t) {
-        const dt = t - fTimes[i];
-        const peak = 0.36;
-        if (dt <= 0.03) {
-          blackFlashAlpha = peak * (0.85 + 0.15 * (dt / 0.03));
-        } else if (dt <= 0.23) {
-          blackFlashAlpha = peak * (1.0 - outCubic((dt - 0.03) / 0.20));
+    const p1Peak = Math.min(0.42, 0.12 * flashScale);
+    if (p1Peak > 0.001) {
+      const fTimes = timeline.photo1FlashTimes;
+      for (let i = fTimes.length - 1; i >= 0; i--) {
+        if (fTimes[i] <= t) {
+          const dt = t - fTimes[i];
+          if (dt <= 0.017) {
+            blackFlashAlpha = p1Peak;
+          } else if (dt <= 0.117) {
+            blackFlashAlpha = p1Peak * (1.0 - outCubic((dt - 0.017) / 0.10));
+          }
+          break;
         }
-        break;
       }
     }
 
@@ -220,21 +245,22 @@ export function evaluateDualPhotoFrame(
   const fadeAlpha = rem < 0.40 ? outCubic(rem / 0.40) : 1.0;
 
   const strength = timeline.pulseStrength;
-  const liftAmp = strength === "light" ? 0.009 : strength === "strong" ? 0.018 : 0.013;
-  const zoomBoost = strength === "light" ? 0.016 : strength === "strong" ? 0.034 : 0.024;
-  const flashPeak = strength === "light" ? 0.38 : strength === "strong" ? 0.50 : 0.44;
+  const liftAmp = strength === "light" ? 0.0065 : strength === "strong" ? 0.0135 : 0.0090;
+  const zoomBoost = strength === "light" ? 0.008 : strength === "strong" ? 0.020 : 0.012;
+  const baseBeatPeak = strength === "light" ? 0.14 : strength === "strong" ? 0.18 : 0.16;
 
-  // Crisp transition cut flash at dropTime (0.60 immediately on cut -> 0 over 0.22s)
+  // Subtle transition cut flash at dropTime (24% default <= 28%, clears in 0.14s)
   const dtCut = t - cutT;
+  const cutPeak = flashScale <= 1.0 ? Math.min(0.26, 0.24 * flashScale) : Math.min(0.45, 0.24 * flashScale);
   let cutFlash = 0;
-  if (dtCut >= 0 && dtCut <= 0.245) {
+  if (cutPeak > 0.001 && dtCut >= 0 && dtCut <= 0.157) {
     cutFlash =
-      dtCut <= 0.025
-        ? 0.60
-        : 0.60 * (1.0 - outCubic((dtCut - 0.025) / 0.22));
+      dtCut <= 0.017
+        ? cutPeak
+        : cutPeak * (1.0 - outCubic((dtCut - 0.017) / 0.14));
   }
 
-  // Find active beat in Photo 2 steady BPM grid (zero accumulation, zero missing beats)
+  // Find active beat in tight Photo 2 grid
   const beats = timeline.photo2BeatTimes;
   let bi = 0;
   for (let i = beats.length - 1; i >= 0; i--) {
@@ -245,37 +271,42 @@ export function evaluateDualPhotoFrame(
   }
   const bTime = beats[bi] ?? cutT;
   const dt = Math.max(0, t - bTime);
-  const nextGap = bi + 1 < beats.length ? Math.max(0.24, beats[bi + 1] - bTime) : 0.48;
-  const returnDur = Math.max(0.18, nextGap - 0.035);
+  const nextGap = bi + 1 < beats.length ? Math.max(0.22, beats[bi + 1] - bTime) : 0.45;
+  const attackDur = 0.025;
+  // Strictly finish and settle back to 0 within < 0.22s (< 60% of gap) so beats never smear together
+  const returnDur = Math.min(0.195, Math.max(0.10, nextGap * 0.56 - attackDur));
 
-  // 1. Upward ~10-unit kick (+offsetY = UP on screen, offsetX locked to 0)
+  // 1. Crisp upward +offsetY kick (offsetX locked to 0)
   let envY = 0;
-  if (dt <= 0.035) {
-    envY = 0.45 + 0.55 * outCubic(dt / 0.035);
-  } else if (dt <= 0.035 + returnDur) {
-    envY = 1.0 - outCubic((dt - 0.035) / returnDur);
+  if (dt <= attackDur) {
+    envY = 0.55 + 0.45 * outCubic(dt / attackDur);
+  } else if (dt <= attackDur + returnDur) {
+    envY = 1.0 - outCubic((dt - attackDur) / returnDur);
   }
   const offsetX = 0;
   const offsetY = liftAmp * envY;
 
-  // 2. Gentle elastic zoom punch (1.100 -> 1.124 -> 1.100 at Medium)
+  // 2. Subtle 1-beat zoom punch (1.100 -> 1.112 -> 1.100 at Medium)
   const scale = 1.100 + zoomBoost * envY;
 
-  // 3. Visible Black Flash on EVERY Photo 2 beat (30fps/60fps safe peak + 0.22s recovery)
+  // 3. Subtle CapCut Black Flash on EVERY Photo 2 beat (14-18% default, clears in ~0.11s)
+  const beatPeak = Math.min(0.42, baseBeatPeak * flashScale);
   let beatFlash = 0;
-  if (dt <= 0.025) {
-    beatFlash = flashPeak * (0.82 + 0.18 * (dt / 0.025));
-  } else if (dt <= 0.245) {
-    beatFlash = flashPeak * (1.0 - outCubic((dt - 0.025) / 0.22));
+  if (beatPeak > 0.001) {
+    if (dt <= 0.017) {
+      beatFlash = beatPeak;
+    } else if (dt <= 0.127) {
+      beatFlash = beatPeak * (1.0 - outCubic((dt - 0.017) / 0.11));
+    }
   }
   const blackFlashAlpha = Math.max(cutFlash, beatFlash);
 
-  // 4. Ultra-thin vertical motion blur on kick attack (<= 0.0025 UV, 0 after 0.10s)
+  // 4. Thin vertical motion blur on attack only (< 0.08s)
   let motionBlurY = 0;
-  if (dt <= 0.025) {
-    motionBlurY = 0.0025 * (dt / 0.025);
-  } else if (dt <= 0.10) {
-    motionBlurY = 0.0025 * (1.0 - outCubic((dt - 0.025) / 0.075));
+  if (dt <= 0.020) {
+    motionBlurY = 0.0020 * (dt / 0.020);
+  } else if (dt <= 0.085) {
+    motionBlurY = 0.0020 * (1.0 - outCubic((dt - 0.020) / 0.065));
   }
 
   return {

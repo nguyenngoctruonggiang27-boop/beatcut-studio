@@ -13,6 +13,7 @@ import {
   computeCutTimestamps,
   formatMinSec,
   nudgeSegmentEdge,
+  pickMusicKeyframes,
   sliceDualWindow,
   splitKeepAndBad,
   toggleSegmentKeep,
@@ -57,6 +58,7 @@ export interface PcDualExportRequest {
   bpm?: number;
   dropTime: number;
   pulseStrength?: PulseStrength;
+  flashIntensity?: number;
   quality: DualPhotoQuality;
   colorFilter: ColorFilterId;
   colorIntensity: number;
@@ -189,6 +191,7 @@ async function exportDualPhotoWebCodecs(opts: PcDualExportRequest): Promise<Expo
     photo2BeatTimes: opts.photo2BeatTimes,
     bpm: opts.bpm,
     pulseStrength: opts.pulseStrength ?? "medium",
+    flashIntensity: opts.flashIntensity ?? 1.0,
   });
 
   let encError: Error | null = null;
@@ -306,6 +309,7 @@ export {
   getFavoriteTrack,
   listFavoriteTracks,
   nudgeSegmentEdge,
+  pickMusicKeyframes,
   saveFavoriteTrack,
   sliceDualWindow,
   splitKeepAndBad,

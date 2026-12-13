@@ -57,6 +57,8 @@
     dualDropTime: 6.0,
     dualCurrentTimeSec: 0,
     dualMusicStartOffset: 0,
+    dualBeatDensity: "1x",
+    dualFlashPercent: 15,
     dualFullAnalysis: null,
     dualActiveCandIdx: 0,
     dualPlay: null,
@@ -134,6 +136,8 @@
         dualColorIntensity: $("dual-color-intensity").value,
         dualPulseStrength: $("dual-pulse-strength").value,
         dualMusicStartMode: $("dual-music-mode").value,
+        dualBeatDensity: appState.dualBeatDensity,
+        dualFlashPercent: appState.dualFlashPercent,
       };
       localStorage.setItem(PC_SETTINGS_KEY, JSON.stringify(payload));
     } catch (_) {}
@@ -171,6 +175,18 @@
       setIfOpt("dual-color-intensity", s.dualColorIntensity);
       setIfOpt("dual-pulse-strength", s.dualPulseStrength);
       setIfOpt("dual-music-mode", s.dualMusicStartMode);
+      if (["0.5x", "1x", "2x"].includes(s.dualBeatDensity)) {
+        appState.dualBeatDensity = s.dualBeatDensity;
+        document.querySelectorAll("#dual-density-group button[data-density]").forEach((b) => {
+          b.classList.toggle("active", b.dataset.density === appState.dualBeatDensity);
+        });
+      }
+      if (s.dualFlashPercent != null) {
+        const fp = Math.max(0, Math.min(35, Math.round(Number(s.dualFlashPercent) || 0)));
+        appState.dualFlashPercent = fp;
+        if ($("dual-flash-pct")) $("dual-flash-pct").value = String(fp);
+        if ($("dual-flash-pct-val")) $("dual-flash-pct-val").textContent = `${fp}%`;
+      }
 
       $("pan-x-val").textContent = `${$("pan-x").value}%`;
       $("color-intensity-val").textContent = `${$("color-intensity").value}%`;
@@ -381,6 +397,85 @@
     $("music-start-label").textContent = `Vào nhạc: ${appState.musicStartSec.toFixed(1)}s / ${dur.toFixed(1)}s`;
   }
 
+  function formatDualBeatSummary() {
+    const uniq = Array.from(
+      new Set([...appState.dualPhoto1KeyTimes, ...appState.dualPhoto2BeatTimes].map((t) => Number(t.toFixed(3))))
+    ).sort((a, b) => a - b);
+    const intervals = Math.max(1, uniq.length - 1);
+    const span = uniq.length >= 2 ? uniq[uniq.length - 1] - uniq[0] : appState.dualDurationSec;
+    const avgStep = span / intervals;
+    return `${uniq.length} keyframes • ~${avgStep.toFixed(2)}s/nhịp · ${appState.dualBpm} BPM · Drop: ${appState.dualDropTime.toFixed(1)}s`;
+  }
+
+  function drawDualKeyframeTimeline() {
+    const canvas = $("dual-kf-canvas");
+    if (!canvas) return;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return;
+    const w = canvas.width;
+    const h = canvas.height;
+    const dur = Math.max(1.0, appState.dualDurationSec);
+    const dropX = Math.max(0, Math.min(w, (appState.dualDropTime / dur) * w));
+
+    ctx.clearRect(0, 0, w, h);
+    ctx.fillStyle = "#0a0c10";
+    ctx.fillRect(0, 0, w, h);
+    ctx.fillStyle = "rgba(0, 229, 160, 0.08)";
+    ctx.fillRect(0, 0, dropX, h);
+    ctx.fillStyle = "rgba(255, 59, 92, 0.08)";
+    ctx.fillRect(dropX, 0, w - dropX, h);
+
+    if (appState.musicAudioBuffer) {
+      const ch = appState.musicAudioBuffer.getChannelData(0);
+      const sr = appState.musicAudioBuffer.sampleRate;
+      const winStart = appState.dualMusicStartOffset;
+      const bars = 88;
+      const barW = w / bars;
+      ctx.fillStyle = "rgba(148, 163, 184, 0.34)";
+      for (let i = 0; i < bars; i++) {
+        const t = winStart + ((i + 0.5) / bars) * dur;
+        const wt = t % Math.max(0.1, appState.musicAudioBuffer.duration);
+        const s0 = Math.max(0, Math.floor((wt - 0.04) * sr));
+        const s1 = Math.min(ch.length, Math.ceil((wt + 0.04) * sr));
+        let pk = 0;
+        const st = Math.max(1, Math.floor((s1 - s0) / 16));
+        for (let s = s0; s < s1; s += st) {
+          const a = Math.abs(ch[s]);
+          if (a > pk) pk = a;
+        }
+        const bh = Math.max(3, Math.min(h - 14, pk * (h - 12)));
+        ctx.fillRect(i * barW + 1, (h - bh) / 2, Math.max(1.5, barW - 2), bh);
+      }
+    }
+
+    for (const t of appState.dualPhoto1KeyTimes) {
+      if (t <= 0.01 || Math.abs(t - appState.dualDropTime) < 0.03) continue;
+      const x = (t / dur) * w;
+      ctx.fillStyle = "#00e5a0";
+      ctx.fillRect(x - 1, 6, 2, h - 12);
+      ctx.beginPath();
+      ctx.arc(x, 8, 3, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    for (const t of appState.dualPhoto2BeatTimes) {
+      if (Math.abs(t - appState.dualDropTime) < 0.03) continue;
+      const x = (t / dur) * w;
+      ctx.fillStyle = "#38bdf8";
+      ctx.fillRect(x - 1, 6, 2, h - 12);
+      ctx.beginPath();
+      ctx.arc(x, 8, 3, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.fillStyle = "#ff9f43";
+    ctx.fillRect(dropX - 1.5, 0, 3, h);
+    ctx.font = "bold 9px sans-serif";
+    ctx.fillText("DROP", Math.min(w - 30, dropX + 4), 11);
+
+    const px = Math.max(0, Math.min(w - 1.5, (appState.dualCurrentTimeSec / dur) * w));
+    ctx.fillStyle = "#ffffff";
+    ctx.fillRect(px, 0, 1.5, h);
+  }
+
   function applyDualWindowFromOffset(offsetSec, preferredGlobalDrop) {
     const hw = window.BeatCutDualHW;
     const analysis = appState.dualFullAnalysis;
@@ -391,8 +486,9 @@
     if (!hw || !analysis) {
       appState.dualMusicStartOffset = 0;
       appState.dualDropTime = Math.min(Number(dropSlider.max), Number((dur * 0.42).toFixed(1)));
-      if (hw?.buildBpmBeatGrid) {
-        const g = hw.buildBpmBeatGrid([], appState.dualDropTime, dur);
+      const pickFn = hw?.pickMusicKeyframes || hw?.buildBpmBeatGrid;
+      if (pickFn) {
+        const g = pickFn([], appState.dualDropTime, dur, undefined, 0.02, 0, appState.dualBeatDensity);
         appState.dualBpm = g.bpm;
         appState.dualPhoto1KeyTimes = g.photo1KeyTimes;
         appState.dualPhoto2BeatTimes = g.photo2BeatTimes;
@@ -408,14 +504,15 @@
       $("dual-drop-val").textContent = `${appState.dualDropTime.toFixed(1)}s`;
       $("dual-smart-summary").textContent = "Chưa nạp nhạc · Tự tìm đoạn build-up & Drop";
       $("btn-dual-next-drop").classList.add("hidden");
-      $("dual-beat-info").textContent = `Chế độ ${dur.toFixed(1)}s · Chọn nhạc để tự bắt nhịp & Drop`;
+      $("dual-beat-info").textContent = formatDualBeatSummary();
+      drawDualKeyframeTimeline();
       renderDualPreviewFrame(appState.dualCurrentTimeSec);
       return;
     }
 
-    const sliced = hw.sliceDualWindow(analysis, offsetSec, preferredGlobalDrop);
+    const sliced = hw.sliceDualWindow(analysis, offsetSec, preferredGlobalDrop, appState.dualBeatDensity);
     appState.dualMusicStartOffset = sliced.musicStartOffset;
-    appState.dualBpm = sliced.bpm || 124;
+    appState.dualBpm = sliced.bpm || 130;
     appState.dualPhoto1KeyTimes = sliced.photo1KeyTimes || [];
     appState.dualPhoto2BeatTimes = sliced.photo2BeatTimes || [];
     appState.dualBeatTimes = sliced.beatTimes;
@@ -436,7 +533,8 @@
     }
 
     $("dual-smart-summary").textContent = `Bắt đầu ${hw.formatMinSec(appState.dualMusicStartOffset)} → Drop tại ${appState.dualDropTime.toFixed(1)}s`;
-    $("dual-beat-info").textContent = `${appState.dualBpm} BPM · ${appState.dualPhoto2BeatTimes.length} nhịp Ảnh 2 · Drop: ${appState.dualDropTime.toFixed(1)}s`;
+    $("dual-beat-info").textContent = formatDualBeatSummary();
+    drawDualKeyframeTimeline();
     renderDualPreviewFrame(appState.dualCurrentTimeSec);
   }
 
@@ -488,6 +586,7 @@
       photo2BeatTimes: appState.dualPhoto2BeatTimes,
       bpm: appState.dualBpm,
       pulseStrength: $("dual-pulse-strength")?.value || "medium",
+      flashIntensity: appState.dualFlashPercent / 15,
     });
     const fs = hw.evaluateDualPhotoFrame(timeline, t);
     appState.splitGpu.renderFrame({
@@ -501,6 +600,7 @@
     if (appState.activeMode === "dual" && appState.activeTab !== "preview") {
       $("timecode-display").textContent = formatTC(t);
       $("dual-seek-bar").value = String(t);
+      drawDualKeyframeTimeline();
     }
     const isPhoto1 = t < appState.dualDropTime;
     $("btn-focus-photo-1")?.classList.toggle("active", isPhoto1);
@@ -1063,6 +1163,7 @@
             bpm: appState.dualBpm,
             dropTime: appState.dualDropTime,
             pulseStrength,
+            flashIntensity: appState.dualFlashPercent / 15,
             quality,
             colorFilter: gpuFilter,
             colorIntensity: intensity,
@@ -1119,6 +1220,7 @@
         fd.append("bpm", String(appState.dualBpm || 124));
         fd.append("drop_time", String(appState.dualDropTime));
         fd.append("pulse_strength", pulseStrength);
+        fd.append("flash_intensity", String(appState.dualFlashPercent / 15));
         fd.append("quality", quality);
         fd.append("color_filter", pcFilter);
         fd.append("color_intensity", String(intensity));
@@ -1495,6 +1597,71 @@
     $("dual-duration").addEventListener("change", () => { savePcSettings(); recomputeDualBeats(); });
     $("dual-quality").addEventListener("change", savePcSettings);
     $("dual-pulse-strength").addEventListener("change", () => { savePcSettings(); renderDualPreviewFrame(); });
+    document.querySelectorAll("#dual-density-group button[data-density]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        stopDualPreview();
+        const d = btn.dataset.density || "1x";
+        appState.dualBeatDensity = d;
+        document.querySelectorAll("#dual-density-group button[data-density]").forEach((b) => {
+          b.classList.toggle("active", b.dataset.density === d);
+        });
+        savePcSettings();
+        const cand = appState.dualFullAnalysis?.dropCandidates[appState.dualActiveCandIdx];
+        applyDualWindowFromOffset(appState.dualMusicStartOffset, cand?.globalDropTime);
+        showToast(`Đã chuyển mật độ keyframe sang ${d}`);
+      });
+    });
+    if ($("dual-flash-pct")) {
+      $("dual-flash-pct").addEventListener("input", () => {
+        appState.dualFlashPercent = Number($("dual-flash-pct").value);
+        $("dual-flash-pct-val").textContent = `${appState.dualFlashPercent}%`;
+        savePcSettings();
+        renderDualPreviewFrame();
+      });
+    }
+    if ($("dual-kf-canvas")) {
+      $("dual-kf-canvas").addEventListener("click", (e) => {
+        stopDualPreview();
+        const rect = $("dual-kf-canvas").getBoundingClientRect();
+        const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
+        const clickT = Number((ratio * appState.dualDurationSec).toFixed(2));
+        appState.dualCurrentTimeSec = clickT;
+        if (clickT >= 0.14 && clickT <= appState.dualDurationSec - 0.14 && Math.abs(clickT - appState.dualDropTime) > 0.14) {
+          if (clickT < appState.dualDropTime) {
+            const hit = appState.dualPhoto1KeyTimes.findIndex(
+              (t, idx) => idx > 0 && idx < appState.dualPhoto1KeyTimes.length - 1 && Math.abs(t - clickT) <= 0.14
+            );
+            if (hit >= 0) {
+              const removed = appState.dualPhoto1KeyTimes[hit];
+              appState.dualPhoto1KeyTimes = appState.dualPhoto1KeyTimes.filter((_, idx) => idx !== hit);
+              showToast(`Đã xóa keyframe tại ${removed.toFixed(2)}s`);
+            } else {
+              appState.dualPhoto1KeyTimes = [...appState.dualPhoto1KeyTimes, clickT].sort((a, b) => a - b);
+              showToast(`Đã thêm keyframe Ảnh 1 tại ${clickT.toFixed(2)}s`);
+            }
+          } else {
+            const hit = appState.dualPhoto2BeatTimes.findIndex(
+              (t, idx) => idx > 0 && Math.abs(t - clickT) <= 0.14
+            );
+            if (hit >= 0) {
+              const removed = appState.dualPhoto2BeatTimes[hit];
+              appState.dualPhoto2BeatTimes = appState.dualPhoto2BeatTimes.filter((_, idx) => idx !== hit);
+              showToast(`Đã xóa keyframe tại ${removed.toFixed(2)}s`);
+            } else {
+              appState.dualPhoto2BeatTimes = [...appState.dualPhoto2BeatTimes, clickT].sort((a, b) => a - b);
+              showToast(`Đã thêm keyframe Ảnh 2 tại ${clickT.toFixed(2)}s`);
+            }
+          }
+          appState.dualBeatTimes = [
+            ...appState.dualPhoto1KeyTimes.filter((t) => t > 0.33 && t < appState.dualDropTime - 0.05),
+            ...appState.dualPhoto2BeatTimes,
+          ];
+          $("dual-beat-info").textContent = formatDualBeatSummary();
+        }
+        drawDualKeyframeTimeline();
+        renderDualPreviewFrame(clickT);
+      });
+    }
     $("dual-export-engine").addEventListener("change", savePcSettings);
     $("dual-music-mode").addEventListener("change", () => {
       stopDualPreview();
@@ -1528,17 +1695,31 @@
       appState.dualDropTime = Number($("dual-drop-time").value);
       $("dual-drop-val").textContent = `${appState.dualDropTime.toFixed(1)}s`;
       const hw = window.BeatCutDualHW;
-      if (hw?.buildBpmBeatGrid) {
-        const g = hw.buildBpmBeatGrid(appState.dualBeatTimes, appState.dualDropTime, appState.dualDurationSec);
+      const pickFn = hw?.pickMusicKeyframes || hw?.buildBpmBeatGrid;
+      if (pickFn) {
+        const g = pickFn(
+          appState.dualFullAnalysis
+            ? appState.dualFullAnalysis.allBeatTimes
+                .filter((b) => b >= appState.dualMusicStartOffset + 0.1 && b <= appState.dualMusicStartOffset + appState.dualDurationSec - 0.1)
+                .map((b) => Number((b - appState.dualMusicStartOffset).toFixed(3)))
+            : appState.dualBeatTimes,
+          appState.dualDropTime,
+          appState.dualDurationSec,
+          appState.dualFullAnalysis?.onsetEnv || appState.dualFullAnalysis?.bassFluxEnv,
+          appState.dualFullAnalysis?.envFrameDt || 0.02,
+          appState.dualMusicStartOffset,
+          appState.dualBeatDensity
+        );
         appState.dualBpm = g.bpm;
         appState.dualPhoto1KeyTimes = g.photo1KeyTimes;
         appState.dualPhoto2BeatTimes = g.photo2BeatTimes;
         appState.dualBeatTimes = g.beatTimes;
         if (appState.dualFullAnalysis) {
           $("dual-smart-summary").textContent = `Bắt đầu ${hw.formatMinSec(appState.dualMusicStartOffset)} → Drop tại ${appState.dualDropTime.toFixed(1)}s`;
-          $("dual-beat-info").textContent = `${g.bpm} BPM · ${g.photo2BeatTimes.length} nhịp Ảnh 2 · Drop: ${appState.dualDropTime.toFixed(1)}s`;
         }
+        $("dual-beat-info").textContent = formatDualBeatSummary();
       }
+      drawDualKeyframeTimeline();
       renderDualPreviewFrame(appState.dualDropTime);
     });
     $("dual-vol-music").addEventListener("input", () => {

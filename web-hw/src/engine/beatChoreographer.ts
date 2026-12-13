@@ -1,5 +1,6 @@
 import type {
   BeatChoreography,
+  BeatDensity,
   BpmBeatGridResult,
   CutSegment,
   DualDropCandidate,
@@ -53,6 +54,12 @@ function biquadFilter(
 export function extractBassBandPCM(input: Float32Array, sampleRate: number): Float32Array {
   const hp = biquadFilter(input, sampleRate, "highpass", 40);
   return biquadFilter(hp, sampleRate, "lowpass", 150);
+}
+
+/** Isolate 200-2500Hz snare / clap / hi-hat / vocal transient band for multi-band peak picking. */
+export function extractMidTransientPCM(input: Float32Array, sampleRate: number): Float32Array {
+  const hp = biquadFilter(input, sampleRate, "highpass", 200);
+  return biquadFilter(hp, sampleRate, "lowpass", Math.min(2500, sampleRate * 0.40));
 }
 
 /**
@@ -216,170 +223,188 @@ export function formatMinSec(sec: number): string {
 }
 
 /**
- * Lock a steady BPM Beat Grid anchored to `dropTime`:
- * - Estimates real tempo (85-155 BPM) from bass flux autocorrelation or raw beat intervals
- * - Steps forward from `dropTime` across Photo 2 at steady kick interval (clamped 1.4-2.5 beats/s, max gap <= 0.80s)
- *   with +-0.06s micro-snapping to nearby bass peaks
- * - Steps backward from `dropTime` across Photo 1 with 0.55s-0.75s spacing for clear CapCut Plus (+) keyframes
+ * Pick tight real-music keyframes around `dropTime` using weighted Bass (0.65) + Mid Transient (0.35) onset flux
+ * and strict anti-half-tempo folding (`0.36s - 0.56s` base 1x step, NEVER 1.5x-2x grouped on Photo 1).
  */
-export function buildBpmBeatGrid(
+export function pickMusicKeyframes(
   rawBeats: number[],
   dropTime: number,
   clipDurationSec: number,
-  bassFluxEnv?: Float32Array,
+  onsetEnv?: Float32Array,
   frameDt = 0.02,
-  windowOffsetSec = 0
+  windowOffsetSec = 0,
+  beatDensity: BeatDensity = "1x"
 ): BpmBeatGridResult {
   const dur = Math.max(1.0, clipDurationSec);
   const cutT = Number(Math.max(0.4, Math.min(dur - 0.3, dropTime)).toFixed(3));
   const sortedRaw = [...rawBeats].sort((a, b) => a - b);
 
-  // 1. Tempo estimation (85..155 BPM)
-  let bpm = 124;
-  if (bassFluxEnv && bassFluxEnv.length > 40 && frameDt > 0.005) {
+  // 1. Tempo estimation across 65..175 BPM, then mandatory anti-half-tempo fold into [0.36s, 0.56s]
+  let basePeriod = 0.46; // ~130 BPM default fallback
+  if (onsetEnv && onsetEnv.length > 40 && frameDt > 0.005) {
     const startIdx = Math.max(0, Math.floor(windowOffsetSec / frameDt));
-    const endIdx = Math.min(bassFluxEnv.length, Math.ceil((windowOffsetSec + dur) / frameDt));
+    const endIdx = Math.min(onsetEnv.length, Math.ceil((windowOffsetSec + dur) / frameDt));
     const useStart = endIdx - startIdx >= Math.round(2.5 / frameDt) ? startIdx : 0;
-    const useEnd = endIdx - startIdx >= Math.round(2.5 / frameDt) ? endIdx : bassFluxEnv.length;
+    const useEnd = endIdx - startIdx >= Math.round(2.5 / frameDt) ? endIdx : onsetEnv.length;
 
-    const minLag = Math.max(4, Math.round(60 / 155 / frameDt));
-    const maxLag = Math.min(useEnd - useStart - 4, Math.round(60 / 85 / frameDt));
+    const minLag = Math.max(4, Math.round((60 / 175) / frameDt));
+    const maxLag = Math.min(useEnd - useStart - 4, Math.round((60 / 65) / frameDt));
     let bestScore = -Infinity;
 
     for (let lag = minLag; lag <= maxLag; lag++) {
       let ac = 0;
       let count = 0;
       for (let f = useStart; f + lag < useEnd; f++) {
-        ac += bassFluxEnv[f] * bassFluxEnv[f + lag];
+        ac += onsetEnv[f] * onsetEnv[f + lag];
         count++;
       }
       const baseCorr = count > 0 ? ac / count : 0;
-
-      // Reinforce half-bar / 2-beat periodicity to avoid 1.5x dotted locks
-      const lag2 = lag * 2;
-      let ac2 = 0;
-      let cnt2 = 0;
-      if (lag2 < useEnd - useStart) {
-        for (let f = useStart; f + lag2 < useEnd; f++) {
-          ac2 += bassFluxEnv[f] * bassFluxEnv[f + lag2];
-          cnt2++;
-        }
-      }
-      const harmCorr = cnt2 > 0 ? ac2 / cnt2 : 0;
-      const candBpm = 60 / (lag * frameDt);
-      // Mild Gaussian prior centered around 124 BPM (remix sweet spot)
-      const prior = 0.72 + 0.28 * Math.exp(-0.5 * Math.pow((candBpm - 124) / 28, 2));
-      const score = (baseCorr + 0.45 * harmCorr) * prior;
+      const candPeriod = lag * frameDt;
+      const candBpm = 60 / candPeriod;
+      const prior = 0.80 + 0.20 * Math.exp(-0.5 * Math.pow((candBpm - 128) / 36, 2));
+      const score = baseCorr * prior;
       if (score > bestScore) {
         bestScore = score;
-        bpm = Math.round(candBpm);
+        basePeriod = candPeriod;
       }
     }
   } else if (sortedRaw.length >= 2) {
-    // Estimate BPM directly from inter-beat intervals folded into 85..155 BPM
-    const minP = 60 / 155;
-    const maxP = 60 / 85;
-    const candidates: number[] = [];
+    const intervals: number[] = [];
     for (let i = 1; i < sortedRaw.length; i++) {
-      let d = sortedRaw[i] - sortedRaw[i - 1];
-      if (d <= 0.12) continue;
-      while (d < minP) d *= 2;
-      while (d > maxP) d *= 0.5;
-      if (d >= minP && d <= maxP) candidates.push(d);
+      const d = sortedRaw[i] - sortedRaw[i - 1];
+      if (d >= 0.22 && d <= 1.25) intervals.push(d);
     }
-    if (candidates.length > 0) {
-      let bestP = candidates[0];
+    if (intervals.length > 0) {
+      let bestP = intervals[0];
       let bestVotes = -1;
-      for (const p of candidates) {
+      for (const p of intervals) {
         let votes = 0;
-        for (const q of candidates) {
-          if (Math.abs(p - q) <= 0.035) votes += 1;
+        for (const q of intervals) {
+          if (Math.abs(p - q) <= 0.04) votes += 1;
         }
-        const bCand = 60 / p;
-        const wVotes = votes * (0.8 + 0.2 * Math.exp(-0.5 * Math.pow((bCand - 124) / 28, 2)));
-        if (wVotes > bestVotes) {
-          bestVotes = wVotes;
+        if (votes > bestVotes) {
+          bestVotes = votes;
           bestP = p;
         }
       }
-      bpm = Math.round(60 / bestP);
+      basePeriod = bestP;
     }
   }
 
-  bpm = Math.max(85, Math.min(155, bpm));
-  const rawPeriod = 60 / bpm;
+  // Mandatory Anti-Half-Tempo Check: period > 0.62s (< 96 BPM) MUST be halved; clamp to [0.36, 0.56]
+  while (basePeriod > 0.62) basePeriod *= 0.5;
+  while (basePeriod < 0.36) basePeriod *= 2.0;
+  basePeriod = Math.max(0.36, Math.min(0.56, basePeriod));
+  const bpm = Math.round(60 / basePeriod);
 
-  // 2. Photo 2 steady grid (dropTime -> dur): strictly 1.4-2.5 beats/s and max gap <= 0.80s
-  const p2Step = Math.max(0.41, Math.min(0.66, rawPeriod));
-  const photo2BeatTimes: number[] = [cutT];
+  const step =
+    beatDensity === "2x"
+      ? Math.max(0.20, basePeriod * 0.5)
+      : beatDensity === "0.5x"
+        ? Math.min(1.10, basePeriod * 2.0)
+        : basePeriod;
+  const minGap = beatDensity === "2x" ? 0.17 : beatDensity === "0.5x" ? 0.60 : 0.30;
+  const maxGap = beatDensity === "2x" ? 0.34 : beatDensity === "0.5x" ? 1.15 : 0.60;
+  const snapWin = Math.min(0.11, step * 0.26);
 
-  const findLocalPeakTime = (targetSec: number): number => {
-    let bestT = targetSec;
-    let bestRawDist = 0.061;
-    for (const b of sortedRaw) {
-      const d = Math.abs(b - targetSec);
-      if (d <= bestRawDist) {
-        bestRawDist = d;
-        bestT = b;
+  // 2. Extract real adaptive onset peaks across [0, dur] (softer local threshold in Photo 1 intro)
+  const onsetPeaks: { time: number; strength: number }[] = [];
+  if (onsetEnv && onsetEnv.length > 10 && frameDt > 0.005) {
+    const w0Idx = Math.max(1, Math.floor(windowOffsetSec / frameDt));
+    const w1Idx = Math.min(onsetEnv.length - 2, Math.ceil((windowOffsetSec + dur) / frameDt));
+    const winHalf = Math.max(6, Math.round(0.38 / frameDt));
+
+    let p1Max = 1e-5;
+    let p2Max = 1e-5;
+    const cutGlobalIdx = Math.round((windowOffsetSec + cutT) / frameDt);
+    for (let f = w0Idx; f <= w1Idx; f++) {
+      if (f < cutGlobalIdx) {
+        if (onsetEnv[f] > p1Max) p1Max = onsetEnv[f];
+      } else if (onsetEnv[f] > p2Max) {
+        p2Max = onsetEnv[f];
       }
     }
-    if (bestRawDist <= 0.06) return bestT;
 
-    if (bassFluxEnv && bassFluxEnv.length > 8 && frameDt > 0.005) {
-      const gTarget = windowOffsetSec + targetSec;
-      const f0 = Math.max(0, Math.floor((gTarget - 0.06) / frameDt));
-      const f1 = Math.min(bassFluxEnv.length - 1, Math.ceil((gTarget + 0.06) / frameDt));
-      let bestF = -1;
-      let bestV = 0;
-      for (let f = f0; f <= f1; f++) {
-        if (bassFluxEnv[f] > bestV) {
-          bestV = bassFluxEnv[f];
-          bestF = f;
+    const minPeakSep = beatDensity === "2x" ? 0.16 : 0.24;
+    for (let f = w0Idx; f <= w1Idx; f++) {
+      if (onsetEnv[f] < onsetEnv[f - 1] || onsetEnv[f] <= onsetEnv[f + 1]) continue;
+      const tRel = Number((f * frameDt - windowOffsetSec).toFixed(3));
+      if (tRel < 0.12 || tRel > dur - 0.10) continue;
+
+      let lSum = 0;
+      let lCnt = 0;
+      const a = Math.max(w0Idx, f - winHalf);
+      const b = Math.min(w1Idx, f + winHalf);
+      for (let k = a; k <= b; k++) {
+        lSum += onsetEnv[k];
+        lCnt++;
+      }
+      const lMean = lSum / Math.max(1, lCnt);
+      const isP1 = tRel < cutT;
+      const thresh = isP1
+        ? Math.max(0.03 * p1Max, lMean * 1.10)
+        : Math.max(0.06 * p2Max, lMean * 1.22);
+      if (onsetEnv[f] <= thresh) continue;
+
+      if (onsetPeaks.length === 0 || tRel - onsetPeaks[onsetPeaks.length - 1].time >= minPeakSep) {
+        onsetPeaks.push({ time: tRel, strength: onsetEnv[f] });
+      } else if (onsetEnv[f] > onsetPeaks[onsetPeaks.length - 1].strength) {
+        onsetPeaks[onsetPeaks.length - 1] = { time: tRel, strength: onsetEnv[f] };
+      }
+    }
+  }
+
+  for (const rb of sortedRaw) {
+    if (rb >= 0.12 && rb <= dur - 0.10 && !onsetPeaks.some((p) => Math.abs(p.time - rb) <= 0.065)) {
+      onsetPeaks.push({ time: rb, strength: 0.5 });
+    }
+  }
+  onsetPeaks.sort((a, b) => a.time - b.time);
+
+  const pickBestSnap = (targetSec: number, loBound: number, hiBound: number): number => {
+    let bestT = targetSec;
+    let bestScore = -1;
+    for (const pk of onsetPeaks) {
+      if (pk.time < loBound || pk.time > hiBound) continue;
+      const d = Math.abs(pk.time - targetSec);
+      if (d <= snapWin) {
+        const sc = pk.strength * (1.0 - 0.5 * (d / Math.max(0.01, snapWin)));
+        if (sc > bestScore) {
+          bestScore = sc;
+          bestT = pk.time;
         }
       }
-      if (bestF >= 0 && bestV > 0.02) {
-        return Number((bestF * frameDt - windowOffsetSec).toFixed(3));
-      }
     }
-    return targetSec;
+    return Number(Math.max(loBound, Math.min(hiBound, bestT)).toFixed(3));
   };
 
-  let gridT = cutT + p2Step;
-  while (gridT <= dur - 0.14) {
-    const snapped = findLocalPeakTime(gridT);
-    const prev = photo2BeatTimes[photo2BeatTimes.length - 1];
-    const minAllowed = prev + 0.36;
-    const maxAllowed = prev + 0.78;
-    const chosen = snapped >= minAllowed && snapped <= maxAllowed ? snapped : gridT;
-    if (chosen <= dur - 0.10) {
-      photo2BeatTimes.push(Number(chosen.toFixed(3)));
-    }
-    gridT += p2Step;
+  // 3. Walk FORWARD from dropTime -> dur-0.10 (every beat tightly in [minGap, maxGap])
+  const photo2BeatTimes: number[] = [cutT];
+  let prev = cutT;
+  while (prev + step <= dur - 0.10) {
+    const target = prev + step;
+    const lo = prev + minGap;
+    const hi = Math.min(dur - 0.10, prev + maxGap);
+    if (lo > hi) break;
+    const chosen = pickBestSnap(target, lo, hi);
+    photo2BeatTimes.push(chosen);
+    prev = chosen;
   }
 
-  // Ensure tail beat doesn't leave > 0.78s dead gap at the end
-  const lastP2 = photo2BeatTimes[photo2BeatTimes.length - 1];
-  if (dur - lastP2 > 0.78 && lastP2 + p2Step <= dur - 0.10) {
-    photo2BeatTimes.push(Number((lastP2 + p2Step).toFixed(3)));
-  }
-
-  // 3. Photo 1 backward keyframe grid (0.0 -> dropTime): ideal 0.55-0.75s per step
-  const p1Step =
-    p2Step < 0.52
-      ? Math.min(0.75, Math.max(0.55, p2Step * 1.5))
-      : Math.min(0.75, Math.max(0.55, p2Step));
+  // 4. Walk BACKWARD from dropTime -> 0.0 at the EXACT SAME tight tempo step (NO 1.5x-2x grouping)
   const p1Rev: number[] = [];
-  let cursor = cutT - p1Step;
-  while (cursor >= 0.42) {
-    const snapped = findLocalPeakTime(cursor);
-    const nextRef = p1Rev.length > 0 ? p1Rev[p1Rev.length - 1] : cutT;
-    const validSnap = nextRef - snapped >= 0.50 && nextRef - snapped <= 0.78;
-    p1Rev.push(Number((validSnap ? snapped : cursor).toFixed(3)));
-    cursor -= p1Step;
+  let nextRef = cutT;
+  while (nextRef - step >= Math.max(0.18, minGap * 0.8)) {
+    const target = nextRef - step;
+    const lo = Math.max(0.16, nextRef - maxGap);
+    const hi = nextRef - minGap;
+    if (hi < lo) break;
+    const chosen = pickBestSnap(target, lo, hi);
+    p1Rev.push(chosen);
+    nextRef = chosen;
   }
   const photo1KeyTimes = [0, ...p1Rev.reverse(), cutT];
 
-  // Unified beatTimes array (Photo 1 active flashes + all Photo 2 steady beats)
   const beatTimes = [
     ...photo1KeyTimes.filter((t) => t > 0.33 && t < cutT - 0.05),
     ...photo2BeatTimes,
@@ -387,11 +412,32 @@ export function buildBpmBeatGrid(
 
   return {
     bpm,
-    beatPeriodSec: Number(p2Step.toFixed(4)),
+    beatPeriodSec: Number(step.toFixed(4)),
     photo1KeyTimes,
     photo2BeatTimes,
     beatTimes,
   };
+}
+
+/** Compatibility alias preserving existing imports while routing through pickMusicKeyframes. */
+export function buildBpmBeatGrid(
+  rawBeats: number[],
+  dropTime: number,
+  clipDurationSec: number,
+  bassFluxEnv?: Float32Array,
+  frameDt = 0.02,
+  windowOffsetSec = 0,
+  beatDensity: BeatDensity = "1x"
+): BpmBeatGridResult {
+  return pickMusicKeyframes(
+    rawBeats,
+    dropTime,
+    clipDurationSec,
+    bassFluxEnv,
+    frameDt,
+    windowOffsetSec,
+    beatDensity
+  );
 }
 
 /**
@@ -401,10 +447,11 @@ export function buildBpmBeatGrid(
 export function sliceDualWindow(
   analysis: Pick<
     FullTrackDualAnalysis,
-    "trackDurationSec" | "clipDurationSec" | "allBeatTimes" | "dropCandidates" | "bassFluxEnv" | "envFrameDt"
+    "trackDurationSec" | "clipDurationSec" | "allBeatTimes" | "dropCandidates" | "bassFluxEnv" | "onsetEnv" | "envFrameDt"
   >,
   musicStartOffset: number,
-  preferredGlobalDrop?: number
+  preferredGlobalDrop?: number,
+  beatDensity: BeatDensity = "1x"
 ): {
   musicStartOffset: number;
   dropTime: number;
@@ -454,13 +501,14 @@ export function sliceDualWindow(
     dropTime = Number((bestBeat ?? targetRel).toFixed(3));
   }
 
-  const grid = buildBpmBeatGrid(
+  const grid = pickMusicKeyframes(
     rawWindowBeats,
     dropTime,
     clipDur,
-    analysis.bassFluxEnv,
+    analysis.onsetEnv ?? analysis.bassFluxEnv,
     analysis.envFrameDt ?? 0.02,
-    offset
+    offset,
+    beatDensity
   );
 
   return {
@@ -538,32 +586,43 @@ export function analyzeFullTrackForDualPhoto(
   }
 
   const bass = extractBassBandPCM(workMono, effSr);
+  const mid = extractMidTransientPCM(workMono, effSr);
   const frameLen = Math.max(96, Math.round(0.020 * effSr));
   const nFrames = Math.max(4, Math.floor(workMono.length / frameLen));
   const frameDt = frameLen / effSr;
 
   const fullEnv = new Float32Array(nFrames);
   const bassEnv = new Float32Array(nFrames);
+  const midEnv = new Float32Array(nFrames);
   const bassFlux = new Float32Array(nFrames);
+  const midFlux = new Float32Array(nFrames);
+  const onsetEnv = new Float32Array(nFrames);
 
   let maxBass = 1e-6;
+  let maxMid = 1e-6;
   let maxFull = 1e-6;
   let maxFlux = 1e-6;
+  let maxMidFlux = 1e-6;
 
   for (let f = 0; f < nFrames; f++) {
     const start = f * frameLen;
     let sqFull = 0;
     let sqBass = 0;
+    let sqMid = 0;
     for (let i = 0; i < frameLen; i++) {
       const v = Number.isFinite(workMono[start + i]) ? workMono[start + i] : 0;
       const b = bass[start + i];
+      const m = mid[start + i];
       sqFull += v * v;
       sqBass += b * b;
+      sqMid += m * m;
     }
     fullEnv[f] = Math.sqrt(sqFull / frameLen);
     bassEnv[f] = Math.sqrt(sqBass / frameLen);
+    midEnv[f] = Math.sqrt(sqMid / frameLen);
     if (fullEnv[f] > maxFull) maxFull = fullEnv[f];
     if (bassEnv[f] > maxBass) maxBass = bassEnv[f];
+    if (midEnv[f] > maxMid) maxMid = midEnv[f];
   }
 
   for (let f = 1; f < nFrames; f++) {
@@ -571,6 +630,15 @@ export function analyzeFullTrackForDualPhoto(
     const normalizedBass = bassEnv[f] / maxBass;
     bassFlux[f] = (delta / maxBass) * (0.4 + 0.6 * normalizedBass);
     if (bassFlux[f] > maxFlux) maxFlux = bassFlux[f];
+
+    const mDelta = Math.max(0, midEnv[f] - midEnv[f - 1]);
+    const normalizedMid = midEnv[f] / maxMid;
+    midFlux[f] = (mDelta / maxMid) * (0.45 + 0.55 * normalizedMid);
+    if (midFlux[f] > maxMidFlux) maxMidFlux = midFlux[f];
+  }
+
+  for (let f = 0; f < nFrames; f++) {
+    onsetEnv[f] = 0.65 * (bassFlux[f] / maxFlux) + 0.35 * (midFlux[f] / maxMidFlux);
   }
 
   // Full-track adaptive 40-150Hz kick onset picking
@@ -774,6 +842,7 @@ export function analyzeFullTrackForDualPhoto(
       allBeatTimes,
       dropCandidates,
       bassFluxEnv: bassFlux,
+      onsetEnv,
       envFrameDt: frameDt,
     },
     topCand.musicStartOffset,
@@ -793,7 +862,9 @@ export function analyzeFullTrackForDualPhoto(
     dropCandidates,
     activeCandidateIndex: 0,
     bassFluxEnv: bassFlux,
+    onsetEnv,
     envFrameDt: frameDt,
+    beatDensity: "1x",
   };
 }
 

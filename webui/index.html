@@ -297,6 +297,10 @@
                 <span id="dual-drop-val">6.0s</span>
               </div>
               <div class="dz-meta" id="dual-beat-info">Chưa nạp nhạc · Tự chấm nhịp khi nạp nhạc</div>
+              <div class="dual-kf-wrap">
+                <canvas id="dual-kf-canvas" width="520" height="54"></canvas>
+                <div class="dz-meta">Chạm thanh nhạc để thêm / xóa thủ công 1 keyframe</div>
+              </div>
               <div class="weight-row">
                 <span>Cường độ giật</span>
                 <select id="dual-pulse-strength" class="input-select" style="flex:1">
@@ -304,6 +308,19 @@
                   <option value="medium" selected>Vừa (~10 đv · Zoom 1.5% - Chuẩn mẫu)</option>
                   <option value="strong">Mạnh (~16 đv · Zoom 2.5%)</option>
                 </select>
+              </div>
+              <div class="weight-row">
+                <span>Mật độ nhịp</span>
+                <div id="dual-density-group" class="seg-btn-group density-group" style="flex:1">
+                  <button class="btn btn-ghost btn-xs" data-density="0.5x" type="button">Thưa (0.5x)</button>
+                  <button class="btn btn-ghost btn-xs active" data-density="1x" type="button">Chuẩn (1x)</button>
+                  <button class="btn btn-ghost btn-xs" data-density="2x" type="button">Dày (2x)</button>
+                </div>
+              </div>
+              <div class="weight-row">
+                <span>Chớp đen</span>
+                <input type="range" id="dual-flash-pct" min="0" max="35" step="1" value="15" />
+                <span id="dual-flash-pct-val">15%</span>
               </div>
               <div class="weight-row">
                 <span>Âm lượng Nhạc</span>

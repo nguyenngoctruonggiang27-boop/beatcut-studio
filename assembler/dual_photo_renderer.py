@@ -125,21 +125,167 @@ def analyze_beats_and_drop_audio(audio_path: str | Path, max_duration_sec: float
     return beat_times, drop_time
 
 
-def _in_out_cubic(x: float) -> float:
-    u = max(0.0, min(1.0, float(x)))
-    return 4.0 * u * u * u if u < 0.5 else 1.0 - ((-2.0 * u + 2.0) ** 3) * 0.5
+def _cubic_bezier_snap(x: float) -> float:
+    """CapCut snappy Cubic Bezier (0.16, 1.0, 0.3, 1.0)."""
+    target = max(0.0, min(1.0, float(x)))
+    if target <= 0.0:
+        return 0.0
+    if target >= 1.0:
+        return 1.0
+    p1x, p2x = 0.16, 0.30
+    u = target
+    for _ in range(5):
+        inv = 1.0 - u
+        bx = 3.0 * inv * inv * u * p1x + 3.0 * inv * u * u * p2x + u * u * u
+        dbx = 3.0 * inv * inv * p1x + 6.0 * inv * u * (p2x - p1x) + 3.0 * u * u * (1.0 - p2x)
+        if abs(dbx) < 1e-5:
+            break
+        u = max(0.0, min(1.0, u - (bx - target) / dbx))
+    inv = 1.0 - u
+    return max(0.0, min(1.0, 1.0 - inv * inv * inv))
 
 
 _PHOTO1_PLUS_PATTERN: tuple[tuple[float, float], ...] = (
     (0.0, 0.0),
-    (-0.042, 0.0),
+    (-0.035, 0.0),
     (0.0, 0.0),
-    (0.042, 0.0),
+    (0.035, 0.0),
     (0.0, 0.0),
-    (0.0, 0.036),
+    (0.0, 0.030),
     (0.0, 0.0),
-    (0.0, -0.036),
+    (0.0, -0.030),
 )
+
+
+def pick_music_keyframes(
+    raw_beats: list[float],
+    drop_time: float,
+    clip_duration_sec: float,
+    onset_env: np.ndarray | None = None,
+    frame_dt: float = 0.02,
+    window_offset_sec: float = 0.0,
+    beat_density: str = "1x",
+) -> dict[str, Any]:
+    """Python parity of beatChoreographer.ts pickMusicKeyframes (anti-half-tempo 0.36-0.56s + equal Photo 1/2 density)."""
+    dur = max(1.0, float(clip_duration_sec))
+    cut_t = round(max(0.4, min(dur - 0.3, float(drop_time))), 3)
+    sorted_raw = sorted(float(b) for b in raw_beats)
+
+    base_period = 0.46
+    if onset_env is not None and len(onset_env) > 40 and frame_dt > 0.005:
+        s0 = max(0, int(window_offset_sec / frame_dt))
+        s1 = min(len(onset_env), int(math.ceil((window_offset_sec + dur) / frame_dt)))
+        use_s0, use_s1 = (s0, s1) if (s1 - s0 >= int(round(2.5 / frame_dt))) else (0, len(onset_env))
+        seg = onset_env[use_s0:use_s1]
+        min_lag = max(4, int(round(60.0 / 175.0 / frame_dt)))
+        max_lag = min(len(seg) - 4, int(round(60.0 / 65.0 / frame_dt)))
+        best_sc = -1e9
+        for lag in range(min_lag, max_lag + 1):
+            base_c = float(np.mean(seg[:-lag] * seg[lag:]))
+            cand_p = lag * frame_dt
+            cand_bpm = 60.0 / cand_p
+            prior = 0.80 + 0.20 * math.exp(-0.5 * ((cand_bpm - 128.0) / 36.0) ** 2)
+            sc = base_c * prior
+            if sc > best_sc:
+                best_sc = sc
+                base_period = cand_p
+    elif len(sorted_raw) >= 2:
+        ivs = [sorted_raw[i] - sorted_raw[i - 1] for i in range(1, len(sorted_raw)) if 0.22 <= sorted_raw[i] - sorted_raw[i - 1] <= 1.25]
+        if ivs:
+            best_p, best_v = ivs[0], -1
+            for p in ivs:
+                votes = sum(1 for q in ivs if abs(p - q) <= 0.04)
+                if votes > best_v:
+                    best_v, best_p = votes, p
+            base_period = best_p
+
+    while base_period > 0.62:
+        base_period *= 0.5
+    while base_period < 0.36:
+        base_period *= 2.0
+    base_period = max(0.36, min(0.56, base_period))
+    bpm = int(round(60.0 / base_period))
+
+    step = (
+        max(0.20, base_period * 0.5)
+        if beat_density == "2x"
+        else (min(1.10, base_period * 2.0) if beat_density == "0.5x" else base_period)
+    )
+    min_gap = 0.17 if beat_density == "2x" else (0.60 if beat_density == "0.5x" else 0.30)
+    max_gap = 0.34 if beat_density == "2x" else (1.15 if beat_density == "0.5x" else 0.60)
+    snap_win = min(0.11, step * 0.26)
+
+    peaks: list[tuple[float, float]] = []
+    if onset_env is not None and len(onset_env) > 10 and frame_dt > 0.005:
+        w0 = max(1, int(window_offset_sec / frame_dt))
+        w1 = min(len(onset_env) - 2, int(math.ceil((window_offset_sec + dur) / frame_dt)))
+        wh = max(6, int(round(0.38 / frame_dt)))
+        cut_gi = int(round((window_offset_sec + cut_t) / frame_dt))
+        p1_max = float(np.max(onset_env[w0:cut_gi])) if cut_gi > w0 else 1e-5
+        p2_max = float(np.max(onset_env[cut_gi:w1 + 1])) if w1 >= cut_gi else 1e-5
+        p1_max, p2_max = max(p1_max, 1e-5), max(p2_max, 1e-5)
+        min_sep = 0.16 if beat_density == "2x" else 0.24
+        for f in range(w0, w1 + 1):
+            if onset_env[f] < onset_env[f - 1] or onset_env[f] <= onset_env[f + 1]:
+                continue
+            t_rel = round(f * frame_dt - window_offset_sec, 3)
+            if t_rel < 0.12 or t_rel > dur - 0.10:
+                continue
+            l_mean = float(np.mean(onset_env[max(w0, f - wh) : min(w1, f + wh) + 1]))
+            thresh = max(0.03 * p1_max, l_mean * 1.10) if t_rel < cut_t else max(0.06 * p2_max, l_mean * 1.22)
+            if onset_env[f] <= thresh:
+                continue
+            if not peaks or t_rel - peaks[-1][0] >= min_sep:
+                peaks.append((t_rel, float(onset_env[f])))
+            elif onset_env[f] > peaks[-1][1]:
+                peaks[-1] = (t_rel, float(onset_env[f]))
+
+    for rb in sorted_raw:
+        if 0.12 <= rb <= dur - 0.10 and not any(abs(pt[0] - rb) <= 0.065 for pt in peaks):
+            peaks.append((rb, 0.5))
+    peaks.sort(key=lambda x: x[0])
+
+    def _pick_snap(target_s: float, lo_b: float, hi_b: float) -> float:
+        best_t, best_sc = target_s, -1.0
+        for pt, st in peaks:
+            if lo_b <= pt <= hi_b:
+                d = abs(pt - target_s)
+                if d <= snap_win:
+                    sc = st * (1.0 - 0.5 * (d / max(0.01, snap_win)))
+                    if sc > best_sc:
+                        best_sc, best_t = sc, pt
+        return round(max(lo_b, min(hi_b, best_t)), 3)
+
+    p2_beats = [cut_t]
+    prev = cut_t
+    while prev + step <= dur - 0.10:
+        lo_b = prev + min_gap
+        hi_b = min(dur - 0.10, prev + max_gap)
+        if lo_b > hi_b:
+            break
+        chosen = _pick_snap(prev + step, lo_b, hi_b)
+        p2_beats.append(chosen)
+        prev = chosen
+
+    p1_rev: list[float] = []
+    nxt = cut_t
+    while nxt - step >= max(0.18, min_gap * 0.8):
+        lo_b = max(0.16, nxt - max_gap)
+        hi_b = nxt - min_gap
+        if hi_b < lo_b:
+            break
+        chosen = _pick_snap(nxt - step, lo_b, hi_b)
+        p1_rev.append(chosen)
+        nxt = chosen
+    p1_keys = [0.0, *reversed(p1_rev), cut_t]
+    beats = [*[t for t in p1_keys if 0.33 < t < cut_t - 0.05], *p2_beats]
+    return {
+        "bpm": bpm,
+        "beatPeriodSec": round(step, 4),
+        "photo1KeyTimes": p1_keys,
+        "photo2BeatTimes": p2_beats,
+        "beatTimes": beats,
+    }
 
 
 def build_bpm_beat_grid(
@@ -149,106 +295,11 @@ def build_bpm_beat_grid(
     bass_flux_env: np.ndarray | None = None,
     frame_dt: float = 0.02,
     window_offset_sec: float = 0.0,
+    beat_density: str = "1x",
 ) -> dict[str, Any]:
-    """Python parity of beatChoreographer.ts buildBpmBeatGrid (85-155 BPM anchored to dropTime)."""
-    dur = max(1.0, float(clip_duration_sec))
-    cut_t = round(max(0.4, min(dur - 0.3, float(drop_time))), 3)
-    sorted_raw = sorted(float(b) for b in raw_beats)
-
-    bpm = 124
-    if bass_flux_env is not None and len(bass_flux_env) > 40 and frame_dt > 0.005:
-        s0 = max(0, int(window_offset_sec / frame_dt))
-        s1 = min(len(bass_flux_env), int(math.ceil((window_offset_sec + dur) / frame_dt)))
-        use_s0, use_s1 = (s0, s1) if (s1 - s0 >= int(round(2.5 / frame_dt))) else (0, len(bass_flux_env))
-        seg = bass_flux_env[use_s0:use_s1]
-        min_lag = max(4, int(round(60.0 / 155.0 / frame_dt)))
-        max_lag = min(len(seg) - 4, int(round(60.0 / 85.0 / frame_dt)))
-        best_sc = -1e9
-        for lag in range(min_lag, max_lag + 1):
-            base_c = float(np.mean(seg[:-lag] * seg[lag:]))
-            lag2 = lag * 2
-            harm_c = float(np.mean(seg[:-lag2] * seg[lag2:])) if lag2 < len(seg) - 2 else 0.0
-            cand_bpm = 60.0 / (lag * frame_dt)
-            prior = 0.72 + 0.28 * math.exp(-0.5 * ((cand_bpm - 124.0) / 28.0) ** 2)
-            sc = (base_c + 0.45 * harm_c) * prior
-            if sc > best_sc:
-                best_sc = sc
-                bpm = int(round(cand_bpm))
-    elif len(sorted_raw) >= 2:
-        min_p, max_p = 60.0 / 155.0, 60.0 / 85.0
-        cands: list[float] = []
-        for i in range(1, len(sorted_raw)):
-            d = sorted_raw[i] - sorted_raw[i - 1]
-            if d <= 0.12:
-                continue
-            while d < min_p:
-                d *= 2.0
-            while d > max_p:
-                d *= 0.5
-            if min_p <= d <= max_p:
-                cands.append(d)
-        if cands:
-            best_p, best_v = cands[0], -1.0
-            for p in cands:
-                votes = sum(1.0 for q in cands if abs(p - q) <= 0.035)
-                bc = 60.0 / p
-                wv = votes * (0.8 + 0.2 * math.exp(-0.5 * ((bc - 124.0) / 28.0) ** 2))
-                if wv > best_v:
-                    best_v, best_p = wv, p
-            bpm = int(round(60.0 / best_p))
-
-    bpm = max(85, min(155, bpm))
-    p2_step = max(0.41, min(0.66, 60.0 / bpm))
-    p2_beats = [cut_t]
-
-    def _find_peak(target_s: float) -> float:
-        best_t, best_d = target_s, 0.061
-        for b in sorted_raw:
-            d = abs(b - target_s)
-            if d <= best_d:
-                best_d, best_t = d, b
-        if best_d <= 0.06:
-            return best_t
-        if bass_flux_env is not None and len(bass_flux_env) > 8 and frame_dt > 0.005:
-            gt = window_offset_sec + target_s
-            f0 = max(0, int((gt - 0.06) / frame_dt))
-            f1 = min(len(bass_flux_env) - 1, int(math.ceil((gt + 0.06) / frame_dt)))
-            if f1 >= f0:
-                sub = bass_flux_env[f0 : f1 + 1]
-                bi = int(np.argmax(sub))
-                if float(sub[bi]) > 0.02:
-                    return round((f0 + bi) * frame_dt - window_offset_sec, 3)
-        return target_s
-
-    gt = cut_t + p2_step
-    while gt <= dur - 0.14:
-        snapped = _find_peak(gt)
-        prev = p2_beats[-1]
-        chosen = snapped if prev + 0.36 <= snapped <= prev + 0.78 else gt
-        if chosen <= dur - 0.10:
-            p2_beats.append(round(chosen, 3))
-        gt += p2_step
-    if dur - p2_beats[-1] > 0.78 and p2_beats[-1] + p2_step <= dur - 0.10:
-        p2_beats.append(round(p2_beats[-1] + p2_step, 3))
-
-    p1_step = min(0.75, max(0.55, p2_step * 1.5)) if p2_step < 0.52 else min(0.75, max(0.55, p2_step))
-    p1_rev: list[float] = []
-    cur = cut_t - p1_step
-    while cur >= 0.42:
-        snapped = _find_peak(cur)
-        nxt = p1_rev[-1] if p1_rev else cut_t
-        val = snapped if 0.50 <= nxt - snapped <= 0.78 else cur
-        p1_rev.append(round(val, 3))
-        cur -= p1_step
-    p1_keys = [0.0, *reversed(p1_rev), cut_t]
-    beats = [*[t for t in p1_keys if 0.33 < t < cut_t - 0.05], *p2_beats]
-    return {
-        "bpm": bpm,
-        "beatPeriodSec": round(p2_step, 4),
-        "photo1KeyTimes": p1_keys,
-        "photo2BeatTimes": p2_beats,
-        "beatTimes": beats,
-    }
+    return pick_music_keyframes(
+        raw_beats, drop_time, clip_duration_sec, bass_flux_env, frame_dt, window_offset_sec, beat_density
+    )
 
 
 def build_dual_photo_timeline(
@@ -259,13 +310,15 @@ def build_dual_photo_timeline(
     photo2_beat_times: list[float] | None = None,
     bpm: float | None = None,
     pulse_strength: PulseStrength = "medium",
+    flash_intensity: float = 1.0,
 ) -> dict[str, Any]:
     dur = max(1.0, float(duration_sec))
     cut_t = round(max(0.4, min(dur - 0.3, float(drop_time))), 3)
-    eff_bpm = float(bpm) if (bpm and 85 <= bpm <= 155) else 124.0
+    eff_bpm = float(bpm) if (bpm and 65 <= bpm <= 175) else 130.0
+    flash_val = max(0.0, min(2.5, float(flash_intensity)))
     fallback = None
     if not photo1_key_times or len(photo1_key_times) < 2 or not photo2_beat_times:
-        fallback = build_bpm_beat_grid(beat_times, cut_t, dur)
+        fallback = pick_music_keyframes(beat_times, cut_t, dur)
 
     p1_raw = photo1_key_times if (photo1_key_times and len(photo1_key_times) >= 2) else fallback["photo1KeyTimes"]
     p2_raw = photo2_beat_times if (photo2_beat_times and len(photo2_beat_times) >= 1) else fallback["photo2BeatTimes"]
@@ -297,6 +350,7 @@ def build_dual_photo_timeline(
         "dropTime": cut_t,
         "bpm": eff_bpm,
         "pulseStrength": pulse_strength,
+        "flashIntensity": flash_val,
         "photo1Keyframes": p1_kfs,
         "photo1FlashTimes": p1_flashes,
         "photo2BeatTimes": p2_times,
@@ -308,6 +362,7 @@ def evaluate_dual_photo_frame(timeline: dict[str, Any], t_sec: float) -> dict[st
     dur = max(1.0, float(timeline["durationSec"]))
     t = max(0.0, min(dur, float(t_sec)))
     cut_t = float(timeline["dropTime"])
+    flash_scale = float(timeline.get("flashIntensity", 1.0))
 
     if t < cut_t:
         fade_alpha = _out_cubic(t / 0.33) if t < 0.33 else 1.0
@@ -321,20 +376,21 @@ def evaluate_dual_photo_frame(timeline: dict[str, Any], t_sec: float) -> dict[st
                     break
             a, b = kfs[seg_i], kfs[seg_i + 1]
             span = max(1e-4, b["timeSec"] - a["timeSec"])
-            u = _in_out_cubic((t - a["timeSec"]) / span)
+            u = _cubic_bezier_snap((t - a["timeSec"]) / span)
             offset_x = a["offsetX"] + (b["offsetX"] - a["offsetX"]) * u
             offset_y = a["offsetY"] + (b["offsetY"] - a["offsetY"]) * u
 
         black_flash = 0.0
-        for ft in reversed(timeline["photo1FlashTimes"]):
-            if ft <= t:
-                dt = t - ft
-                peak = 0.36
-                if dt <= 0.03:
-                    black_flash = peak * (0.85 + 0.15 * (dt / 0.03))
-                elif dt <= 0.23:
-                    black_flash = peak * (1.0 - _out_cubic((dt - 0.03) / 0.20))
-                break
+        p1_peak = min(0.42, 0.12 * flash_scale)
+        if p1_peak > 0.001:
+            for ft in reversed(timeline["photo1FlashTimes"]):
+                if ft <= t:
+                    dt = t - ft
+                    if dt <= 0.017:
+                        black_flash = p1_peak
+                    elif dt <= 0.117:
+                        black_flash = p1_peak * (1.0 - _out_cubic((dt - 0.017) / 0.10))
+                    break
 
         return {
             "activePhoto": 1.0,
@@ -350,18 +406,15 @@ def evaluate_dual_photo_frame(timeline: dict[str, Any], t_sec: float) -> dict[st
     rem = dur - t
     fade_alpha = _out_cubic(rem / 0.40) if rem < 0.40 else 1.0
     strength = timeline["pulseStrength"]
-    lift_amp = 0.009 if strength == "light" else (0.018 if strength == "strong" else 0.013)
-    zoom_boost = 0.016 if strength == "light" else (0.034 if strength == "strong" else 0.024)
-    flash_peak = 0.38 if strength == "light" else (0.50 if strength == "strong" else 0.44)
+    lift_amp = 0.0065 if strength == "light" else (0.0135 if strength == "strong" else 0.0090)
+    zoom_boost = 0.008 if strength == "light" else (0.020 if strength == "strong" else 0.012)
+    base_beat_peak = 0.14 if strength == "light" else (0.18 if strength == "strong" else 0.16)
 
     dt_cut = t - cut_t
+    cut_peak = min(0.26, 0.24 * flash_scale) if flash_scale <= 1.0 else min(0.45, 0.24 * flash_scale)
     cut_flash = 0.0
-    if 0.0 <= dt_cut <= 0.245:
-        cut_flash = (
-            0.60
-            if dt_cut <= 0.025
-            else 0.60 * (1.0 - _out_cubic((dt_cut - 0.025) / 0.22))
-        )
+    if cut_peak > 0.001 and 0.0 <= dt_cut <= 0.157:
+        cut_flash = cut_peak if dt_cut <= 0.017 else cut_peak * (1.0 - _out_cubic((dt_cut - 0.017) / 0.14))
 
     beats = timeline["photo2BeatTimes"]
     bi = 0
@@ -371,29 +424,32 @@ def evaluate_dual_photo_frame(timeline: dict[str, Any], t_sec: float) -> dict[st
             break
     b_time = beats[bi] if beats else cut_t
     dt = max(0.0, t - b_time)
-    next_gap = max(0.24, beats[bi + 1] - b_time) if bi + 1 < len(beats) else 0.48
-    return_dur = max(0.18, next_gap - 0.035)
+    next_gap = max(0.22, beats[bi + 1] - b_time) if bi + 1 < len(beats) else 0.45
+    attack_dur = 0.025
+    return_dur = min(0.195, max(0.10, next_gap * 0.56 - attack_dur))
 
     env_y = 0.0
-    if dt <= 0.035:
-        env_y = 0.45 + 0.55 * _out_cubic(dt / 0.035)
-    elif dt <= 0.035 + return_dur:
-        env_y = 1.0 - _out_cubic((dt - 0.035) / return_dur)
+    if dt <= attack_dur:
+        env_y = 0.55 + 0.45 * _out_cubic(dt / attack_dur)
+    elif dt <= attack_dur + return_dur:
+        env_y = 1.0 - _out_cubic((dt - attack_dur) / return_dur)
 
     offset_y = lift_amp * env_y
     scale = 1.100 + zoom_boost * env_y
 
+    beat_peak = min(0.42, base_beat_peak * flash_scale)
     beat_flash = 0.0
-    if dt <= 0.025:
-        beat_flash = flash_peak * (0.82 + 0.18 * (dt / 0.025))
-    elif dt <= 0.245:
-        beat_flash = flash_peak * (1.0 - _out_cubic((dt - 0.025) / 0.22))
+    if beat_peak > 0.001:
+        if dt <= 0.017:
+            beat_flash = beat_peak
+        elif dt <= 0.127:
+            beat_flash = beat_peak * (1.0 - _out_cubic((dt - 0.017) / 0.11))
 
     motion_blur_y = 0.0
-    if dt <= 0.025:
-        motion_blur_y = 0.0025 * (dt / 0.025)
-    elif dt <= 0.10:
-        motion_blur_y = 0.0025 * (1.0 - _out_cubic((dt - 0.025) / 0.075))
+    if dt <= 0.020:
+        motion_blur_y = 0.0020 * (dt / 0.020)
+    elif dt <= 0.085:
+        motion_blur_y = 0.0020 * (1.0 - _out_cubic((dt - 0.020) / 0.065))
 
     return {
         "activePhoto": 2.0,
@@ -608,6 +664,7 @@ def render_dual_photo_mp4(
     bpm: float | None = None,
     drop_time: float = 6.0,
     pulse_strength: PulseStrength = "medium",
+    flash_intensity: float = 1.0,
     quality: DualQuality = "720p30",
     color_filter: ColorFilterId = "film_vintage_sharp",
     color_intensity: float = 0.85,
@@ -641,6 +698,7 @@ def render_dual_photo_mp4(
         photo2_beat_times=photo2_beat_times,
         bpm=bpm,
         pulse_strength=pulse_strength,
+        flash_intensity=flash_intensity,
     )
 
     if progress_cb:

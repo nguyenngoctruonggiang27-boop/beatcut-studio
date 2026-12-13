@@ -469,6 +469,7 @@ export async function exportDualPhotoVideo(opts: DualPhotoExportOptions): Promis
     photo2BeatTimes: opts.photo2BeatTimes,
     bpm: opts.bpm,
     pulseStrength: opts.pulseStrength ?? "medium",
+    flashIntensity: opts.flashIntensity ?? 1.0,
   });
 
   let encError: Error | null = null;

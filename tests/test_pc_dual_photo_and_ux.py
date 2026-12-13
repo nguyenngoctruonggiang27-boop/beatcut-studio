@@ -18,6 +18,7 @@ from assembler.dual_photo_renderer import (
     build_bpm_beat_grid,
     build_dual_photo_timeline,
     evaluate_dual_photo_frame,
+    pick_music_keyframes,
     render_dual_photo_mp4,
 )
 from assembler.linear_renderer import build_instant_ffmpeg_command
@@ -41,34 +42,41 @@ def _make_wav(path: Path, dur: float = 2.0, sr: int = 44100) -> None:
 
 
 def test_blur_pulse_state_and_film_vintage_sharp_filter():
-    grid = build_bpm_beat_grid([1.0, 2.0, 5.0, 5.47, 5.94, 6.41], 5.0, 10.0)
-    assert 85 <= grid["bpm"] <= 155
+    grid = pick_music_keyframes([1.0, 2.0, 5.0, 5.47, 5.94, 6.41], 5.0, 10.0)
+    assert 105 <= grid["bpm"] <= 168
     assert grid["photo2BeatTimes"][0] == 5.0
 
-    p1_keys = [0.0, 0.7, 1.4, 2.1, 2.8, 3.5, 4.2, 4.9, 5.6]
-    p2_beats = [5.6, 6.1, 6.6, 7.1, 7.6, 8.1]
-    tl_light = build_dual_photo_timeline(10.0, 5.6, [], p1_keys, p2_beats, 128, "light")
-    tl_med = build_dual_photo_timeline(10.0, 5.6, [], p1_keys, p2_beats, 128, "medium")
-    tl_strong = build_dual_photo_timeline(10.0, 5.6, [], p1_keys, p2_beats, 128, "strong")
+    # Anti-half-tempo: 0.80s spacing folds to 0.36-0.56s cleanly
+    slow_grid = pick_music_keyframes([0.4 + i * 0.80 for i in range(14)], 4.8, 12.0)
+    all_kf = sorted({*slow_grid["photo1KeyTimes"], *slow_grid["photo2BeatTimes"]})
+    avg_gap = (all_kf[-1] - all_kf[0]) / max(1, len(all_kf) - 1)
+    assert 0.35 <= avg_gap <= 0.58
+
+    p1_keys = [0.0, 0.45, 0.90, 1.35, 1.80, 2.25, 2.70, 3.15, 3.60]
+    p2_beats = [3.60, 4.05, 4.50, 4.95, 5.40, 5.85]
+    tl_light = build_dual_photo_timeline(10.0, 3.60, [], p1_keys, p2_beats, 130, "light")
+    tl_med = build_dual_photo_timeline(10.0, 3.60, [], p1_keys, p2_beats, 130, "medium")
+    tl_strong = build_dual_photo_timeline(10.0, 3.60, [], p1_keys, p2_beats, 130, "strong")
 
     st0 = evaluate_dual_photo_frame(tl_med, 0.0)
     assert st0["activePhoto"] == 1.0 and st0["fadeAlpha"] == 0.0
     assert evaluate_dual_photo_frame(tl_med, 0.33)["fadeAlpha"] == 1.0
-    assert abs(evaluate_dual_photo_frame(tl_med, 0.7)["offsetX"] - (-0.042)) < 1e-4
-    assert evaluate_dual_photo_frame(tl_med, 0.73)["blackFlashAlpha"] >= 0.32
-    assert abs(evaluate_dual_photo_frame(tl_med, 2.1)["offsetX"] - 0.042) < 1e-4
-    assert abs(evaluate_dual_photo_frame(tl_med, 3.5)["offsetY"] - 0.036) < 1e-4
+    assert abs(evaluate_dual_photo_frame(tl_med, 0.45)["offsetX"] - (-0.035)) < 1e-4
+    assert 0.10 <= evaluate_dual_photo_frame(tl_med, 0.45)["blackFlashAlpha"] <= 0.13
+    assert abs(evaluate_dual_photo_frame(tl_med, 1.35)["offsetX"] - 0.035) < 1e-4
+    assert abs(evaluate_dual_photo_frame(tl_med, 2.25)["offsetY"] - 0.030) < 1e-4
 
-    st_cut = evaluate_dual_photo_frame(tl_med, 5.6)
-    assert st_cut["activePhoto"] == 2.0 and st_cut["blackFlashAlpha"] >= 0.55
+    st_cut = evaluate_dual_photo_frame(tl_med, 3.60)
+    assert st_cut["activePhoto"] == 2.0 and 0.22 <= st_cut["blackFlashAlpha"] <= 0.26
 
-    bl = evaluate_dual_photo_frame(tl_light, 6.625)
-    bm = evaluate_dual_photo_frame(tl_med, 6.625)
-    bs = evaluate_dual_photo_frame(tl_strong, 6.625)
+    bl = evaluate_dual_photo_frame(tl_light, 4.52)
+    bm = evaluate_dual_photo_frame(tl_med, 4.52)
+    bs = evaluate_dual_photo_frame(tl_strong, 4.52)
     assert bm["offsetX"] == 0.0
     assert bl["offsetY"] < bm["offsetY"] < bs["offsetY"]
-    assert 1.10 < bm["scale"] <= 1.125
-    assert bm["blackFlashAlpha"] >= 0.40
+    assert 1.10 < bm["scale"] <= 1.113
+    assert 0.14 <= bm["blackFlashAlpha"] <= 0.18
+    assert evaluate_dual_photo_frame(tl_med, 4.74)["offsetY"] < 0.0005
 
     st_out = evaluate_dual_photo_frame(tl_med, 9.95)
     assert st_out["fadeAlpha"] < 0.45

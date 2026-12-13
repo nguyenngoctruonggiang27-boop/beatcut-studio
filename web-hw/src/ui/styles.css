@@ -707,6 +707,28 @@ html, body {
   cursor: pointer;
 }
 
+.dual-kf-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+#dual-kf-canvas {
+  width: 100%;
+  height: 54px;
+  border-radius: 7px;
+  border: 1px solid var(--border);
+  background: #0a0c10;
+  cursor: crosshair;
+  touch-action: manipulation;
+}
+
+.density-group {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 6px;
+}
+
 .toast-box {
   position: fixed;
   right: 12px;

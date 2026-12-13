@@ -12,11 +12,11 @@ import { buildAacAudioSpecificConfig, stripAdtsHeaderIfPresent } from "../engine
 import {
   analyzeBeatsAndDrop,
   analyzeFullTrackForDualPhoto,
-  buildBpmBeatGrid,
   buildTimelineSegments,
   computeCutTimestamps,
   formatMinSec,
   nudgeSegmentEdge,
+  pickMusicKeyframes,
   sliceDualWindow,
   splitKeepAndBad,
   toggleSegmentKeep,
@@ -303,39 +303,49 @@ describe("BeatCut Hardware Edition Core Engine", () => {
     expect(res.dropTime).toBeGreaterThanOrEqual(12 * 0.25);
     expect(res.dropTime).toBeLessThanOrEqual(12 * 0.70 + 0.15);
 
-    // BPM Beat Grid anchored to dropTime + CapCut Keyframe Timeline Engine
-    const grid128 = buildBpmBeatGrid(res.beatTimes, 6.0, 12);
-    expect(grid128.bpm).toBeGreaterThanOrEqual(85);
-    expect(grid128.bpm).toBeLessThanOrEqual(155);
+    // Tight keyframe picker: NO 1.5x-2x grouping in Photo 1 + anti-half-tempo check
+    const grid128 = pickMusicKeyframes(res.beatTimes, 6.0, 12);
+    expect(grid128.bpm).toBeGreaterThanOrEqual(105);
+    expect(grid128.bpm).toBeLessThanOrEqual(168);
     expect(grid128.photo2BeatTimes[0]).toBe(6.0);
     for (let i = 1; i < grid128.photo2BeatTimes.length; i++) {
       const gap = grid128.photo2BeatTimes[i] - grid128.photo2BeatTimes[i - 1];
-      expect(gap).toBeLessThanOrEqual(0.8);
-      expect(gap).toBeGreaterThanOrEqual(0.36);
+      expect(gap).toBeLessThanOrEqual(0.60);
+      expect(gap).toBeGreaterThanOrEqual(0.30);
     }
-    const p2Rate = grid128.photo2BeatTimes.length / (12.0 - 6.0);
-    expect(p2Rate).toBeGreaterThanOrEqual(1.4);
-    expect(p2Rate).toBeLessThanOrEqual(2.5);
     for (let i = 1; i < grid128.photo1KeyTimes.length - 1; i++) {
       const step = grid128.photo1KeyTimes[i + 1] - grid128.photo1KeyTimes[i];
-      expect(step).toBeGreaterThanOrEqual(0.5);
-      expect(step).toBeLessThanOrEqual(0.78);
+      expect(step).toBeGreaterThanOrEqual(0.30);
+      expect(step).toBeLessThanOrEqual(0.60);
     }
 
-    // Explicit Plus (+) keyframe positions & Black Flash checks
-    const p1Manual = [0, 0.7, 1.4, 2.1, 2.8, 3.5, 4.2, 4.9, 5.6];
-    const p2Manual = [5.6, 6.1, 6.6, 7.1, 7.6, 8.1];
+    // Anti-half-tempo test: 75 BPM / 0.80s raw pulses must be halved into 0.36s-0.56s (avg 0.35s-0.58s)
+    const slowBeats = Array.from({ length: 18 }, (_, i) => Number((0.4 + i * 0.80).toFixed(3)));
+    const slowGrid = pickMusicKeyframes(slowBeats, 5.2, 15.0, undefined, 0.02, 0, "1x");
+    const allKf = Array.from(new Set([...slowGrid.photo1KeyTimes, ...slowGrid.photo2BeatTimes])).sort((a, b) => a - b);
+    const avgKfGap = (allKf[allKf.length - 1] - allKf[0]) / Math.max(1, allKf.length - 1);
+    expect(avgKfGap).toBeGreaterThanOrEqual(0.35);
+    expect(avgKfGap).toBeLessThanOrEqual(0.58);
+    const denseGrid = pickMusicKeyframes(slowBeats, 5.2, 15.0, undefined, 0.02, 0, "2x");
+    const sparseGrid = pickMusicKeyframes(slowBeats, 5.2, 15.0, undefined, 0.02, 0, "0.5x");
+    expect(denseGrid.beatTimes.length).toBeGreaterThan(slowGrid.beatTimes.length);
+    expect(sparseGrid.beatTimes.length).toBeLessThan(slowGrid.beatTimes.length);
+
+    // Explicit Plus (+) keyframe positions & subtle 10-18% CapCut Black Flash
+    const p1Manual = [0, 0.45, 0.90, 1.35, 1.80, 2.25, 2.70, 3.15, 3.60];
+    const p2Manual = [3.60, 4.05, 4.50, 4.95, 5.40, 5.85];
     const tlMed = buildDualPhotoTimeline({
       durationSec: 12,
-      dropTime: 5.6,
+      dropTime: 3.60,
       beatTimes: [],
       photo1KeyTimes: p1Manual,
       photo2BeatTimes: p2Manual,
       pulseStrength: "medium",
+      flashIntensity: 1.0,
     });
     const tlLight = buildDualPhotoTimeline({
       durationSec: 12,
-      dropTime: 5.6,
+      dropTime: 3.60,
       beatTimes: [],
       photo1KeyTimes: p1Manual,
       photo2BeatTimes: p2Manual,
@@ -343,11 +353,19 @@ describe("BeatCut Hardware Edition Core Engine", () => {
     });
     const tlStrong = buildDualPhotoTimeline({
       durationSec: 12,
-      dropTime: 5.6,
+      dropTime: 3.60,
       beatTimes: [],
       photo1KeyTimes: p1Manual,
       photo2BeatTimes: p2Manual,
       pulseStrength: "strong",
+    });
+    const tlNoFlash = buildDualPhotoTimeline({
+      durationSec: 12,
+      dropTime: 3.60,
+      beatTimes: [],
+      photo1KeyTimes: p1Manual,
+      photo2BeatTimes: p2Manual,
+      flashIntensity: 0.0,
     });
 
     const stIntro0 = evaluateDualPhotoFrame(tlMed, 0.0);
@@ -356,32 +374,41 @@ describe("BeatCut Hardware Edition Core Engine", () => {
     const stIntroDone = evaluateDualPhotoFrame(tlMed, 0.33);
     expect(stIntroDone.fadeAlpha).toBe(1);
 
-    // KF1 Left (-0.042, 0), KF3 Right (+0.042, 0), KF5 Up (0, +0.036), KF7 Down (0, -0.036)
-    expect(evaluateDualPhotoFrame(tlMed, 0.7).offsetX).toBeCloseTo(-0.042, 4);
-    expect(evaluateDualPhotoFrame(tlMed, 0.73).blackFlashAlpha).toBeGreaterThanOrEqual(0.32);
-    expect(evaluateDualPhotoFrame(tlMed, 1.4).offsetX).toBeCloseTo(0, 4);
-    expect(evaluateDualPhotoFrame(tlMed, 2.1).offsetX).toBeCloseTo(0.042, 4);
-    expect(evaluateDualPhotoFrame(tlMed, 3.5).offsetY).toBeCloseTo(0.036, 4);
-    expect(evaluateDualPhotoFrame(tlMed, 4.9).offsetY).toBeCloseTo(-0.036, 4);
+    // Snappy Plus (+): Left (-0.035), Right (+0.035), Up (+0.030), Down (-0.030); >85% move in first half
+    expect(evaluateDualPhotoFrame(tlMed, 0.45).offsetX).toBeCloseTo(-0.035, 4);
+    expect(Math.abs(evaluateDualPhotoFrame(tlMed, 0.225).offsetX)).toBeGreaterThan(0.035 * 0.85);
+    expect(evaluateDualPhotoFrame(tlMed, 0.45).blackFlashAlpha).toBeCloseTo(0.12, 2);
+    expect(evaluateDualPhotoFrame(tlMed, 0.56).blackFlashAlpha).toBeLessThan(0.02);
+    expect(evaluateDualPhotoFrame(tlMed, 0.90).offsetX).toBeCloseTo(0, 4);
+    expect(evaluateDualPhotoFrame(tlMed, 1.35).offsetX).toBeCloseTo(0.035, 4);
+    expect(evaluateDualPhotoFrame(tlMed, 2.25).offsetY).toBeCloseTo(0.030, 4);
+    expect(evaluateDualPhotoFrame(tlMed, 3.15).offsetY).toBeCloseTo(-0.030, 4);
 
-    // Drop cut Black Flash = 0.60 on cut and holds through 25ms
-    const stCut = evaluateDualPhotoFrame(tlMed, 5.6);
+    // Drop cut Black Flash = 0.24 (<= 0.28), clears by +0.15s
+    const stCut = evaluateDualPhotoFrame(tlMed, 3.60);
     expect(stCut.activePhoto).toBe(2);
-    expect(stCut.blackFlashAlpha).toBeCloseTo(0.6, 2);
-    expect(evaluateDualPhotoFrame(tlMed, 5.625).blackFlashAlpha).toBeCloseTo(0.6, 2);
+    expect(stCut.blackFlashAlpha).toBeCloseTo(0.24, 2);
+    expect(stCut.blackFlashAlpha).toBeLessThanOrEqual(0.28);
+    expect(evaluateDualPhotoFrame(tlMed, 3.75).blackFlashAlpha).toBeLessThan(0.02);
 
-    // Photo 2 beat kick: +offsetY UPWARD, offsetX == 0, zoom 1.100 -> 1.124, Black Flash 0.44
-    const stBeatL = evaluateDualPhotoFrame(tlLight, 6.625);
-    const stBeatM = evaluateDualPhotoFrame(tlMed, 6.625);
-    const stBeatS = evaluateDualPhotoFrame(tlStrong, 6.625);
+    // Photo 2 beat kick: +offsetY UPWARD (~0.009), offsetX == 0, zoom 1.100 -> 1.112, Black Flash 0.16
+    const stBeatL = evaluateDualPhotoFrame(tlLight, 4.52);
+    const stBeatM = evaluateDualPhotoFrame(tlMed, 4.52);
+    const stBeatS = evaluateDualPhotoFrame(tlStrong, 4.52);
     expect(stBeatM.offsetX).toBe(0);
-    expect(stBeatM.offsetY).toBeGreaterThan(0.01);
-    expect(stBeatM.scale).toBeGreaterThan(1.115);
-    expect(stBeatM.scale).toBeLessThanOrEqual(1.125);
-    expect(stBeatM.blackFlashAlpha).toBeCloseTo(0.44, 2);
+    expect(stBeatM.offsetY).toBeGreaterThan(0.008);
+    expect(stBeatM.scale).toBeGreaterThan(1.110);
+    expect(stBeatM.scale).toBeLessThanOrEqual(1.113);
+    expect(stBeatM.blackFlashAlpha).toBeGreaterThanOrEqual(0.14);
+    expect(stBeatM.blackFlashAlpha).toBeLessThanOrEqual(0.18);
     expect(stBeatM.motionBlurY).toBeLessThanOrEqual(0.0025);
     expect(stBeatL.offsetY).toBeLessThan(stBeatM.offsetY);
     expect(stBeatM.offsetY).toBeLessThan(stBeatS.offsetY);
+
+    // Strict < 0.25s settle back to 0 before next beat & 0% flash disables Black Flash
+    expect(evaluateDualPhotoFrame(tlMed, 4.74).offsetY).toBeLessThan(0.0005);
+    expect(evaluateDualPhotoFrame(tlMed, 4.74).blackFlashAlpha).toBe(0);
+    expect(evaluateDualPhotoFrame(tlNoFlash, 4.51).blackFlashAlpha).toBe(0);
 
     // Outro 0.40s smooth fade-out
     const stOutro = evaluateDualPhotoFrame(tlMed, 11.95);

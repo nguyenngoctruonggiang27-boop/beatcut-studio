@@ -40,6 +40,8 @@ export type PulseStrength = "light" | "medium" | "strong";
 
 export type DualMusicStartMode = "auto_drop" | "start_zero";
 
+export type BeatDensity = "0.5x" | "1x" | "2x";
+
 export interface DualDropCandidate {
   globalDropTime: number;
   musicStartOffset: number;
@@ -62,7 +64,9 @@ export interface FullTrackDualAnalysis {
   dropCandidates: DualDropCandidate[];
   activeCandidateIndex: number;
   bassFluxEnv?: Float32Array;
+  onsetEnv?: Float32Array;
   envFrameDt?: number;
+  beatDensity?: BeatDensity;
 }
 
 export interface BpmBeatGridResult {
@@ -88,6 +92,8 @@ export interface UserSettings {
   dualQuality: DualPhotoQuality;
   dualPulseStrength: PulseStrength;
   dualMusicStartMode: DualMusicStartMode;
+  dualBeatDensity: BeatDensity;
+  dualFlashPercent: number;
 }
 
 export interface FavoriteTrackMeta {
@@ -123,6 +129,7 @@ export interface DualPhotoTimeline {
   dropTime: number;
   bpm: number;
   pulseStrength: PulseStrength;
+  flashIntensity: number;
   photo1Keyframes: DualPhotoKeyframe[];
   photo1FlashTimes: number[];
   photo2BeatTimes: number[];
@@ -240,6 +247,7 @@ export interface DualPhotoExportOptions {
   bpm?: number;
   dropTime: number;
   pulseStrength?: PulseStrength;
+  flashIntensity?: number;
   quality: DualPhotoQuality;
   colorFilter: ColorFilterId;
   colorIntensity: number;

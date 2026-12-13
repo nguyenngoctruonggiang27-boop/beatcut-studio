@@ -1,5 +1,6 @@
 import type {
   AspectMode,
+  BeatDensity,
   ColorFilterId,
   DualPhotoDurationMode,
   DualPhotoQuality,
@@ -33,6 +34,8 @@ export const DEFAULT_USER_SETTINGS: UserSettings = {
   dualQuality: "1080p60",
   dualPulseStrength: "medium",
   dualMusicStartMode: "auto_drop",
+  dualBeatDensity: "1x",
+  dualFlashPercent: 15,
 };
 
 const VALID_FILTERS = new Set<ColorFilterId>([
@@ -51,6 +54,7 @@ const VALID_DUAL_DURS = new Set<DualPhotoDurationMode>(["15", "20", "full"]);
 const VALID_DUAL_QUALS = new Set<DualPhotoQuality>(["1080p60", "720p30"]);
 const VALID_PULSE_STRENGTHS = new Set<PulseStrength>(["light", "medium", "strong"]);
 const VALID_MUSIC_START_MODES = new Set<DualMusicStartMode>(["auto_drop", "start_zero"]);
+const VALID_BEAT_DENSITIES = new Set<BeatDensity>(["0.5x", "1x", "2x"]);
 
 function clampNum(v: unknown, min: number, max: number, fallback: number): number {
   const n = typeof v === "number" ? v : Number(v);
@@ -91,6 +95,10 @@ export function sanitizeUserSettings(raw: Partial<UserSettings> | null | undefin
     dualMusicStartMode: VALID_MUSIC_START_MODES.has(raw.dualMusicStartMode as DualMusicStartMode)
       ? (raw.dualMusicStartMode as DualMusicStartMode)
       : d.dualMusicStartMode,
+    dualBeatDensity: VALID_BEAT_DENSITIES.has(raw.dualBeatDensity as BeatDensity)
+      ? (raw.dualBeatDensity as BeatDensity)
+      : d.dualBeatDensity,
+    dualFlashPercent: Math.round(clampNum(raw.dualFlashPercent, 0, 35, d.dualFlashPercent)),
   };
 }
 
