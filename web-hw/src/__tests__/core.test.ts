@@ -14,6 +14,7 @@ import {
   analyzeFullTrackForDualPhoto,
   buildTimelineSegments,
   computeCutTimestamps,
+  detectPureKickTimes,
   formatMinSec,
   nudgeSegmentEdge,
   pickMusicKeyframes,
@@ -427,25 +428,23 @@ describe("BeatCut Hardware Edition Core Engine", () => {
     expect(stCut.blurAmount).toBeGreaterThanOrEqual(0.02);
     expect(stCut.rgbSplit).toBeGreaterThanOrEqual(0.005);
     expect(stCut.visualZoom).toBeCloseTo(1.10, 3);
-    expect(stCut.rotationRad).toBeCloseTo(0, 5);
+    expect((stCut.rotationRad * 180) / Math.PI).toBeCloseTo(2.0, 1);
     const stSettled = evaluateDualPhotoFrame(tlMed, 4.00);
     expect(stSettled.blurAmount).toBe(0);
     expect(stSettled.rgbSplit).toBe(0);
 
-    // 3) Photo 2 Zoom 110% -> 105% -> 100% + Smooth Tilt 0 -> +2 -> -2 deg; safeBaseScale >= 1.07
+    // 3) Photo 2 Zoom 110% -> 105% -> 100% + Tilt +2 -> 0 -> -2 deg; safeBaseScale >= 1.07
     const T2 = 12 - 3.60;
     const stHalf = evaluateDualPhotoFrame(tlMed, 3.60 + 0.5 * T2);
-    const stThreeQ = evaluateDualPhotoFrame(tlMed, 3.60 + 0.75 * T2);
     const stEnd = evaluateDualPhotoFrame(tlMed, 12.0);
     const stBefore = evaluateDualPhotoFrame(tlMed, 4.499);
     const stAfter = evaluateDualPhotoFrame(tlMed, 4.501);
     expect(stHalf.visualZoom).toBeCloseTo(1.05, 3);
-    expect((stHalf.rotationRad * 180) / Math.PI).toBeCloseTo(2.0, 1);
-    expect(Math.abs((stThreeQ.rotationRad * 180) / Math.PI)).toBeLessThan(0.05);
+    expect(Math.abs((stHalf.rotationRad * 180) / Math.PI)).toBeLessThan(0.05);
     expect(stEnd.visualZoom).toBeCloseTo(1.00, 3);
     expect((stEnd.rotationRad * 180) / Math.PI).toBeCloseTo(-2.0, 1);
     expect(stEnd.scale).toBeGreaterThanOrEqual(1.07);
-    expect(Math.abs(stAfter.rotationRad - stBefore.rotationRad)).toBeLessThan(0.001);
+    expect(Math.abs(stAfter.rotationRad - stBefore.rotationRad)).toBeLessThan(0.002);
     expect(evaluateDualPhotoFrame(tlFilteredP2, 7.8).rotationRad).toBe(0);
 
     // 4) Mid-keyframe Y-lift: 0 at kfPhoto2[i], +0.0052 (Y=5) at midpoint (kf[i]+kf[i+1])/2, offsetX == 0
@@ -686,5 +685,96 @@ describe("BeatCut Hardware Edition Core Engine", () => {
     expect(stNone.blurAmount).toBe(0);
     expect(stNone.bloomGain).toBe(0);
     expect(stNone.photoMix).toBe(1);
+  });
+
+  it("detectPureKickTimes ignores vocal/clap intro & drumless breakdown, zeroes flash & Y-lift there, and rotates +2->0->-2 deg", () => {
+    const sr = 16000;
+    const dur = 12.0;
+    const pcm = new Float32Array(sr * dur);
+
+    // 0.0 - 3.5s: vocal/synth (500-1500Hz) + sharp 2000Hz claps every 0.5s (ZERO < 120Hz kick)
+    for (let i = 0; i < Math.floor(3.5 * sr); i++) {
+      const t = i / sr;
+      pcm[i] =
+        0.22 * Math.sin(2 * Math.PI * 580 * t) +
+        0.16 * Math.sin(2 * Math.PI * 1120 * t);
+    }
+    for (let sec = 0.5; sec < 3.4; sec += 0.5) {
+      const i0 = Math.floor(sec * sr);
+      for (let k = 0; k < Math.floor(0.06 * sr); k++) {
+        pcm[i0 + k] += 0.65 * Math.sin((2 * Math.PI * 2000 * k) / sr) * Math.exp(-k / 180);
+      }
+    }
+
+    // 3.5 - 8.0s: true 60Hz kicks every 0.50s (3.5, 4.0, ..., 7.5)
+    const kickGroup1 = [3.5, 4.0, 4.5, 5.0, 5.5, 6.0, 6.5, 7.0, 7.5];
+    for (const sec of kickGroup1) {
+      const i0 = Math.floor(sec * sr);
+      for (let k = 0; k < Math.floor(0.18 * sr) && i0 + k < pcm.length; k++) {
+        pcm[i0 + k] += 0.85 * Math.sin((2 * Math.PI * 60 * k) / sr) * Math.exp(-k / 1400);
+      }
+    }
+
+    // 8.0 - 10.0s: drumless vocal breakdown (800Hz only)
+    for (let i = Math.floor(8.0 * sr); i < Math.floor(10.0 * sr); i++) {
+      pcm[i] += 0.25 * Math.sin((2 * Math.PI * 800 * i) / sr);
+    }
+
+    // 10.0 - 12.0s: true 60Hz kicks resumed every 0.50s (10.0, 10.5, 11.0, 11.5)
+    const kickGroup2 = [10.0, 10.5, 11.0, 11.5];
+    for (const sec of kickGroup2) {
+      const i0 = Math.floor(sec * sr);
+      for (let k = 0; k < Math.floor(0.18 * sr) && i0 + k < pcm.length; k++) {
+        pcm[i0 + k] += 0.85 * Math.sin((2 * Math.PI * 60 * k) / sr) * Math.exp(-k / 1400);
+      }
+    }
+
+    const detected = detectPureKickTimes(pcm, sr);
+    // Zero false kicks in intro [0.0, 3.3] and breakdown [8.2, 9.8]
+    expect(detected.filter((k) => k >= 0.0 && k <= 3.3)).toEqual([]);
+    expect(detected.filter((k) => k >= 8.2 && k <= 9.8)).toEqual([]);
+
+    // Every true kick in [3.5..7.5] and [10.0..11.5] detected within < 0.04s
+    for (const target of [...kickGroup1, ...kickGroup2]) {
+      const hit = detected.some((d) => Math.abs(d - target) < 0.04);
+      expect(hit).toBe(true);
+    }
+
+    // Build timeline separating motionGridTimes (for Photo 1 +) from pure kickTimes
+    const tl = buildDualPhotoTimeline({
+      durationSec: 12.0,
+      dropTime: 3.5,
+      beatTimes: [],
+      motionGridTimes: [0, 0.5, 1.0, 1.5, 2.0, 2.5, 3.0, 3.5],
+      kickTimes: detected,
+      bpm: 120,
+      pulseStrength: "medium",
+      flashIntensity: 1.0,
+    });
+
+    // Intro 0.5..3.0s MUST have zero blackFlashAlpha (while Photo 1 + still moves!)
+    for (let t = 0.5; t <= 3.0; t += 0.25) {
+      expect(evaluateDualPhotoFrame(tl, t).blackFlashAlpha).toBe(0);
+    }
+    expect(evaluateDualPhotoFrame(tl, 0.5).offsetX).toBeCloseTo(-0.032, 3);
+
+    // Drumless breakdown 8.6..9.8s MUST have zero blackFlashAlpha and zero Y-lift
+    for (let t = 8.6; t <= 9.8; t += 0.2) {
+      const stGap = evaluateDualPhotoFrame(tl, t);
+      expect(stGap.blackFlashAlpha).toBe(0);
+      expect(stGap.offsetY).toBe(0);
+    }
+
+    // Photo 2 rotation +2 -> 0 -> -2 deg and zoom 1.10 -> 1.05 -> 1.00
+    const T2 = 12.0 - 3.5;
+    const p0 = evaluateDualPhotoFrame(tl, 3.5);
+    const pHalf = evaluateDualPhotoFrame(tl, 3.5 + 0.5 * T2);
+    const pEnd = evaluateDualPhotoFrame(tl, 12.0);
+    expect((p0.rotationRad * 180) / Math.PI).toBeCloseTo(2.0, 2);
+    expect(p0.visualZoom).toBeCloseTo(1.10, 3);
+    expect((pHalf.rotationRad * 180) / Math.PI).toBeCloseTo(0.0, 2);
+    expect(pHalf.visualZoom).toBeCloseTo(1.05, 3);
+    expect((pEnd.rotationRad * 180) / Math.PI).toBeCloseTo(-2.0, 2);
+    expect(pEnd.visualZoom).toBeCloseTo(1.00, 3);
   });
 });

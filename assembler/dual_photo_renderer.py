@@ -65,6 +65,93 @@ def _biquad_filter(x: np.ndarray, sr: int, kind: Literal["lowpass", "highpass"],
     return lfilter([b0 / a0, b1 / a0, b2 / a0], [1.0, a1 / a0, a2 / a0], x).astype(np.float32)
 
 
+def detect_pure_kick_times(mono: np.ndarray, sample_rate: int, min_spacing_sec: float = 0.26) -> list[float]:
+    """Python parity of beatChoreographer.ts detectPureKickTimes (narrowband 38-110Hz + 3 gates, NO synthetic fill)."""
+    if len(mono) < 512:
+        return []
+    sr = max(8000, int(sample_rate))
+    decim = max(1, sr // 16000)
+    if decim > 1:
+        out_len = len(mono) // decim
+        work = np.mean(mono[: out_len * decim].reshape(out_len, decim), axis=1).astype(np.float32)
+        eff_sr = sr / decim
+    else:
+        work = mono.astype(np.float32, copy=False)
+        eff_sr = float(sr)
+
+    dur = len(work) / eff_sr
+    if dur < 0.2:
+        return []
+
+    hp_k = _biquad_filter(work, int(round(eff_sr)), "highpass", 38.0)
+    lp_k1 = _biquad_filter(hp_k, int(round(eff_sr)), "lowpass", 110.0)
+    kick_band = _biquad_filter(lp_k1, int(round(eff_sr)), "lowpass", 110.0)
+
+    hp_m = _biquad_filter(work, int(round(eff_sr)), "highpass", 300.0)
+    mid_band = _biquad_filter(hp_m, int(round(eff_sr)), "lowpass", min(3500.0, eff_sr * 0.42))
+
+    hop_len = max(64, int(round(0.010 * eff_sr)))
+    win30 = max(hop_len, int(round(0.030 * eff_sr)))
+    win40 = max(hop_len, int(round(0.040 * eff_sr)))
+    hop_dt = hop_len / eff_sr
+    n_frames = max(4, (len(work) - win40) // hop_len + 1)
+
+    kick_rms = np.zeros(n_frames, dtype=np.float32)
+    kick_rms40 = np.zeros(n_frames, dtype=np.float32)
+    mid_rms40 = np.zeros(n_frames, dtype=np.float32)
+    for f in range(n_frames):
+        s0 = f * hop_len
+        e30 = min(len(work), s0 + win30)
+        e40 = min(len(work), s0 + win40)
+        kick_rms[f] = float(np.sqrt(np.mean(kick_band[s0:e30] ** 2)))
+        kick_rms40[f] = float(np.sqrt(np.mean(kick_band[s0:e40] ** 2)))
+        mid_rms40[f] = float(np.sqrt(np.mean(mid_band[s0:e40] ** 2)))
+
+    kick_flux = np.zeros(n_frames, dtype=np.float32)
+    for f in range(2, n_frames):
+        prev = min(kick_rms[f - 1], kick_rms[f - 2])
+        kick_flux[f] = max(0.0, float(kick_rms[f] - prev))
+
+    p95_kick = float(np.percentile(kick_rms, 95))
+    p95_flux = float(np.percentile(kick_flux, 95))
+    if p95_kick < 0.025 or p95_flux <= 1e-6:
+        return []
+    global_floor = max(0.025, 0.28 * p95_kick)
+    win_half = max(12, int(round(0.60 / hop_dt)))
+
+    kicks: list[float] = []
+    scores: list[float] = []
+    for f in range(3, n_frames - 1):
+        t = f * hop_dt
+        if t < 0.05 or t > dur - 0.05:
+            continue
+        if kick_flux[f] < kick_flux[f - 1] or kick_flux[f] <= kick_flux[f + 1]:
+            continue
+        if kick_rms[f] < global_floor:
+            continue
+        if kick_rms40[f] < 0.25 * mid_rms40[f]:
+            continue
+        base_pre = min(kick_rms[f - 1], kick_rms[f - 2], kick_rms[f - 3])
+        if kick_rms[f] - base_pre < 0.14 * kick_rms[f]:
+            continue
+        a = max(0, f - win_half)
+        b = min(n_frames, f + win_half + 1)
+        seg_f = kick_flux[a:b]
+        mean = float(np.mean(seg_f))
+        std = float(np.std(seg_f))
+        thresh = max(0.06 * p95_flux, mean + 1.35 * std)
+        if kick_flux[f] <= thresh:
+            continue
+        tr = round(t, 3)
+        if not kicks or tr - kicks[-1] >= min_spacing_sec:
+            kicks.append(tr)
+            scores.append(float(kick_flux[f]))
+        elif kick_flux[f] > scores[-1]:
+            kicks[-1] = tr
+            scores[-1] = float(kick_flux[f])
+    return kicks
+
+
 def analyze_beats_and_drop_audio(audio_path: str | Path, max_duration_sec: float = 15.0) -> tuple[list[float], float]:
     """40-150Hz bass-kick onset detector matching beatChoreographer.ts."""
     ffmpeg = find_ffmpeg()
@@ -336,16 +423,19 @@ def build_dual_photo_timeline(
     photo2_smooth_tilt: bool = True,
     vignette_enabled: bool = True,
     transition_style: TransitionStyle = "double_flash",
+    motion_grid_times: list[float] | None = None,
+    kick_times: list[float] | None = None,
 ) -> dict[str, Any]:
     dur = max(1.0, float(duration_sec))
     cut_t = round(max(0.4, min(dur - 0.3, float(drop_time))), 3)
     eff_bpm = float(bpm) if (bpm and 65 <= bpm <= 175) else 130.0
     flash_val = max(0.0, min(2.5, float(flash_intensity)))
     fallback = None
-    if not photo1_key_times or len(photo1_key_times) < 2 or not photo2_beat_times:
+    motion_src = motion_grid_times if (motion_grid_times and len(motion_grid_times) >= 2) else photo1_key_times
+    if not motion_src or len(motion_src) < 2 or not photo2_beat_times:
         fallback = pick_music_keyframes(beat_times, cut_t, dur)
 
-    p1_raw = photo1_key_times if (photo1_key_times and len(photo1_key_times) >= 2) else fallback["photo1KeyTimes"]
+    p1_raw = motion_src if (motion_src and len(motion_src) >= 2) else fallback["photo1KeyTimes"]
     p2_raw = photo2_beat_times if (photo2_beat_times and len(photo2_beat_times) >= 1) else fallback["photo2BeatTimes"]
 
     p1_times = sorted({round(max(0.0, min(cut_t, float(t))), 3) for t in p1_raw})
@@ -370,9 +460,10 @@ def build_dual_photo_timeline(
         for i, t in enumerate(p1_times)
     ]
 
-    avg_p2 = (p2_times[-1] - p2_times[0]) / (len(p2_times) - 1) if len(p2_times) >= 2 else max(0.38, min(0.56, 60.0 / eff_bpm))
-    tail_end = round(min(dur, p2_times[-1] + avg_p2), 3) if (dur - p2_times[-1] >= 0.15) else dur
-    all_overlay_kf = sorted({round(float(x), 3) for x in [*p1_times, *p2_times, tail_end]})
+    if kick_times is not None:
+        clean_kicks = sorted({round(float(k), 3) for k in kick_times if 0.0 <= float(k) <= dur})
+    else:
+        clean_kicks = sorted({round(float(x), 3) for x in [*[t for t in p1_times if 0.33 <= t < cut_t - 0.04], *p2_times]})
 
     return {
         "durationSec": dur,
@@ -385,8 +476,9 @@ def build_dual_photo_timeline(
         "vignetteEnabled": bool(vignette_enabled),
         "transitionStyle": transition_style if transition_style in ("double_flash", "soft_blur", "none") else "double_flash",
         "photo1Keyframes": p1_kfs,
-        "photo1FlashTimes": all_overlay_kf,
+        "photo1FlashTimes": clean_kicks,
         "photo2BeatTimes": p2_times,
+        "kickTimes": clean_kicks,
     }
 
 
@@ -545,22 +637,36 @@ def evaluate_double_flash_transition(
     }
 
 
-def _compute_full_interval_black_overlay(all_kf: list[float], t: float, dur: float, peak_alpha: float) -> float:
-    if peak_alpha <= 0.001 or len(all_kf) < 2:
+def _estimate_kick_period(kick_times: list[float], bpm: float) -> float:
+    gaps = [kick_times[i] - kick_times[i - 1] for i in range(1, len(kick_times)) if 0.24 <= kick_times[i] - kick_times[i - 1] <= 1.20]
+    if gaps:
+        gaps.sort()
+        return max(0.32, min(0.65, gaps[len(gaps) // 2]))
+    return max(0.38, min(0.56, 60.0 / max(65.0, min(175.0, float(bpm)))))
+
+
+def _compute_kick_black_overlay(kick_times: list[float], t: float, bpm: float, peak_alpha: float) -> float:
+    if peak_alpha <= 0.001 or not kick_times or t < kick_times[0]:
         return 0.0
-    for i in range(len(all_kf) - 1):
-        kf0, kf1 = all_kf[i], all_kf[i + 1]
-        if kf0 <= t < kf1:
-            if kf0 < 0.33:
-                return 0.0
-            span = max(1e-4, kf1 - kf0)
-            u = max(0.0, min(1.0, (t - kf0) / span))
-            return peak_alpha * ((1.0 - u) ** 1.35)
-    last_kf = all_kf[-1]
-    if t >= last_kf and last_kf >= 0.33 and dur > last_kf + 0.05:
-        u = max(0.0, min(1.0, (t - last_kf) / (dur - last_kf)))
-        return peak_alpha * ((1.0 - u) ** 1.35)
-    return 0.0
+    beat_period = _estimate_kick_period(kick_times, bpm)
+    active_idx = -1
+    for i, kt in enumerate(kick_times):
+        if kt <= t:
+            active_idx = i
+        else:
+            break
+    if active_idx < 0:
+        return 0.0
+    k0 = kick_times[active_idx]
+    if k0 < 0.33:
+        return 0.0
+    gap = (kick_times[active_idx + 1] - k0) if active_idx < len(kick_times) - 1 else float("inf")
+    fade_dur = gap if gap <= 1.55 * beat_period else beat_period
+    elapsed = t - k0
+    if elapsed < 0.0 or elapsed > fade_dur:
+        return 0.0
+    u = max(0.0, min(1.0, elapsed / max(1e-4, fade_dur)))
+    return peak_alpha * ((1.0 - u) ** 1.35)
 
 
 def evaluate_dual_photo_frame(timeline: dict[str, Any], t_sec: float) -> dict[str, Any]:
@@ -577,7 +683,8 @@ def evaluate_dual_photo_frame(timeline: dict[str, Any], t_sec: float) -> dict[st
     tr = evaluate_double_flash_transition(t, cut_t, t_style)
     dt_rel = t - cut_t
 
-    overlay_alpha = _compute_full_interval_black_overlay(timeline["photo1FlashTimes"], t, dur, peak_alpha)
+    kicks = timeline.get("kickTimes", timeline.get("photo1FlashTimes", []))
+    overlay_alpha = _compute_kick_black_overlay(kicks, t, float(timeline["bpm"]), peak_alpha)
     if t_style == "double_flash" and -0.02 <= dt_rel < 0.36:
         mask = 0.0 if dt_rel < 0.24 else _smooth01((dt_rel - 0.24) / 0.12)
         overlay_alpha *= mask
@@ -626,33 +733,31 @@ def evaluate_dual_photo_frame(timeline: dict[str, Any], t_sec: float) -> dict[st
 
     dt_drop = t - cut_t
     safe_base_scale = 1.08
-    t2 = max(0.2, dur - cut_t)
+    t2 = max(0.001, dur - cut_t)
     p = max(0.0, min(1.0, dt_drop / t2))
-    if p <= 0.5:
-        u = p / 0.5
-        visual_zoom = 1.10 - 0.05 * u
-        rot_deg = 2.0 * (0.5 - 0.5 * math.cos(math.pi * u))
-    else:
-        u = (p - 0.5) / 0.5
-        visual_zoom = 1.05 - 0.05 * u
-        rot_deg = 2.0 - 4.0 * (0.5 - 0.5 * math.cos(math.pi * u))
+    visual_zoom = 1.10 - 0.10 * p
+    rot_deg = 2.0 - 4.0 * p
 
     scale = safe_base_scale * (visual_zoom + tr["zoomPulse"])
     rotation_rad = math.radians(rot_deg) if timeline.get("photo2SmoothTilt", True) else 0.0
 
     strength = timeline["pulseStrength"]
     lift_y = 0.0035 if strength == "light" else (0.0078 if strength == "strong" else 0.0052)
-    beats = timeline["photo2BeatTimes"]
+    kick_period = _estimate_kick_period(kicks, float(timeline["bpm"]))
+    p2_kicks = [k for k in kicks if k >= cut_t - 0.02]
     offset_y = 0.0
-    if len(beats) >= 1:
-        avg_period = (beats[-1] - beats[0]) / (len(beats) - 1) if len(beats) >= 2 else max(0.38, min(0.56, 60.0 / float(timeline["bpm"])))
-        tail_anchor = min(dur, beats[-1] + avg_period) if (dur - beats[-1] >= 0.15) else dur
-        a, b = beats[-1], tail_anchor
-        for i in range(len(beats) - 1):
-            if beats[i] <= t <= beats[i + 1]:
-                a, b = beats[i], beats[i + 1]
+    if len(p2_kicks) >= 1:
+        a, b = -1.0, -1.0
+        for i in range(len(p2_kicks) - 1):
+            k0, k1 = p2_kicks[i], p2_kicks[i + 1]
+            if k0 <= t <= k1 and (k1 - k0) <= 1.55 * kick_period:
+                a, b = k0, k1
                 break
-        if b > a + 1e-4 and a <= t <= b:
+        if a < 0.0 and len(p2_kicks) >= 2:
+            last = p2_kicks[-1]
+            if t >= last and (dur - last) <= 1.55 * kick_period and dur > last + 0.15:
+                a, b = last, min(dur, last + kick_period)
+        if a >= 0.0 and b > a + 1e-4 and a <= t <= b:
             u = max(0.0, min(1.0, (t - a) / (b - a)))
             if u < 0.5:
                 local = u / 0.5
@@ -904,6 +1009,8 @@ def render_dual_photo_mp4(
     beat_times: list[float] | None = None,
     photo1_key_times: list[float] | None = None,
     photo2_beat_times: list[float] | None = None,
+    motion_grid_times: list[float] | None = None,
+    kick_times: list[float] | None = None,
     bpm: float | None = None,
     drop_time: float = 6.0,
     pulse_strength: PulseStrength = "medium",
@@ -943,6 +1050,8 @@ def render_dual_photo_mp4(
         beat_times=beats,
         photo1_key_times=photo1_key_times,
         photo2_beat_times=photo2_beat_times,
+        motion_grid_times=motion_grid_times,
+        kick_times=kick_times,
         bpm=bpm,
         pulse_strength=pulse_strength,
         flash_intensity=flash_intensity,

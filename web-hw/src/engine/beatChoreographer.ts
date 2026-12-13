@@ -62,6 +62,156 @@ export function extractMidTransientPCM(input: Float32Array, sampleRate: number):
   return biquadFilter(hp, sampleRate, "lowpass", Math.min(2500, sampleRate * 0.40));
 }
 
+function percentileSorted(sorted: Float32Array, q: number): number {
+  if (sorted.length === 0) return 0;
+  const idx = Math.max(0, Math.min(sorted.length - 1, Math.floor(q * (sorted.length - 1))));
+  return sorted[idx];
+}
+
+/**
+ * Detect PURE kick-drum transients ONLY (zero synthetic grid fill, zero vocal/clap/hi-hat false positives):
+ * - 4th-order narrowband kick filter (38Hz-110Hz) vs mid vocal/snare band (300Hz-3500Hz)
+ * - 3 anti-false-positive gates: Global Kick Floor (>=0.28*p95 & >=-32dBFS), Sub-to-Mid Ratio, Local Mean+1.35*Std
+ */
+export function detectPureKickTimes(
+  mono: Float32Array,
+  sampleRate: number,
+  minSpacingSec = 0.26
+): number[] {
+  if (mono.length < 512) return [];
+  const sr = Math.max(8000, sampleRate);
+  const decim = Math.max(1, Math.floor(sr / 16000));
+  let workMono: Float32Array;
+  let effSr: number;
+  if (decim > 1) {
+    const outLen = Math.floor(mono.length / decim);
+    workMono = new Float32Array(outLen);
+    for (let i = 0; i < outLen; i++) {
+      let acc = 0;
+      const base = i * decim;
+      for (let k = 0; k < decim; k++) {
+        const v = mono[base + k];
+        acc += Number.isFinite(v) ? v : 0;
+      }
+      workMono[i] = acc / decim;
+    }
+    effSr = sr / decim;
+  } else {
+    workMono = mono;
+    effSr = sr;
+  }
+
+  const dur = workMono.length / effSr;
+  if (dur < 0.2) return [];
+
+  // Narrowband 4th-order Butterworth cascade for sub-kick punch (38-110Hz)
+  const hpKick = biquadFilter(workMono, effSr, "highpass", 38);
+  const lpKick1 = biquadFilter(hpKick, effSr, "lowpass", 110);
+  const kickBand = biquadFilter(lpKick1, effSr, "lowpass", 110);
+
+  // Vocal / clap / snare band (300-3500Hz)
+  const hpMid = biquadFilter(workMono, effSr, "highpass", 300);
+  const midBand = biquadFilter(hpMid, effSr, "lowpass", Math.min(3500, effSr * 0.42));
+
+  const hopLen = Math.max(64, Math.round(0.010 * effSr)); // 10ms resolution
+  const win30 = Math.max(hopLen, Math.round(0.030 * effSr));
+  const win40 = Math.max(hopLen, Math.round(0.040 * effSr));
+  const hopDt = hopLen / effSr;
+  const nFrames = Math.max(4, Math.floor((workMono.length - win40) / hopLen) + 1);
+
+  const kickRms = new Float32Array(nFrames);
+  const kickRms40 = new Float32Array(nFrames);
+  const midRms40 = new Float32Array(nFrames);
+  const kickFlux = new Float32Array(nFrames);
+
+  for (let f = 0; f < nFrames; f++) {
+    const s0 = f * hopLen;
+    let sqK = 0;
+    const e30 = Math.min(workMono.length, s0 + win30);
+    for (let i = s0; i < e30; i++) {
+      const v = kickBand[i];
+      sqK += v * v;
+    }
+    kickRms[f] = Math.sqrt(sqK / Math.max(1, e30 - s0));
+
+    let sqK40 = 0;
+    let sqM40 = 0;
+    const e40 = Math.min(workMono.length, s0 + win40);
+    for (let i = s0; i < e40; i++) {
+      const kb = kickBand[i];
+      const mb = midBand[i];
+      sqK40 += kb * kb;
+      sqM40 += mb * mb;
+    }
+    kickRms40[f] = Math.sqrt(sqK40 / Math.max(1, e40 - s0));
+    midRms40[f] = Math.sqrt(sqM40 / Math.max(1, e40 - s0));
+  }
+
+  for (let f = 2; f < nFrames; f++) {
+    const prev = Math.min(kickRms[f - 1], kickRms[f - 2]);
+    kickFlux[f] = Math.max(0, kickRms[f] - prev);
+  }
+
+  const sortedKick = Float32Array.from(kickRms).sort();
+  const sortedFlux = Float32Array.from(kickFlux).sort();
+  const p95KickEnergy = percentileSorted(sortedKick, 0.95);
+  const p95Flux = percentileSorted(sortedFlux, 0.95);
+
+  // Gate 1 silence check (-32 dBFS ~ 0.0251)
+  if (p95KickEnergy < 0.025 || p95Flux <= 1e-6) return [];
+  const globalFloor = Math.max(0.025, 0.28 * p95KickEnergy);
+
+  const winHalf = Math.max(12, Math.round(0.60 / hopDt));
+  const minGuard = 0.05;
+  const maxGuard = dur - 0.05;
+
+  const kicks: number[] = [];
+  const scores: number[] = [];
+
+  for (let f = 3; f < nFrames - 1; f++) {
+    const t = f * hopDt;
+    if (t < minGuard || t > maxGuard) continue;
+
+    // Local flux peak check
+    if (kickFlux[f] < kickFlux[f - 1] || kickFlux[f] <= kickFlux[f + 1]) continue;
+
+    // Gate 1: Global Kick Floor (-32 dBFS & >= 28% p95KickEnergy)
+    if (kickRms[f] < globalFloor) continue;
+
+    // Gate 2: Sub-to-Mid Dominance Ratio (38-110Hz vs 300-3500Hz) + sharp transient punch
+    if (kickRms40[f] < 0.25 * midRms40[f]) continue;
+    const baselinePre = Math.min(kickRms[f - 1], kickRms[f - 2], kickRms[f - 3]);
+    if (kickRms[f] - baselinePre < 0.14 * kickRms[f]) continue;
+
+    // Gate 3: Local adaptive threshold (localMean + 1.35 * localStd)
+    const a = Math.max(0, f - winHalf);
+    const b = Math.min(nFrames - 1, f + winHalf);
+    const cnt = Math.max(1, b - a + 1);
+    let sum = 0;
+    for (let k = a; k <= b; k++) sum += kickFlux[k];
+    const mean = sum / cnt;
+    let varSum = 0;
+    for (let k = a; k <= b; k++) {
+      const d = kickFlux[k] - mean;
+      varSum += d * d;
+    }
+    const std = Math.sqrt(varSum / cnt);
+    const adaptiveThresh = Math.max(0.06 * p95Flux, mean + 1.35 * std);
+    if (kickFlux[f] <= adaptiveThresh) continue;
+
+    const tRounded = Number(t.toFixed(3));
+    if (kicks.length === 0 || tRounded - kicks[kicks.length - 1] >= minSpacingSec) {
+      kicks.push(tRounded);
+      scores.push(kickFlux[f]);
+    } else if (kickFlux[f] > scores[scores.length - 1]) {
+      kicks[kicks.length - 1] = tRounded;
+      scores[scores.length - 1] = kickFlux[f];
+    }
+  }
+
+  return kicks;
+}
+
 /**
  * Analyzes mono PCM up to `maxDurationSec` (capped at 30s) using 40-150Hz Bass-Kick onset detection:
  * - `beatTimes`: true kick/bass transients (skips drumless ambient gaps, never fires robotic metronomes)
@@ -448,7 +598,7 @@ export function sliceDualWindow(
   analysis: Pick<
     FullTrackDualAnalysis,
     "trackDurationSec" | "clipDurationSec" | "allBeatTimes" | "dropCandidates" | "bassFluxEnv" | "onsetEnv" | "envFrameDt"
-  >,
+  > & { allKickTimes?: number[] },
   musicStartOffset: number,
   preferredGlobalDrop?: number,
   beatDensity: BeatDensity = "1x"
@@ -458,6 +608,8 @@ export function sliceDualWindow(
   bpm: number;
   photo1KeyTimes: number[];
   photo2BeatTimes: number[];
+  motionGridTimes: number[];
+  kickTimes: number[];
   beatTimes: number[];
 } {
   const clipDur = Math.max(1.0, analysis.clipDurationSec);
@@ -511,12 +663,20 @@ export function sliceDualWindow(
     beatDensity
   );
 
+  // Pure kicks sliced directly from audio inside [offset, offset + clipDur] — NEVER fill synthetic grid beats
+  const sourceKicks = analysis.allKickTimes ?? [];
+  const kickTimes = sourceKicks
+    .filter((k) => k >= offset + 0.05 && k <= winEnd - 0.05)
+    .map((k) => Number((k - offset).toFixed(3)));
+
   return {
     musicStartOffset: offset,
     dropTime,
     bpm: grid.bpm,
     photo1KeyTimes: grid.photo1KeyTimes,
     photo2BeatTimes: grid.photo2BeatTimes,
+    motionGridTimes: grid.photo1KeyTimes,
+    kickTimes,
     beatTimes: grid.beatTimes,
   };
 }
@@ -548,6 +708,9 @@ export function analyzeFullTrackForDualPhoto(
       beatTimes: fallbackGrid.beatTimes,
       photo1KeyTimes: fallbackGrid.photo1KeyTimes,
       photo2BeatTimes: fallbackGrid.photo2BeatTimes,
+      motionGridTimes: fallbackGrid.photo1KeyTimes,
+      kickTimes: [],
+      allKickTimes: [],
       allBeatTimes: [],
       dropCandidates: [
         {
@@ -834,12 +997,14 @@ export function analyzeFullTrackForDualPhoto(
     };
   });
 
+  const allKickTimes = detectPureKickTimes(workMono, effSr);
   const topCand = dropCandidates[0];
   const sliced = sliceDualWindow(
     {
       trackDurationSec,
       clipDurationSec: clipDur,
       allBeatTimes,
+      allKickTimes,
       dropCandidates,
       bassFluxEnv: bassFlux,
       onsetEnv,
@@ -858,6 +1023,9 @@ export function analyzeFullTrackForDualPhoto(
     beatTimes: sliced.beatTimes,
     photo1KeyTimes: sliced.photo1KeyTimes,
     photo2BeatTimes: sliced.photo2BeatTimes,
+    motionGridTimes: sliced.motionGridTimes,
+    kickTimes: sliced.kickTimes,
+    allKickTimes,
     allBeatTimes,
     dropCandidates,
     activeCandidateIndex: 0,

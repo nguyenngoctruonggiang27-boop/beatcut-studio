@@ -50,6 +50,10 @@ export interface BuildTimelineInput {
   beatTimes: number[];
   photo1KeyTimes?: number[];
   photo2BeatTimes?: number[];
+  /** Motion grid used strictly for Photo 1 (+) interpolation. */
+  motionGridTimes?: number[];
+  /** Pure kick-drum times ONLY used for Black Overlay Fade-Out & Photo 2 Y-lift. Empty = 0 flash! */
+  kickTimes?: number[];
   bpm?: number;
   pulseStrength?: PulseStrength;
   /** UI multiplier (1.0 = default 24% -> peakAlpha 0.24 full-interval black fade overlay; 0.0 = off). */
@@ -113,9 +117,10 @@ export function buildDualPhotoTimeline(input: BuildTimelineInput): DualPhotoTime
   const flashIntensity =
     typeof rawFlash === "number" && Number.isFinite(rawFlash) ? Math.max(0, Math.min(2.5, rawFlash)) : 1.0;
 
+  const motionRaw = input.motionGridTimes ?? input.photo1KeyTimes;
   let p1Times =
-    input.photo1KeyTimes && input.photo1KeyTimes.length >= 2
-      ? [...input.photo1KeyTimes]
+    motionRaw && motionRaw.length >= 2
+      ? [...motionRaw]
       : deriveFallbackGrid(dur, cutT, input.beatTimes, bpm).p1Times;
 
   let p2Times =
@@ -157,19 +162,25 @@ export function buildDualPhotoTimeline(input: BuildTimelineInput): DualPhotoTime
     };
   });
 
-  // Contiguous beat sequence across BOTH Photo 1 and Photo 2 (joined smoothly at dropTime)
-  const avgP2 =
-    p2Times.length >= 2
-      ? (p2Times[p2Times.length - 1] - p2Times[0]) / (p2Times.length - 1)
-      : Math.max(0.38, Math.min(0.56, 60 / bpm));
-  const tailEnd =
-    dur - p2Times[p2Times.length - 1] >= 0.15
-      ? Number(Math.min(dur, p2Times[p2Times.length - 1] + avgP2).toFixed(3))
-      : dur;
-
-  const allOverlayKf = Array.from(
-    new Set([...p1Times, ...p2Times, tailEnd].map((x) => Number(x.toFixed(3))))
-  ).sort((a, b) => a - b);
+  // Pure kick times for Black Overlay Fade & Photo 2 Y=0/Y=5 lift (preserve empty [] when track has no kicks)
+  let kickTimes: number[];
+  if (input.kickTimes !== undefined) {
+    kickTimes = Array.from(
+      new Set(
+        input.kickTimes
+          .filter((k) => Number.isFinite(k) && k >= 0 && k <= dur)
+          .map((k) => Number(k.toFixed(3)))
+      )
+    ).sort((a, b) => a - b);
+  } else {
+    kickTimes = Array.from(
+      new Set(
+        [...p1Times.filter((k) => k >= 0.33 && k < cutT - 0.04), ...p2Times].map((x) =>
+          Number(x.toFixed(3))
+        )
+      )
+    ).sort((a, b) => a - b);
+  }
 
   return {
     durationSec: dur,
@@ -182,8 +193,9 @@ export function buildDualPhotoTimeline(input: BuildTimelineInput): DualPhotoTime
     vignetteEnabled: input.vignetteEnabled ?? true,
     transitionStyle: input.transitionStyle ?? "double_flash",
     photo1Keyframes,
-    photo1FlashTimes: allOverlayKf,
+    photo1FlashTimes: kickTimes,
     photo2BeatTimes: p2Times,
+    kickTimes,
   };
 }
 
@@ -365,31 +377,48 @@ export function evaluateDoubleFlashTransition(
   };
 }
 
-/** Rule 2: Unified Full-Interval Black Overlay Fade-Out (sawtooth) across BOTH Photo 1 & Photo 2. */
-function computeFullIntervalBlackOverlay(
-  allKf: number[],
+function estimateKickPeriod(kickTimes: number[], bpm: number): number {
+  const gaps: number[] = [];
+  for (let i = 1; i < kickTimes.length; i++) {
+    const g = kickTimes[i] - kickTimes[i - 1];
+    if (g >= 0.24 && g <= 1.20) gaps.push(g);
+  }
+  if (gaps.length > 0) {
+    gaps.sort((a, b) => a - b);
+    return Math.max(0.32, Math.min(0.65, gaps[Math.floor(gaps.length / 2)]));
+  }
+  return Math.max(0.38, Math.min(0.56, 60 / Math.max(65, Math.min(175, bpm))));
+}
+
+/** Kick-only Full-Interval Black Overlay Fade-Out: 0.0 during drumless intros/breakdowns. */
+function computeKickBlackOverlay(
+  kickTimes: number[],
   t: number,
-  dur: number,
+  bpm: number,
   peakAlpha: number
 ): number {
-  if (peakAlpha <= 0.001 || allKf.length < 2) return 0;
-  for (let i = 0; i < allKf.length - 1; i++) {
-    const kf0 = allKf[i];
-    const kf1 = allKf[i + 1];
-    if (t >= kf0 && t < kf1) {
-      // Keep 0.00s..0.33s intro fade clean; start sawtooth black overlay from first beat at/after 0.33s
-      if (kf0 < 0.33) return 0;
-      const span = Math.max(1e-4, kf1 - kf0);
-      const u = clamp01((t - kf0) / span);
-      return peakAlpha * Math.pow(1.0 - u, 1.35);
+  if (peakAlpha <= 0.001 || kickTimes.length === 0 || t < kickTimes[0]) return 0;
+  const beatPeriod = estimateKickPeriod(kickTimes, bpm);
+
+  let activeIdx = -1;
+  for (let i = 0; i < kickTimes.length; i++) {
+    if (kickTimes[i] <= t) {
+      activeIdx = i;
+    } else {
+      break;
     }
   }
-  const lastKf = allKf[allKf.length - 1];
-  if (t >= lastKf && lastKf >= 0.33 && dur > lastKf + 0.05) {
-    const u = clamp01((t - lastKf) / (dur - lastKf));
-    return peakAlpha * Math.pow(1.0 - u, 1.35);
-  }
-  return 0;
+  if (activeIdx < 0) return 0;
+
+  const k0 = kickTimes[activeIdx];
+  if (k0 < 0.33) return 0;
+  const gap = activeIdx < kickTimes.length - 1 ? kickTimes[activeIdx + 1] - k0 : Infinity;
+  const fadeDur = gap <= 1.55 * beatPeriod ? gap : beatPeriod;
+  const elapsed = t - k0;
+  if (elapsed < 0 || elapsed > fadeDur) return 0;
+
+  const u = clamp01(elapsed / Math.max(1e-4, fadeDur));
+  return peakAlpha * Math.pow(1.0 - u, 1.35);
 }
 
 export function evaluateDualPhotoFrame(
@@ -407,10 +436,10 @@ export function evaluateDualPhotoFrame(
   const tr = evaluateDoubleFlashTransition(t, cutT, tStyle);
   const dtRel = t - cutT;
 
-  let overlayAlpha = computeFullIntervalBlackOverlay(
-    timeline.photo1FlashTimes,
+  let overlayAlpha = computeKickBlackOverlay(
+    timeline.kickTimes,
     t,
-    dur,
+    timeline.bpm,
     peakAlpha
   );
   if (tStyle === "double_flash" && dtRel >= -0.02 && dtRel < 0.36) {
@@ -468,52 +497,44 @@ export function evaluateDualPhotoFrame(
     };
   }
 
-  // -------------------- SEGMENT 2: PHOTO 2 (UNFILTERED + ZOOM-OUT + HALF-TILT + Y=0/Y=5 LIFT) --------------------
+  // -------------------- SEGMENT 2: PHOTO 2 (+2deg/110% -> 0deg/105% -> -2deg/100%, Kick Y=0/Y=5) --------------------
   const dtDrop = t - cutT;
 
-  // Rule 4: Continuous Zoom-Out 110% -> 105% -> 100% + Smooth Tilt 0 -> +2 -> -2 deg
+  // Photo 2 starts already tilted +2.0 deg at 110% zoom (p=0), sweeps smoothly through 0 deg / 105% (p=0.5) to -2.0 deg / 100% (p=1.0)
   const safeBaseScale = 1.08;
-  const T2 = Math.max(0.2, dur - cutT);
+  const T2 = Math.max(0.001, dur - cutT);
   const p = clamp01(dtDrop / T2);
-  let visualZoom = 1.0;
-  let rotDeg = 0;
-  if (p <= 0.5) {
-    const u = p / 0.5;
-    visualZoom = 1.10 - 0.05 * u;
-    rotDeg = 2.0 * (0.5 - 0.5 * Math.cos(Math.PI * u));
-  } else {
-    const u = (p - 0.5) / 0.5;
-    visualZoom = 1.05 - 0.05 * u;
-    rotDeg = 2.0 - 4.0 * (0.5 - 0.5 * Math.cos(Math.PI * u));
-  }
+  const visualZoom = 1.10 - 0.10 * p;
+  const rotDeg = 2.0 - 4.0 * p;
   const scale = safeBaseScale * (visualZoom + tr.zoomPulse);
   const rotationRad = timeline.photo2SmoothTilt ? (rotDeg * Math.PI) / 180 : 0;
 
-  // Rule 3: Photo 2 Y=0 on beats, Y=5 (+liftY) midway between beats, Ease-Out split interpolation
+  // Photo 2 Y=0 on true kick, Y=5 (+liftY) midway between continuous kicks (0 during drumless breaks)
   const strength = timeline.pulseStrength;
   const liftY = strength === "light" ? 0.0035 : strength === "strong" ? 0.0078 : 0.0052;
-  const beats = timeline.photo2BeatTimes;
+  const kickPeriod = estimateKickPeriod(timeline.kickTimes, timeline.bpm);
+  const p2Kicks = timeline.kickTimes.filter((k) => k >= cutT - 0.02);
   let offsetY = 0;
-  if (beats.length >= 1) {
-    const avgPeriod =
-      beats.length >= 2
-        ? (beats[beats.length - 1] - beats[0]) / (beats.length - 1)
-        : Math.max(0.38, Math.min(0.56, 60 / timeline.bpm));
-    const tailAnchor =
-      dur - beats[beats.length - 1] >= 0.15
-        ? Math.min(dur, beats[beats.length - 1] + avgPeriod)
-        : dur;
-
-    let a = beats[beats.length - 1];
-    let b = tailAnchor;
-    for (let i = 0; i < beats.length - 1; i++) {
-      if (t >= beats[i] && t <= beats[i + 1]) {
-        a = beats[i];
-        b = beats[i + 1];
+  if (p2Kicks.length >= 1) {
+    let a = -1;
+    let b = -1;
+    for (let i = 0; i < p2Kicks.length - 1; i++) {
+      const k0 = p2Kicks[i];
+      const k1 = p2Kicks[i + 1];
+      if (t >= k0 && t <= k1 && k1 - k0 <= 1.55 * kickPeriod) {
+        a = k0;
+        b = k1;
         break;
       }
     }
-    if (b > a + 1e-4 && t >= a && t <= b) {
+    if (a < 0 && p2Kicks.length >= 2) {
+      const last = p2Kicks[p2Kicks.length - 1];
+      if (t >= last && dur - last <= 1.55 * kickPeriod && dur > last + 0.15) {
+        a = last;
+        b = Math.min(dur, last + kickPeriod);
+      }
+    }
+    if (a >= 0 && b > a + 1e-4 && t >= a && t <= b) {
       const u = clamp01((t - a) / (b - a));
       if (u < 0.5) {
         const local = u / 0.5;

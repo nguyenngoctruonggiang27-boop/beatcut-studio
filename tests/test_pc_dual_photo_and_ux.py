@@ -17,6 +17,7 @@ from assembler.dual_photo_renderer import (
     analyze_beats_and_drop_audio,
     build_bpm_beat_grid,
     build_dual_photo_timeline,
+    detect_pure_kick_times,
     evaluate_double_flash_transition,
     evaluate_dual_photo_frame,
     pick_music_keyframes,
@@ -77,16 +78,14 @@ def test_blur_pulse_state_and_film_vintage_sharp_filter():
     assert st_cut["activePhoto"] == 2 and st_cut["applyPhoto1Filter"] is False and st_cut["vignetteEnabled"] is True
     assert st_cut["blurAmount"] >= 0.02 and st_cut["rgbSplit"] >= 0.005
     assert abs(st_cut["visualZoom"] - 1.10) < 1e-3
-    assert abs(st_cut["rotationRad"]) < 1e-5
+    assert abs(st_cut["rotationRad"] * 180.0 / 3.14159265 - 2.0) < 0.1
 
-    # Photo 2 Zoom 110% -> 105% -> 100% + Tilt 0 -> +2 -> -2 deg
+    # Photo 2 Zoom 110% -> 105% -> 100% + Tilt +2 -> 0 -> -2 deg
     t2 = 10.0 - 3.60
     st_mid_tilt = evaluate_dual_photo_frame(tl_med, 3.60 + 0.5 * t2)
-    st_q3 = evaluate_dual_photo_frame(tl_med, 3.60 + 0.75 * t2)
     st_end = evaluate_dual_photo_frame(tl_med, 10.0)
     assert abs(st_mid_tilt["visualZoom"] - 1.05) < 1e-3
-    assert abs(st_mid_tilt["rotationRad"] * 180.0 / 3.14159265 - 2.0) < 0.1
-    assert abs(st_q3["rotationRad"] * 180.0 / 3.14159265) < 0.05
+    assert abs(st_mid_tilt["rotationRad"] * 180.0 / 3.14159265) < 0.05
     assert abs(st_end["visualZoom"] - 1.00) < 1e-3
     assert abs(st_end["rotationRad"] * 180.0 / 3.14159265 - (-2.0)) < 0.1
     assert st_end["scale"] >= 1.07
@@ -133,6 +132,59 @@ def test_double_flash_transition_curve():
     st_end = evaluate_double_flash_transition(drop_t + 0.36, drop_t, "double_flash")
     assert st_end["blurAmount"] == 0.0 and st_end["bloomGain"] == 0.0 and st_end["darkDip"] == 0.0
     assert st_end["rgbSplit"] == 0.0 and st_end["zoomPulse"] == 0.0 and st_end["photoMix"] == 1.0
+
+
+def test_pure_kick_anti_false_positive_and_rotation():
+    sr = 16000
+    dur = 12.0
+    pcm = np.zeros(int(sr * dur), dtype=np.float32)
+    t_arr = np.arange(len(pcm), dtype=np.float32) / sr
+
+    # 0.0-3.5s vocal/synth + 2000Hz claps
+    m0 = t_arr < 3.5
+    pcm[m0] = 0.22 * np.sin(2 * np.pi * 580 * t_arr[m0]) + 0.16 * np.sin(2 * np.pi * 1120 * t_arr[m0])
+    for sec in np.arange(0.5, 3.4, 0.5):
+        i0 = int(sec * sr)
+        k = np.arange(int(0.06 * sr))
+        pcm[i0 : i0 + len(k)] += 0.65 * np.sin(2 * np.pi * 2000 * k / sr) * np.exp(-k / 180.0)
+
+    k1 = [3.5, 4.0, 4.5, 5.0, 5.5, 6.0, 6.5, 7.0, 7.5]
+    k2 = [10.0, 10.5, 11.0, 11.5]
+    for sec in [*k1, *k2]:
+        i0 = int(sec * sr)
+        k = np.arange(int(0.18 * sr))
+        if i0 + len(k) <= len(pcm):
+            pcm[i0 : i0 + len(k)] += 0.85 * np.sin(2 * np.pi * 60 * k / sr) * np.exp(-k / 1400.0)
+
+    m_br = (t_arr >= 8.0) & (t_arr < 10.0)
+    pcm[m_br] += 0.25 * np.sin(2 * np.pi * 800 * t_arr[m_br])
+
+    detected = detect_pure_kick_times(pcm, sr)
+    assert [k for k in detected if 0.0 <= k <= 3.3] == []
+    assert [k for k in detected if 8.2 <= k <= 9.8] == []
+    for target in [*k1, *k2]:
+        assert any(abs(d - target) < 0.04 for d in detected)
+
+    tl = build_dual_photo_timeline(
+        duration_sec=12.0,
+        drop_time=3.5,
+        beat_times=[],
+        motion_grid_times=[0.0, 0.5, 1.0, 1.5, 2.0, 2.5, 3.0, 3.5],
+        kick_times=detected,
+        bpm=120,
+    )
+    for ts in (0.5, 1.0, 1.5, 2.0, 2.5, 3.0):
+        assert evaluate_dual_photo_frame(tl, ts)["blackFlashAlpha"] == 0.0
+    for ts in (8.6, 9.0, 9.4, 9.8):
+        st_g = evaluate_dual_photo_frame(tl, ts)
+        assert st_g["blackFlashAlpha"] == 0.0 and st_g["offsetY"] == 0.0
+
+    p0 = evaluate_dual_photo_frame(tl, 3.5)
+    ph = evaluate_dual_photo_frame(tl, 3.5 + 0.5 * (12.0 - 3.5))
+    p1 = evaluate_dual_photo_frame(tl, 12.0)
+    assert abs(p0["rotationRad"] * 180.0 / 3.14159265 - 2.0) < 0.05 and abs(p0["visualZoom"] - 1.10) < 1e-3
+    assert abs(ph["rotationRad"] * 180.0 / 3.14159265) < 0.05 and abs(ph["visualZoom"] - 1.05) < 1e-3
+    assert abs(p1["rotationRad"] * 180.0 / 3.14159265 - (-2.0)) < 0.05 and abs(p1["visualZoom"] - 1.00) < 1e-3
 
 
 def test_pc_bass_kick_analyzer_detects_kicks_and_drop(tmp_path: Path):

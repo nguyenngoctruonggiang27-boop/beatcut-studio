@@ -53,6 +53,7 @@
     dualBeatTimes: [],
     dualPhoto1KeyTimes: [],
     dualPhoto2BeatTimes: [],
+    dualKickTimes: [],
     dualBpm: 124,
     dualDropTime: 6.0,
     dualCurrentTimeSec: 0,
@@ -414,13 +415,8 @@
   }
 
   function formatDualBeatSummary() {
-    const uniq = Array.from(
-      new Set([...appState.dualPhoto1KeyTimes, ...appState.dualPhoto2BeatTimes].map((t) => Number(t.toFixed(3))))
-    ).sort((a, b) => a - b);
-    const intervals = Math.max(1, uniq.length - 1);
-    const span = uniq.length >= 2 ? uniq[uniq.length - 1] - uniq[0] : appState.dualDurationSec;
-    const avgStep = span / intervals;
-    return `${uniq.length} keyframes • ~${avgStep.toFixed(2)}s/nhịp · ${appState.dualBpm} BPM · Drop: ${appState.dualDropTime.toFixed(1)}s`;
+    const nKick = appState.dualKickTimes.length;
+    return `${nKick} nhịp Kick thật · ${appState.dualBpm} BPM · Drop: ${appState.dualDropTime.toFixed(1)}s`;
   }
 
   function drawDualKeyframeTimeline() {
@@ -464,19 +460,10 @@
       }
     }
 
-    for (const t of appState.dualPhoto1KeyTimes) {
+    for (const t of appState.dualKickTimes) {
       if (t <= 0.01 || Math.abs(t - appState.dualDropTime) < 0.03) continue;
       const x = (t / dur) * w;
-      ctx.fillStyle = "#00e5a0";
-      ctx.fillRect(x - 1, 6, 2, h - 12);
-      ctx.beginPath();
-      ctx.arc(x, 8, 3, 0, Math.PI * 2);
-      ctx.fill();
-    }
-    for (const t of appState.dualPhoto2BeatTimes) {
-      if (Math.abs(t - appState.dualDropTime) < 0.03) continue;
-      const x = (t / dur) * w;
-      ctx.fillStyle = "#38bdf8";
+      ctx.fillStyle = t < appState.dualDropTime ? "#00e5a0" : "#38bdf8";
       ctx.fillRect(x - 1, 6, 2, h - 12);
       ctx.beginPath();
       ctx.arc(x, 8, 3, 0, Math.PI * 2);
@@ -508,11 +495,13 @@
         appState.dualBpm = g.bpm;
         appState.dualPhoto1KeyTimes = g.photo1KeyTimes;
         appState.dualPhoto2BeatTimes = g.photo2BeatTimes;
+        appState.dualKickTimes = [];
         appState.dualBeatTimes = g.beatTimes;
       } else {
         appState.dualBeatTimes = [];
         appState.dualPhoto1KeyTimes = [];
         appState.dualPhoto2BeatTimes = [];
+        appState.dualKickTimes = [];
       }
       startSlider.value = "0";
       $("dual-music-start-val").textContent = "0:00.0";
@@ -531,6 +520,7 @@
     appState.dualBpm = sliced.bpm || 130;
     appState.dualPhoto1KeyTimes = sliced.photo1KeyTimes || [];
     appState.dualPhoto2BeatTimes = sliced.photo2BeatTimes || [];
+    appState.dualKickTimes = sliced.kickTimes || [];
     appState.dualBeatTimes = sliced.beatTimes;
     appState.dualDropTime = Math.min(Number(dropSlider.max), Math.max(0.5, sliced.dropTime));
 
@@ -600,6 +590,8 @@
       beatTimes: appState.dualBeatTimes,
       photo1KeyTimes: appState.dualPhoto1KeyTimes,
       photo2BeatTimes: appState.dualPhoto2BeatTimes,
+      motionGridTimes: appState.dualPhoto1KeyTimes,
+      kickTimes: appState.dualKickTimes,
       bpm: appState.dualBpm,
       pulseStrength: $("dual-pulse-strength")?.value || "medium",
       flashIntensity: appState.dualFlashPercent / 24,
@@ -1192,6 +1184,8 @@
             beatTimes: appState.dualBeatTimes,
             photo1KeyTimes: appState.dualPhoto1KeyTimes,
             photo2BeatTimes: appState.dualPhoto2BeatTimes,
+            motionGridTimes: appState.dualPhoto1KeyTimes,
+            kickTimes: appState.dualKickTimes,
             bpm: appState.dualBpm,
             dropTime: appState.dualDropTime,
             pulseStrength,
@@ -1253,6 +1247,7 @@
         fd.append("beat_times", JSON.stringify(appState.dualBeatTimes));
         fd.append("photo1_key_times", JSON.stringify(appState.dualPhoto1KeyTimes));
         fd.append("photo2_beat_times", JSON.stringify(appState.dualPhoto2BeatTimes));
+        fd.append("kick_times", JSON.stringify(appState.dualKickTimes));
         fd.append("bpm", String(appState.dualBpm || 130));
         fd.append("drop_time", String(appState.dualDropTime));
         fd.append("pulse_strength", pulseStrength);
@@ -1697,35 +1692,15 @@
         const clickT = Number((ratio * appState.dualDurationSec).toFixed(2));
         appState.dualCurrentTimeSec = clickT;
         if (clickT >= 0.14 && clickT <= appState.dualDurationSec - 0.14 && Math.abs(clickT - appState.dualDropTime) > 0.14) {
-          if (clickT < appState.dualDropTime) {
-            const hit = appState.dualPhoto1KeyTimes.findIndex(
-              (t, idx) => idx > 0 && idx < appState.dualPhoto1KeyTimes.length - 1 && Math.abs(t - clickT) <= 0.14
-            );
-            if (hit >= 0) {
-              const removed = appState.dualPhoto1KeyTimes[hit];
-              appState.dualPhoto1KeyTimes = appState.dualPhoto1KeyTimes.filter((_, idx) => idx !== hit);
-              showToast(`Đã xóa keyframe tại ${removed.toFixed(2)}s`);
-            } else {
-              appState.dualPhoto1KeyTimes = [...appState.dualPhoto1KeyTimes, clickT].sort((a, b) => a - b);
-              showToast(`Đã thêm keyframe Ảnh 1 tại ${clickT.toFixed(2)}s`);
-            }
+          const hit = appState.dualKickTimes.findIndex((t) => Math.abs(t - clickT) <= 0.14);
+          if (hit >= 0) {
+            const removed = appState.dualKickTimes[hit];
+            appState.dualKickTimes = appState.dualKickTimes.filter((_, idx) => idx !== hit);
+            showToast(`Đã xóa nhịp Kick tại ${removed.toFixed(2)}s`);
           } else {
-            const hit = appState.dualPhoto2BeatTimes.findIndex(
-              (t, idx) => idx > 0 && Math.abs(t - clickT) <= 0.14
-            );
-            if (hit >= 0) {
-              const removed = appState.dualPhoto2BeatTimes[hit];
-              appState.dualPhoto2BeatTimes = appState.dualPhoto2BeatTimes.filter((_, idx) => idx !== hit);
-              showToast(`Đã xóa keyframe tại ${removed.toFixed(2)}s`);
-            } else {
-              appState.dualPhoto2BeatTimes = [...appState.dualPhoto2BeatTimes, clickT].sort((a, b) => a - b);
-              showToast(`Đã thêm keyframe Ảnh 2 tại ${clickT.toFixed(2)}s`);
-            }
+            appState.dualKickTimes = [...appState.dualKickTimes, clickT].sort((a, b) => a - b);
+            showToast(`Đã thêm nhịp Kick tại ${clickT.toFixed(2)}s`);
           }
-          appState.dualBeatTimes = [
-            ...appState.dualPhoto1KeyTimes.filter((t) => t > 0.33 && t < appState.dualDropTime - 0.05),
-            ...appState.dualPhoto2BeatTimes,
-          ];
           $("dual-beat-info").textContent = formatDualBeatSummary();
         }
         drawDualKeyframeTimeline();

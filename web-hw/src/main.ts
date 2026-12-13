@@ -101,6 +101,7 @@ interface AppState {
   dualBeatTimes: number[];
   dualPhoto1KeyTimes: number[];
   dualPhoto2BeatTimes: number[];
+  dualKickTimes: number[];
   dualBpm: number;
   dualDropTime: number;
   dualDurationSec: number;
@@ -145,6 +146,7 @@ const state: AppState = {
   dualBeatTimes: [],
   dualPhoto1KeyTimes: [],
   dualPhoto2BeatTimes: [],
+  dualKickTimes: [],
   dualBpm: 124,
   dualDropTime: 6.0,
   dualDurationSec: 15.0,
@@ -342,6 +344,8 @@ function renderDualPreviewFrame(tSec?: number): void {
     beatTimes: state.dualBeatTimes,
     photo1KeyTimes: state.dualPhoto1KeyTimes,
     photo2BeatTimes: state.dualPhoto2BeatTimes,
+    motionGridTimes: state.dualPhoto1KeyTimes,
+    kickTimes: state.dualKickTimes,
     bpm: state.dualBpm,
     pulseStrength: $<HTMLSelectElement>("dual-pulse-strength").value as PulseStrength,
     flashIntensity: state.dualFlashPercent / 24,
@@ -629,13 +633,8 @@ function switchMode(mode: AppMode): void {
 }
 
 function formatDualBeatSummary(): string {
-  const uniq = Array.from(
-    new Set([...state.dualPhoto1KeyTimes, ...state.dualPhoto2BeatTimes].map((t) => Number(t.toFixed(3))))
-  ).sort((a, b) => a - b);
-  const intervals = Math.max(1, uniq.length - 1);
-  const span = uniq.length >= 2 ? uniq[uniq.length - 1] - uniq[0] : state.dualDurationSec;
-  const avgStep = span / intervals;
-  return `${uniq.length} keyframes • ~${avgStep.toFixed(2)}s/nhịp · ${state.dualBpm} BPM · Drop: ${state.dualDropTime.toFixed(1)}s`;
+  const nKick = state.dualKickTimes.length;
+  return `${nKick} nhịp Kick thật · ${state.dualBpm} BPM · Drop: ${state.dualDropTime.toFixed(1)}s`;
 }
 
 function drawDualKeyframeTimeline(): void {
@@ -683,22 +682,11 @@ function drawDualKeyframeTimeline(): void {
     }
   }
 
-  // Draw Photo 1 keyframe ticks (green)
-  for (const t of state.dualPhoto1KeyTimes) {
+  // Draw ONLY true pure Kick markers (green in Photo 1, cyan in Photo 2); drumless sections stay empty
+  for (const t of state.dualKickTimes) {
     if (t <= 0.01 || Math.abs(t - state.dualDropTime) < 0.03) continue;
     const x = (t / dur) * w;
-    ctx.fillStyle = "#00e5a0";
-    ctx.fillRect(x - 1, 6, 2, h - 12);
-    ctx.beginPath();
-    ctx.arc(x, 8, 3, 0, Math.PI * 2);
-    ctx.fill();
-  }
-
-  // Draw Photo 2 beat ticks (cyan)
-  for (const t of state.dualPhoto2BeatTimes) {
-    if (Math.abs(t - state.dualDropTime) < 0.03) continue;
-    const x = (t / dur) * w;
-    ctx.fillStyle = "#38bdf8";
+    ctx.fillStyle = t < state.dualDropTime ? "#00e5a0" : "#38bdf8";
     ctx.fillRect(x - 1, 6, 2, h - 12);
     ctx.beginPath();
     ctx.arc(x, 8, 3, 0, Math.PI * 2);
@@ -730,6 +718,7 @@ function applyDualWindowFromOffset(offsetSec: number, preferredGlobalDrop?: numb
     state.dualBpm = fallbackGrid.bpm;
     state.dualPhoto1KeyTimes = fallbackGrid.photo1KeyTimes;
     state.dualPhoto2BeatTimes = fallbackGrid.photo2BeatTimes;
+    state.dualKickTimes = [];
     state.dualBeatTimes = fallbackGrid.beatTimes;
     startSlider.value = "0";
     $("dual-music-start-val").textContent = "0:00.0";
@@ -748,6 +737,7 @@ function applyDualWindowFromOffset(offsetSec: number, preferredGlobalDrop?: numb
   state.dualBpm = sliced.bpm;
   state.dualPhoto1KeyTimes = sliced.photo1KeyTimes;
   state.dualPhoto2BeatTimes = sliced.photo2BeatTimes;
+  state.dualKickTimes = sliced.kickTimes;
   state.dualBeatTimes = sliced.beatTimes;
   state.dualDropTime = Math.min(Number(dropSlider.max), Math.max(0.5, sliced.dropTime));
 
@@ -1318,35 +1308,15 @@ function wireEvents(): void {
     const clickT = Number((ratio * state.dualDurationSec).toFixed(2));
     state.dualCurrentTimeSec = clickT;
     if (clickT >= 0.14 && clickT <= state.dualDurationSec - 0.14 && Math.abs(clickT - state.dualDropTime) > 0.14) {
-      if (clickT < state.dualDropTime) {
-        const hit = state.dualPhoto1KeyTimes.findIndex(
-          (t, idx) => idx > 0 && idx < state.dualPhoto1KeyTimes.length - 1 && Math.abs(t - clickT) <= 0.14
-        );
-        if (hit >= 0) {
-          const removed = state.dualPhoto1KeyTimes[hit];
-          state.dualPhoto1KeyTimes = state.dualPhoto1KeyTimes.filter((_, idx) => idx !== hit);
-          showToast(`Đã xóa keyframe tại ${removed.toFixed(2)}s`);
-        } else {
-          state.dualPhoto1KeyTimes = [...state.dualPhoto1KeyTimes, clickT].sort((a, b) => a - b);
-          showToast(`Đã thêm keyframe Ảnh 1 tại ${clickT.toFixed(2)}s`);
-        }
+      const hit = state.dualKickTimes.findIndex((t) => Math.abs(t - clickT) <= 0.14);
+      if (hit >= 0) {
+        const removed = state.dualKickTimes[hit];
+        state.dualKickTimes = state.dualKickTimes.filter((_, idx) => idx !== hit);
+        showToast(`Đã xóa nhịp Kick tại ${removed.toFixed(2)}s`);
       } else {
-        const hit = state.dualPhoto2BeatTimes.findIndex(
-          (t, idx) => idx > 0 && Math.abs(t - clickT) <= 0.14
-        );
-        if (hit >= 0) {
-          const removed = state.dualPhoto2BeatTimes[hit];
-          state.dualPhoto2BeatTimes = state.dualPhoto2BeatTimes.filter((_, idx) => idx !== hit);
-          showToast(`Đã xóa keyframe tại ${removed.toFixed(2)}s`);
-        } else {
-          state.dualPhoto2BeatTimes = [...state.dualPhoto2BeatTimes, clickT].sort((a, b) => a - b);
-          showToast(`Đã thêm keyframe Ảnh 2 tại ${clickT.toFixed(2)}s`);
-        }
+        state.dualKickTimes = [...state.dualKickTimes, clickT].sort((a, b) => a - b);
+        showToast(`Đã thêm nhịp Kick tại ${clickT.toFixed(2)}s`);
       }
-      state.dualBeatTimes = [
-        ...state.dualPhoto1KeyTimes.filter((t) => t > 0.33 && t < state.dualDropTime - 0.05),
-        ...state.dualPhoto2BeatTimes,
-      ];
       $("dual-beat-info").textContent = formatDualBeatSummary();
     }
     drawDualKeyframeTimeline();
@@ -1777,6 +1747,8 @@ function wireEvents(): void {
         beatTimes: state.dualBeatTimes,
         photo1KeyTimes: state.dualPhoto1KeyTimes,
         photo2BeatTimes: state.dualPhoto2BeatTimes,
+        motionGridTimes: state.dualPhoto1KeyTimes,
+        kickTimes: state.dualKickTimes,
         bpm: state.dualBpm,
         dropTime: state.dualDropTime,
         pulseStrength: $<HTMLSelectElement>("dual-pulse-strength").value as PulseStrength,

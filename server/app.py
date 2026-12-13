@@ -1466,6 +1466,7 @@ async def api_dual_photo_export(
     beat_times: str = Form("[]"),
     photo1_key_times: str = Form("[]"),
     photo2_beat_times: str = Form("[]"),
+    kick_times: str = Form(""),
     bpm: float = Form(0.0),
     drop_time: float = Form(6.0),
     pulse_strength: PulseStrength = Form("medium"),
@@ -1517,6 +1518,7 @@ async def api_dual_photo_export(
         beats = [float(x) for x in json.loads(beat_times or "[]")]
         p1_keys = [float(x) for x in json.loads(photo1_key_times or "[]")]
         p2_beats = [float(x) for x in json.loads(photo2_beat_times or "[]")]
+        k_times = [float(x) for x in json.loads(kick_times)] if (kick_times or "").strip() else None
 
         state.set_progress("dual_photo", 5.0, "Đang render FFmpeg PC 2 Ảnh Theo Nhịp...", sid=sid)
         state.add_log(f"Xuất 2 Ảnh Theo Nhịp bằng FFmpeg PC ({quality}, {duration_sec:.1f}s)...", sid=sid)
@@ -1536,6 +1538,8 @@ async def api_dual_photo_export(
                 beat_times=beats,
                 photo1_key_times=p1_keys or None,
                 photo2_beat_times=p2_beats or None,
+                motion_grid_times=p1_keys or None,
+                kick_times=k_times,
                 bpm=float(bpm) if bpm > 10 else None,
                 drop_time=float(drop_time),
                 pulse_strength=pulse_strength,

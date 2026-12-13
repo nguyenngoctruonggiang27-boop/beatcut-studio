@@ -467,6 +467,8 @@ export async function exportDualPhotoVideo(opts: DualPhotoExportOptions): Promis
     beatTimes: opts.beatTimes,
     photo1KeyTimes: opts.photo1KeyTimes,
     photo2BeatTimes: opts.photo2BeatTimes,
+    motionGridTimes: opts.motionGridTimes,
+    kickTimes: opts.kickTimes,
     bpm: opts.bpm,
     pulseStrength: opts.pulseStrength ?? "medium",
     flashIntensity: opts.flashIntensity ?? 1.0,

@@ -72,6 +72,9 @@ export interface FullTrackDualAnalysis {
   beatTimes: number[];
   photo1KeyTimes: number[];
   photo2BeatTimes: number[];
+  motionGridTimes: number[];
+  kickTimes: number[];
+  allKickTimes: number[];
   allBeatTimes: number[];
   dropCandidates: DualDropCandidate[];
   activeCandidateIndex: number;
@@ -129,6 +132,8 @@ export interface BeatChoreography {
   beatTimes: number[];
   photo1KeyTimes?: number[];
   photo2BeatTimes?: number[];
+  motionGridTimes?: number[];
+  kickTimes?: number[];
   bpm?: number;
   dropTime: number;
 }
@@ -153,6 +158,7 @@ export interface DualPhotoTimeline {
   photo1Keyframes: DualPhotoKeyframe[];
   photo1FlashTimes: number[];
   photo2BeatTimes: number[];
+  kickTimes: number[];
 }
 
 export interface DualPhotoFrameState {
@@ -274,6 +280,8 @@ export interface DualPhotoExportOptions {
   beatTimes: number[];
   photo1KeyTimes?: number[];
   photo2BeatTimes?: number[];
+  motionGridTimes?: number[];
+  kickTimes?: number[];
   bpm?: number;
   dropTime: number;
   pulseStrength?: PulseStrength;

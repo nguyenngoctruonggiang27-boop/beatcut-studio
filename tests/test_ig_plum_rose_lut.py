@@ -173,7 +173,7 @@ def test_preview_frame_endpoint_and_pwa_frontend(tmp_path: Path) -> None:
             safe_delete_temp(uploaded_path)
 
     sw_txt = (PROJECT_ROOT / "webui" / "sw.js").read_text(encoding="utf-8")
-    assert "beatcut-pwa-v11" in sw_txt
+    assert "beatcut-pwa-v12" in sw_txt
 
     html_txt = (PROJECT_ROOT / "webui" / "index.html").read_text(encoding="utf-8")
     idx_plum = html_txt.find('value="ig_plum_rose_matte"')
