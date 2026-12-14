@@ -1,7 +1,19 @@
 {
   "version": 1,
-  "referenceCount": 2,
+  "referenceCount": 13,
   "samples": [
+    {
+      "filename": "06147e98-1015-4185-b129-93eccd42d215.mp4",
+      "durationSec": 16.2,
+      "fps": 29.0,
+      "introFadeSec": 0.65,
+      "measuredDriftUvX": 0.016,
+      "measuredDriftUvY": 0.0094,
+      "measuredExposureDip": 0.162,
+      "dropVisualSec": 2.655,
+      "dropOffsetMs": -304.9,
+      "beatPeriodSec": 0.3448
+    },
     {
       "filename": "0890e4c8-5a8c-4aea-b671-d7e7aba02017.mp4",
       "durationSec": 22.1,
@@ -9,6 +21,7 @@
       "introFadeSec": 0.5,
       "measuredDriftUvX": 0.016,
       "measuredDriftUvY": 0.0133,
+      "measuredExposureDip": 0.176,
       "dropVisualSec": 8.033,
       "dropOffsetMs": 16.7,
       "beatPeriodSec": 0.3667
@@ -20,21 +33,143 @@
       "introFadeSec": 0.65,
       "measuredDriftUvX": 0.0097,
       "measuredDriftUvY": 0.0125,
+      "measuredExposureDip": 0.178,
       "dropVisualSec": 8.733,
       "dropOffsetMs": 326.7,
       "beatPeriodSec": 0.3667
+    },
+    {
+      "filename": "462cfb2e-7948-4733-9d60-a51bfe9896e4.mp4",
+      "durationSec": 16.57,
+      "fps": 30.0,
+      "introFadeSec": 0.65,
+      "measuredDriftUvX": 0.016,
+      "measuredDriftUvY": 0.0147,
+      "measuredExposureDip": 0.19,
+      "dropVisualSec": 2.7,
+      "dropOffsetMs": 140.0,
+      "beatPeriodSec": 0.4333
+    },
+    {
+      "filename": "5511dda6-dc26-4ec3-9657-2984400bd2ff.mp4",
+      "durationSec": 19.77,
+      "fps": 30.0,
+      "introFadeSec": 0.65,
+      "measuredDriftUvX": 0.0151,
+      "measuredDriftUvY": 0.016,
+      "measuredExposureDip": 0.202,
+      "dropVisualSec": 10.4,
+      "dropOffsetMs": 140.0,
+      "beatPeriodSec": 0.3667
+    },
+    {
+      "filename": "5c0a2cf8-1398-48e8-a0fc-fac308d1b486.mp4",
+      "durationSec": 21.27,
+      "fps": 30.0,
+      "introFadeSec": 0.65,
+      "measuredDriftUvX": 0.006,
+      "measuredDriftUvY": 0.0091,
+      "measuredExposureDip": 0.189,
+      "dropVisualSec": 6.733,
+      "dropOffsetMs": 6.7,
+      "beatPeriodSec": 0.3667
+    },
+    {
+      "filename": "6127e276-d15a-4ab0-a79e-0d6ab733a43b.mp4",
+      "durationSec": 18.7,
+      "fps": 30.0,
+      "introFadeSec": 0.65,
+      "measuredDriftUvX": 0.01,
+      "measuredDriftUvY": 0.0118,
+      "measuredExposureDip": 0.187,
+      "dropVisualSec": 6.667,
+      "dropOffsetMs": 3.3,
+      "beatPeriodSec": 0.3667
+    },
+    {
+      "filename": "9094fc43-4d39-46e0-a643-3406c9bdd129.mp4",
+      "durationSec": 18.0,
+      "fps": 30.0,
+      "introFadeSec": 0.65,
+      "measuredDriftUvX": 0.016,
+      "measuredDriftUvY": 0.0087,
+      "measuredExposureDip": 0.24,
+      "dropVisualSec": 3.6,
+      "dropOffsetMs": 30.0,
+      "beatPeriodSec": 0.4667
+    },
+    {
+      "filename": "92f8f423-f408-46e7-b2cb-a33cb27bb315.mp4",
+      "durationSec": 19.07,
+      "fps": 30.0,
+      "introFadeSec": 0.65,
+      "measuredDriftUvX": 0.016,
+      "measuredDriftUvY": 0.016,
+      "measuredExposureDip": 0.174,
+      "dropVisualSec": 6.1,
+      "dropOffsetMs": -30.0,
+      "beatPeriodSec": 0.3667
+    },
+    {
+      "filename": "97470209-00ee-4bf8-b17c-1db0a6a5c590.mp4",
+      "durationSec": 19.87,
+      "fps": 30.0,
+      "introFadeSec": 0.667,
+      "measuredDriftUvX": 0.0132,
+      "measuredDriftUvY": 0.0068,
+      "measuredExposureDip": 0.151,
+      "dropVisualSec": 5.6,
+      "dropOffsetMs": -150.0,
+      "beatPeriodSec": 0.3667
+    },
+    {
+      "filename": "9b4df784-b602-40a3-809f-00ff6ab27944.mp4",
+      "durationSec": 16.77,
+      "fps": 30.0,
+      "introFadeSec": 0.65,
+      "measuredDriftUvX": 0.016,
+      "measuredDriftUvY": 0.0141,
+      "measuredExposureDip": 0.143,
+      "dropVisualSec": 3.2,
+      "dropOffsetMs": 110.0,
+      "beatPeriodSec": 0.4333
+    },
+    {
+      "filename": "c281a52e-93e8-4076-ab2c-c83202700437.mp4",
+      "durationSec": 21.57,
+      "fps": 30.0,
+      "introFadeSec": 0.65,
+      "measuredDriftUvX": 0.0096,
+      "measuredDriftUvY": 0.0072,
+      "measuredExposureDip": 0.228,
+      "dropVisualSec": 7.567,
+      "dropOffsetMs": -356.7,
+      "beatPeriodSec": 0.3667
+    },
+    {
+      "filename": "ddb3117c-d6e1-4445-b2f5-af53776c3353.mp4",
+      "durationSec": 15.57,
+      "fps": 30.0,
+      "introFadeSec": 0.65,
+      "measuredDriftUvX": 0.015,
+      "measuredDriftUvY": 0.0105,
+      "measuredExposureDip": 0.23,
+      "dropVisualSec": 1.667,
+      "dropOffsetMs": -126.7,
+      "beatPeriodSec": 0.4333
     }
   ],
   "calibratedDefaults": {
-    "introFadeSec": 0.575,
+    "introFadeSec": 0.65,
     "introBlur": 0.018,
-    "photo1DriftX": 0.012,
-    "photo1DriftY": 0.0105,
+    "photo1DriftX": 0.014,
+    "photo1DriftY": 0.0118,
     "photo1StepBeats": 2,
-    "exposurePeakAlpha": 0.19,
+    "exposurePeakAlpha": 0.187,
     "exposureDecayExp": 1.65,
     "doubleFlashMaxRgbSplit": 0.0042,
     "filmGrainStrength": 0.018,
-    "maxMicroSnapMs": 18
+    "maxMicroSnapMs": 18,
+    "medianDropOffsetMs": 6.7
   }
 }

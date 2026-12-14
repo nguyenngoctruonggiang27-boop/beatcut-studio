@@ -57,14 +57,18 @@ export function easeOutSmoothCapCut(u: number): number {
 const BP_DEFAULTS = referenceBlueprint?.calibratedDefaults ?? {
   introFadeSec: 0.65,
   introBlur: 0.018,
-  photo1DriftX: 0.011,
-  photo1DriftY: 0.0095,
-  exposurePeakAlpha: 0.19,
+  photo1DriftX: 0.014,
+  photo1DriftY: 0.0118,
+  exposurePeakAlpha: 0.187,
   exposureDecayExp: 1.65,
 };
 
-const BASE_DRIFT_X = Math.min(0.011, Math.max(0.008, BP_DEFAULTS.photo1DriftX ?? 0.011));
-const BASE_DRIFT_Y = Math.min(0.0095, Math.max(0.007, BP_DEFAULTS.photo1DriftY ?? 0.0095));
+const INTRO_FADE_SEC = Math.min(0.75, Math.max(0.50, BP_DEFAULTS.introFadeSec ?? 0.65));
+const INTRO_BLUR_AMP = Math.min(0.022, Math.max(0.015, BP_DEFAULTS.introBlur ?? 0.018));
+const BASE_DRIFT_X = Math.min(0.016, Math.max(0.008, BP_DEFAULTS.photo1DriftX ?? 0.014));
+const BASE_DRIFT_Y = Math.min(0.016, Math.max(0.007, BP_DEFAULTS.photo1DriftY ?? 0.0118));
+const BASE_EXPOSURE_PEAK = Math.min(0.22, Math.max(0.16, BP_DEFAULTS.exposurePeakAlpha ?? 0.187));
+const EXPOSURE_DECAY_EXP = Math.min(2.0, Math.max(1.3, BP_DEFAULTS.exposureDecayExp ?? 1.65));
 
 // CapCut Plus (+) Keyframe sequence alternating gently through Center:
 // Center -> Left -> Center -> Right -> Center -> Up -> Center -> Down -> repeat
@@ -461,7 +465,7 @@ function computeKickBlackOverlay(
   if (elapsed < 0 || elapsed > fadeDur) return 0;
 
   const u = clamp01(elapsed / Math.max(1e-4, fadeDur));
-  return peakAlpha * Math.pow(1.0 - u, 1.65);
+  return peakAlpha * Math.pow(1.0 - u, EXPOSURE_DECAY_EXP);
 }
 
 export function evaluateDualPhotoFrame(
@@ -472,7 +476,7 @@ export function evaluateDualPhotoFrame(
   const t = Math.max(0, Math.min(dur, tSec));
   const cutT = timeline.dropTime;
   const flashScale = timeline.flashIntensity ?? 1.0;
-  const peakAlpha = Math.max(0, Math.min(0.40, 0.19 * flashScale));
+  const peakAlpha = Math.max(0, Math.min(0.40, BASE_EXPOSURE_PEAK * flashScale));
   const blurAngle = 0.42;
 
   const tStyle: TransitionStyle = timeline.transitionStyle ?? "double_flash";
@@ -493,11 +497,11 @@ export function evaluateDualPhotoFrame(
   const photo2Filtered = !timeline.photo2KeepOriginalColor;
 
   if (t < cutT) {
-    // -------------------- SEGMENT 1: PHOTO 1 (CALM FILM DRIFT + 0.65s SMOOTH FADE-IN) --------------------
-    const introDur = 0.65;
+    // -------------------- SEGMENT 1: PHOTO 1 (CALM FILM DRIFT + CALIBRATED SMOOTH FADE-IN) --------------------
+    const introDur = INTRO_FADE_SEC;
     const introU = t < introDur ? outCubic(t / introDur) : 1.0;
     const fadeAlpha = introU;
-    const introBlur = t < introDur ? 0.018 * (1.0 - introU) : 0;
+    const introBlur = t < introDur ? INTRO_BLUR_AMP * (1.0 - introU) : 0;
 
     // Gentle Plus (+) drift over slow beats using smooth Bezier (0.22, 0.88, 0.36, 1.0)
     const kfs = timeline.photo1Keyframes;

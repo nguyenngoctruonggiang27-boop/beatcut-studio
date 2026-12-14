@@ -104,10 +104,12 @@ def _analyze_single_video(mp4_path: Path, ffmpeg_bin: str) -> dict[str, Any]:
             aud_peak_sec = (a0 + int(np.argmax(flux[a0:a1]))) * 0.01
             drop_offset_ms = round((aud_peak_sec - drop_visual_sec) * 1000.0, 1)
 
-        # Photo 2 luma autocorrelation for beat period
+        # Photo 2 luma autocorrelation for beat period + optical exposure dip measurement
+        measured_dip = 0.19
         p2_s = min(len(luma_arr) - 10, int(round((drop_visual_sec + 0.4) * fps)))
         if len(luma_arr) - p2_s > int(1.5 * fps):
-            p2_sig = luma_arr[p2_s:] - np.mean(luma_arr[p2_s:])
+            p2_raw = luma_arr[p2_s:]
+            p2_sig = p2_raw - np.mean(p2_raw)
             best_lag = int(round(0.47 * fps))
             best_ac = -1e9
             for lag in range(max(4, int(round(0.36 * fps))), min(len(p2_sig) // 2, int(round(0.62 * fps)))):
@@ -117,6 +119,20 @@ def _analyze_single_video(mp4_path: Path, ffmpeg_bin: str) -> dict[str, Any]:
                     best_lag = lag
             beat_period_sec = round(best_lag / fps, 4)
 
+            step_w = max(5, best_lag)
+            rel_dips: list[float] = []
+            for j in range(0, len(p2_raw) - step_w + 1, max(3, step_w // 2)):
+                seg = p2_raw[j : j + step_w]
+                hi = float(np.max(seg))
+                lo = float(np.min(seg))
+                if hi > 25.0:
+                    rel_dips.append((hi - lo) / hi)
+            if rel_dips:
+                med_rel = float(np.median(rel_dips))
+                measured_dip = round(max(0.14, min(0.24, med_rel / 0.85)), 3)
+    else:
+        measured_dip = 0.19
+
     return {
         "filename": mp4_path.name,
         "durationSec": round(dur_sec, 2),
@@ -124,6 +140,7 @@ def _analyze_single_video(mp4_path: Path, ffmpeg_bin: str) -> dict[str, Any]:
         "introFadeSec": round(intro_fade_sec, 3),
         "measuredDriftUvX": round(min(0.016, max(0.006, max_uv_x)), 4),
         "measuredDriftUvY": round(min(0.016, max(0.006, max_uv_y)), 4),
+        "measuredExposureDip": measured_dip,
         "dropVisualSec": round(drop_visual_sec, 3),
         "dropOffsetMs": drop_offset_ms,
         "beatPeriodSec": beat_period_sec,
@@ -133,28 +150,43 @@ def _analyze_single_video(mp4_path: Path, ffmpeg_bin: str) -> dict[str, Any]:
 def main() -> None:
     ffmpeg_bin = _find_ffmpeg()
     videos = sorted(REFERENCE_DIR.glob("*.mp4")) if REFERENCE_DIR.is_dir() else []
-    samples = [_analyze_single_video(p, ffmpeg_bin) for p in videos]
+    print(f"Scanning {len(videos)} reference MP4 file(s) in {REFERENCE_DIR}:")
+    samples: list[dict[str, Any]] = []
+    for idx, p in enumerate(videos, start=1):
+        res = _analyze_single_video(p, ffmpeg_bin)
+        samples.append(res)
+        if "error" in res:
+            print(f"  [{idx:02d}/{len(videos):02d}] {p.name} -> ERROR: {res['error']}")
+        else:
+            print(
+                f"  [{idx:02d}/{len(videos):02d}] {res['filename']} | dur={res['durationSec']}s "
+                f"fade={res['introFadeSec']}s drift=({res['measuredDriftUvX']:.4f}, {res['measuredDriftUvY']:.4f}) "
+                f"dip={res['measuredExposureDip']:.3f} dropOff={res['dropOffsetMs']:+.1f}ms beat={res['beatPeriodSec']:.4f}s"
+            )
     valid = [s for s in samples if "error" not in s]
 
     avg_fade = float(np.median([s["introFadeSec"] for s in valid])) if valid else 0.65
     avg_dx = float(np.median([s["measuredDriftUvX"] for s in valid])) if valid else 0.011
     avg_dy = float(np.median([s["measuredDriftUvY"] for s in valid])) if valid else 0.0095
+    avg_dip = float(np.median([s["measuredExposureDip"] for s in valid])) if valid else 0.19
+    med_drop_off = float(np.median([s["dropOffsetMs"] for s in valid])) if valid else 0.0
 
     blueprint = {
         "version": 1,
         "referenceCount": len(valid),
         "samples": samples,
         "calibratedDefaults": {
-            "introFadeSec": round(max(0.55, min(0.75, avg_fade)), 3),
-            "introBlur": 0.018,
-            "photo1DriftX": round(min(0.016, max(0.009, min(0.012, avg_dx))), 4),
-            "photo1DriftY": round(min(0.016, max(0.008, min(0.0105, avg_dy))), 4),
+            "introFadeSec": round(max(0.50, min(0.75, avg_fade)), 3),
+            "introBlur": round(max(0.015, min(0.022, 0.018)), 3),
+            "photo1DriftX": round(min(0.014, max(0.009, avg_dx)), 4),
+            "photo1DriftY": round(min(0.012, max(0.008, avg_dy)), 4),
             "photo1StepBeats": 2,
-            "exposurePeakAlpha": 0.19,
+            "exposurePeakAlpha": round(max(0.16, min(0.22, avg_dip)), 3),
             "exposureDecayExp": 1.65,
             "doubleFlashMaxRgbSplit": 0.0042,
             "filmGrainStrength": 0.018,
             "maxMicroSnapMs": 18,
+            "medianDropOffsetMs": round(med_drop_off, 1),
         },
     }
     OUT_JSON.parent.mkdir(parents=True, exist_ok=True)

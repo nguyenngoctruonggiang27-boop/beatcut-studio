@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import json
 import math
 import os
 import subprocess
 import threading
 from pathlib import Path
-from typing import Callable, Literal
+from typing import Any, Callable, Literal
 
 import cv2
 import numpy as np
@@ -275,15 +276,51 @@ def _cubic_bezier_snap(x: float) -> float:
     return max(0.0, min(1.0, 1.0 - inv * inv * inv))
 
 
+def _load_reference_blueprint_defaults() -> dict[str, float]:
+    bp_path = Path(__file__).resolve().parent.parent / "web-hw" / "src" / "engine" / "referenceBlueprint.json"
+    defaults: dict[str, float] = {
+        "introFadeSec": 0.65,
+        "introBlur": 0.018,
+        "photo1DriftX": 0.014,
+        "photo1DriftY": 0.0118,
+        "exposurePeakAlpha": 0.187,
+        "exposureDecayExp": 1.65,
+    }
+    try:
+        if bp_path.is_file():
+            raw = json.loads(bp_path.read_text(encoding="utf-8")).get("calibratedDefaults", {})
+            if isinstance(raw, dict):
+                for k in list(defaults.keys()):
+                    if isinstance(raw.get(k), (int, float)):
+                        defaults[k] = float(raw[k])
+    except Exception:
+        pass
+    defaults["introFadeSec"] = min(0.75, max(0.50, defaults["introFadeSec"]))
+    defaults["introBlur"] = min(0.022, max(0.015, defaults["introBlur"]))
+    defaults["photo1DriftX"] = min(0.016, max(0.008, defaults["photo1DriftX"]))
+    defaults["photo1DriftY"] = min(0.016, max(0.007, defaults["photo1DriftY"]))
+    defaults["exposurePeakAlpha"] = min(0.22, max(0.16, defaults["exposurePeakAlpha"]))
+    defaults["exposureDecayExp"] = min(2.0, max(1.3, defaults["exposureDecayExp"]))
+    return defaults
+
+
+_BP = _load_reference_blueprint_defaults()
+_BASE_DRIFT_X = _BP["photo1DriftX"]
+_BASE_DRIFT_Y = _BP["photo1DriftY"]
+_INTRO_FADE_SEC = _BP["introFadeSec"]
+_INTRO_BLUR_AMP = _BP["introBlur"]
+_BASE_EXPOSURE_PEAK = _BP["exposurePeakAlpha"]
+_EXPOSURE_DECAY_EXP = _BP["exposureDecayExp"]
+
 _PHOTO1_PLUS_PATTERN: tuple[tuple[float, float], ...] = (
     (0.0, 0.0),
-    (-0.011, 0.0),
+    (-_BASE_DRIFT_X, 0.0),
     (0.0, 0.0),
-    (0.011, 0.0),
+    (_BASE_DRIFT_X, 0.0),
     (0.0, 0.0),
-    (0.0, 0.0095),
+    (0.0, _BASE_DRIFT_Y),
     (0.0, 0.0),
-    (0.0, -0.0095),
+    (0.0, -_BASE_DRIFT_Y),
 )
 
 
@@ -707,7 +744,7 @@ def _compute_kick_black_overlay(kick_times: list[float], t: float, bpm: float, p
     if elapsed < 0.0 or elapsed > fade_dur:
         return 0.0
     u = max(0.0, min(1.0, elapsed / max(1e-4, fade_dur)))
-    return peak_alpha * ((1.0 - u) ** 1.65)
+    return peak_alpha * ((1.0 - u) ** _EXPOSURE_DECAY_EXP)
 
 
 def evaluate_dual_photo_frame(timeline: dict[str, Any], t_sec: float) -> dict[str, Any]:
@@ -716,7 +753,7 @@ def evaluate_dual_photo_frame(timeline: dict[str, Any], t_sec: float) -> dict[st
     t = max(0.0, min(dur, float(t_sec)))
     cut_t = float(timeline["dropTime"])
     flash_scale = float(timeline.get("flashIntensity", 1.0))
-    peak_alpha = max(0.0, min(0.40, 0.19 * flash_scale))
+    peak_alpha = max(0.0, min(0.40, _BASE_EXPOSURE_PEAK * flash_scale))
     vignette_enabled = bool(timeline.get("vignetteEnabled", True))
     blur_angle = 0.42
 
@@ -733,9 +770,9 @@ def evaluate_dual_photo_frame(timeline: dict[str, Any], t_sec: float) -> dict[st
     photo2_filtered = not timeline.get("photo2KeepOriginalColor", True)
 
     if t < cut_t:
-        intro_u = _out_cubic(t / 0.65) if t < 0.65 else 1.0
+        intro_u = _out_cubic(t / _INTRO_FADE_SEC) if t < _INTRO_FADE_SEC else 1.0
         fade_alpha = intro_u
-        intro_blur = 0.018 * (1.0 - intro_u) if t < 0.65 else 0.0
+        intro_blur = _INTRO_BLUR_AMP * (1.0 - intro_u) if t < _INTRO_FADE_SEC else 0.0
 
         kfs = timeline["photo1Keyframes"]
         offset_x, offset_y = 0.0, 0.0

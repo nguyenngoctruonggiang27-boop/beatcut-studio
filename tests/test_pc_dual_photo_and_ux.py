@@ -65,16 +65,16 @@ def test_blur_pulse_state_and_film_vintage_sharp_filter():
     assert 0.75 < evaluate_dual_photo_frame(tl_med, 0.33)["fadeAlpha"] < 1.0
     assert evaluate_dual_photo_frame(tl_med, 0.65)["fadeAlpha"] == 1.0
 
-    # Calm Photo 1 Bezier Ease-Out (>45% moved by u=0.25 on 0.45->0.90) + Optical Exposure Dip (default 19%)
+    # Calm Photo 1 Bezier Ease-Out (>45% moved by u=0.25 on 0.45->0.90) + Optical Exposure Dip (~18.7%)
     st_u25 = evaluate_dual_photo_frame(tl_med, 0.45 + 0.25 * 0.45)
-    assert abs((st_u25["offsetX"] - (-0.011)) / 0.011) > 0.45
-    assert abs(evaluate_dual_photo_frame(tl_med, 0.45)["offsetX"] - (-0.011)) < 1e-4
+    assert abs((st_u25["offsetX"] - (-0.014)) / 0.014) > 0.45
+    assert abs(evaluate_dual_photo_frame(tl_med, 0.45)["offsetX"] - (-0.014)) < 1e-4
     assert evaluate_dual_photo_frame(tl_med, 0.46)["blackFlashAlpha"] == 0.0
     assert 0.175 <= evaluate_dual_photo_frame(tl_med, 0.90 + 0.01 * 0.45)["blackFlashAlpha"] <= 0.195
     assert evaluate_dual_photo_frame(tl_med, 0.90 + 0.50 * 0.45)["blackFlashAlpha"] > 0.05
     assert evaluate_dual_photo_frame(tl_med, 0.90 + 0.99 * 0.45)["blackFlashAlpha"] < 0.01
-    assert abs(evaluate_dual_photo_frame(tl_med, 1.35)["offsetX"] - 0.011) < 1e-4
-    assert abs(evaluate_dual_photo_frame(tl_med, 2.25)["offsetY"] - 0.0095) < 1e-4
+    assert abs(evaluate_dual_photo_frame(tl_med, 1.35)["offsetX"] - 0.014) < 1e-4
+    assert abs(evaluate_dual_photo_frame(tl_med, 2.25)["offsetY"] - 0.0118) < 1e-4
 
     # Photo 1 drift scales calmly by photo1_motion_strength (subtle < medium < strong)
     tl_p1_sub = build_dual_photo_timeline(10.0, 3.60, [], p1_keys, p2_beats, 130, "medium", photo1_motion_strength="subtle")

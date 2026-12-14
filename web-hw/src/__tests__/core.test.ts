@@ -405,21 +405,21 @@ describe("BeatCut Hardware Edition Core Engine", () => {
     expect(stIntroDone.fadeAlpha).toBe(1);
     expect(stIntroDone.blurAmount).toBeCloseTo(0, 4);
 
-    // 1) Calm Photo 1 Bezier Ease-Out + subtle (+) drift (0.011 / 0.0095) + Optical Exposure Dip (default 19%)
+    // 1) Calm Photo 1 Bezier Ease-Out + subtle (+) drift (0.014 / 0.0118) + Optical Exposure Dip (~18.7%)
     const stP1U25 = evaluateDualPhotoFrame(tlMed, 0.45 + 0.25 * 0.45);
-    const movedRatio = Math.abs((stP1U25.offsetX - (-0.011)) / 0.011);
+    const movedRatio = Math.abs((stP1U25.offsetX - (-0.014)) / 0.014);
     expect(movedRatio).toBeGreaterThan(0.45);
 
-    expect(evaluateDualPhotoFrame(tlMed, 0.45).offsetX).toBeCloseTo(-0.011, 4);
+    expect(evaluateDualPhotoFrame(tlMed, 0.45).offsetX).toBeCloseTo(-0.014, 4);
     expect(evaluateDualPhotoFrame(tlMed, 0.46).blackFlashAlpha).toBe(0); // intro fade-in (<0.55s) suppressed
     expect(evaluateDualPhotoFrame(tlMed, 0.90 + 0.01 * 0.45).blackFlashAlpha).toBeGreaterThanOrEqual(0.175);
     expect(evaluateDualPhotoFrame(tlMed, 0.90 + 0.01 * 0.45).blackFlashAlpha).toBeLessThanOrEqual(0.195);
     expect(evaluateDualPhotoFrame(tlMed, 0.90 + 0.50 * 0.45).blackFlashAlpha).toBeGreaterThan(0.05);
     expect(evaluateDualPhotoFrame(tlMed, 0.90 + 0.99 * 0.45).blackFlashAlpha).toBeLessThan(0.01);
     expect(evaluateDualPhotoFrame(tlMed, 0.90).offsetX).toBeCloseTo(0, 4);
-    expect(evaluateDualPhotoFrame(tlMed, 1.35).offsetX).toBeCloseTo(0.011, 4);
-    expect(evaluateDualPhotoFrame(tlMed, 2.25).offsetY).toBeCloseTo(0.0095, 4);
-    expect(evaluateDualPhotoFrame(tlMed, 3.15).offsetY).toBeCloseTo(-0.0095, 4);
+    expect(evaluateDualPhotoFrame(tlMed, 1.35).offsetX).toBeCloseTo(0.014, 4);
+    expect(evaluateDualPhotoFrame(tlMed, 2.25).offsetY).toBeCloseTo(0.0118, 4);
+    expect(evaluateDualPhotoFrame(tlMed, 3.15).offsetY).toBeCloseTo(-0.0118, 4);
     expect(evaluateDualPhotoFrame(tlMed, 3.60 - 0.18).darkDip).toBeGreaterThanOrEqual(0.45);
     expect(evaluateDualPhotoFrame(tlMed, 3.55).rgbSplit).toBeGreaterThan(0.0008);
     expect(evaluateDualPhotoFrame(tlMed, 3.59).bloomGain).toBeGreaterThan(0.14);
@@ -774,7 +774,7 @@ describe("BeatCut Hardware Edition Core Engine", () => {
     for (let t = 0.5; t <= 3.0; t += 0.25) {
       expect(evaluateDualPhotoFrame(tl, t).blackFlashAlpha).toBe(0);
     }
-    expect(evaluateDualPhotoFrame(tl, 0.5).offsetX).toBeCloseTo(-0.011, 3);
+    expect(evaluateDualPhotoFrame(tl, 0.5).offsetX).toBeCloseTo(-0.014, 3);
 
     // Drumless breakdown 8.6..9.8s MUST have zero blackFlashAlpha and zero Y-lift
     for (let t = 8.6; t <= 9.8; t += 0.2) {
@@ -857,7 +857,7 @@ describe("BeatCut Hardware Edition Core Engine", () => {
     const stdIv = Math.sqrt(ivs.reduce((a, b) => a + (b - meanIv) ** 2, 0) / ivs.length);
     expect(stdIv).toBeLessThan(0.025);
 
-    // Calm Photo 1 drift bounded <= 0.013 UV on medium
+    // Calm Photo 1 drift strictly bounded <= 0.016 UV safety cap
     const tlCalm = buildDualPhotoTimeline({
       durationSec: dur,
       dropTime: 3.5,
@@ -869,7 +869,7 @@ describe("BeatCut Hardware Edition Core Engine", () => {
     });
     for (let t = 0; t < 3.5; t += 0.05) {
       const st = evaluateDualPhotoFrame(tlCalm, t);
-      expect(Math.hypot(st.offsetX, st.offsetY)).toBeLessThanOrEqual(0.013);
+      expect(Math.hypot(st.offsetX, st.offsetY)).toBeLessThanOrEqual(0.016);
     }
 
     // Test AI audio helper WAV base64 output starts with RIFF ("UklGR")
