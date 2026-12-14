@@ -2,6 +2,8 @@ import { describe, expect, it } from "vitest";
 import { parseCubeLut } from "../gpu/cubeParser";
 import { COLOR_PRESETS } from "../gpu/colorShader";
 import { buildGopDecodeRanges, resolveTargetFps } from "../engine/demuxer";
+import { loadAndPrepareVideoTrack } from "../engine/videoDecoderFallback";
+import type { DemuxedVideoTrack } from "../engine/types";
 import {
   classifyBadFrameRGBA,
   invertBadToKeepSegments,
@@ -1103,5 +1105,85 @@ describe("BeatCut Hardware Edition Core Engine", () => {
 
     const sanitizedBadArch = sanitizeRecipe({ archetypeId: "nonexistent_mode" }, fallback, telemetry);
     expect(sanitizedBadArch.archetypeId).toBe(fallback.archetypeId);
+  });
+
+  it("4-tier MSI/Android MP4 video decode fallback covers Tier 1 -> Tier 2 software -> Tier 3 HTMLVideo -> Tier 4 FFmpeg.wasm & diagnostics", async () => {
+    const dummyFile = new File([new Uint8Array([0, 1, 2])], "msi_replay.mp4", { type: "video/mp4" });
+    const normFile = new File([new Uint8Array([0, 1, 2, 3])], "msi_replay_h264.mp4", { type: "video/mp4" });
+    const makeTrack = (file: File, codec: string): DemuxedVideoTrack => ({
+      file,
+      codec,
+      width: 1280,
+      height: 720,
+      durationSec: 4.0,
+      fps: 60,
+      hasAudio: true,
+      samples: [{ data: new Uint8Array([1]), timestampUs: 0, durationUs: 16667, isKeyframe: true }],
+    });
+
+    // Tier 1 succeeds
+    const r1 = await loadAndPrepareVideoTrack(dummyFile, undefined, {
+      demux: async (f) => makeTrack(f, "avc1.64001f"),
+      probeWebCodecs: async () => ({ ok: true }),
+      probeHtmlVideo: async () => ({ ok: false, width: 0, height: 0, durationSec: 0 }),
+      normalizeFfmpeg: async () => normFile,
+    });
+    expect(r1.decoderTier).toBe(1);
+    expect(r1.decodeMode).toBe("webcodecs");
+
+    // Tier 1 fails -> Tier 2 software succeeds
+    const r2 = await loadAndPrepareVideoTrack(dummyFile, undefined, {
+      demux: async (f) => makeTrack(f, "avc1.64002a"),
+      probeWebCodecs: async (_t, accel) =>
+        accel === "prefer-software" ? { ok: true } : { ok: false, error: "HW blocked" },
+      probeHtmlVideo: async () => ({ ok: false, width: 0, height: 0, durationSec: 0 }),
+      normalizeFfmpeg: async () => normFile,
+    });
+    expect(r2.decoderTier).toBe(2);
+    expect(r2.preferredHardwareAcceleration).toBe("prefer-software");
+
+    // Tier 1 + 2 fail -> Tier 3 HTMLVideo succeeds
+    const r3 = await loadAndPrepareVideoTrack(dummyFile, undefined, {
+      demux: async () => {
+        throw new Error("moov at end of VFR MP4");
+      },
+      probeWebCodecs: async () => ({ ok: false, error: "no samples" }),
+      probeHtmlVideo: async () => ({ ok: true, width: 720, height: 1280, durationSec: 5.5 }),
+      normalizeFfmpeg: async () => normFile,
+    });
+    expect(r3.decoderTier).toBe(3);
+    expect(r3.decodeMode).toBe("html_video");
+    expect(r3.width).toBe(720);
+    expect(r3.durationSec).toBe(5.5);
+
+    // Tier 1 + 2 + 3 fail on mp4v.20.9 -> Tier 4 FFmpeg.wasm normalizes to H.264
+    let normCalledWithCodec = "";
+    const r4 = await loadAndPrepareVideoTrack(dummyFile, undefined, {
+      demux: async (f) => makeTrack(f, f === normFile ? "avc1.42E01E" : "mp4v.20.9"),
+      probeWebCodecs: async (t) =>
+        t.codec.startsWith("avc1") ? { ok: true } : { ok: false, error: "Unsupported mp4v" },
+      probeHtmlVideo: async () => ({ ok: false, width: 0, height: 0, durationSec: 0, error: "MediaError code=4" }),
+      normalizeFfmpeg: async (_f, codec) => {
+        normCalledWithCodec = codec;
+        return normFile;
+      },
+    });
+    expect(normCalledWithCodec).toBe("mp4v.20.9");
+    expect(r4.decoderTier).toBe(4);
+    expect(r4.file).toBe(normFile);
+    expect(r4.normalizedFromCodec).toBe("mp4v.20.9");
+    expect(r4.codec).toBe("avc1.42E01E");
+
+    // All 4 tiers fail -> throws diagnostic naming original codec & each tier reason
+    await expect(
+      loadAndPrepareVideoTrack(dummyFile, undefined, {
+        demux: async (f) => makeTrack(f, "hvc1.1.6.L93.B0"),
+        probeWebCodecs: async () => ({ ok: false, error: "HEVC unsupported" }),
+        probeHtmlVideo: async () => ({ ok: false, width: 0, height: 0, durationSec: 0, error: "SRC_NOT_SUPPORTED" }),
+        normalizeFfmpeg: async () => {
+          throw new Error("WASM load blocked");
+        },
+      })
+    ).rejects.toThrow(/hvc1\.1\.6\.L93\.B0.*HEVC unsupported.*SRC_NOT_SUPPORTED.*WASM load blocked/);
   });
 });

@@ -1,4 +1,4 @@
-const CACHE_NAME = "beatcut-hw-v18";
+const CACHE_NAME = "beatcut-hw-v19";
 const CORE_ASSETS = ["/", "/index.html", "/manifest.json", "/icon-192.png", "/icon-512.png"];
 
 self.addEventListener("install", (event) => {
@@ -23,6 +23,7 @@ self.addEventListener("fetch", (event) => {
   const url = new URL(req.url);
   if (url.origin !== self.location.origin) return;
   if (url.protocol === "blob:" || url.protocol === "data:") return;
+  if (url.pathname.startsWith("/ffmpeg/")) return;
 
   // Network-first (bypass HTTP cache) for HTML/navigation so new deploys never load stale asset hashes
   if (req.mode === "navigate" || url.pathname === "/" || url.pathname.endsWith(".html")) {

@@ -241,6 +241,7 @@ class ProbeResult:
     raw_r_fps: float = 0.0
     video_start_time: float = 0.0
     audio_start_time: float = 0.0
+    pix_fmt: str = ""
 
 
 def resolve_safe_fps(v_stream: dict | None, duration_sec: float) -> tuple[float, float, float, bool]:
@@ -457,4 +458,5 @@ def probe_media(path: str | Path) -> ProbeResult:
         raw_r_fps=raw_r_fps,
         video_start_time=v_start,
         audio_start_time=a_start,
+        pix_fmt=str(v_stream.get("pix_fmt") or "") if v_stream else "",
     )

@@ -3,7 +3,10 @@ import { parseCubeLut } from "./gpu/cubeParser";
 import { COLOR_PRESETS, WebGL2ColorProcessor } from "./gpu/colorShader";
 import { PhotoMotionRenderer } from "./gpu/photoMotionShader";
 import { CaptionRenderer } from "./gpu/captionRenderer";
-import { demuxMp4File } from "./engine/demuxer";
+import {
+  extractAudioWavWithFfmpegWasm,
+  loadAndPrepareVideoTrack,
+} from "./engine/videoDecoderFallback";
 import { scanBannersHardware } from "./engine/bannerDetector";
 import {
   audioBufferToMono,
@@ -1126,10 +1129,47 @@ async function refreshVaultUI(): Promise<void> {
   renderInto("dual-vault-list");
 }
 
-async function handleVideoFile(file: File): Promise<void> {
-  setProgress(5, `Đang nạp ${file.name}...`);
+async function decodeGameAudioSafely(file: File): Promise<{ buffer: AudioBuffer | null; note?: string }> {
   try {
-    const track = await demuxMp4File(file, (pct, msg) => setProgress(pct, msg));
+    const direct = await decodeAudioFromFile(file);
+    if (direct && direct.length > 0) {
+      return { buffer: direct };
+    }
+  } catch (err) {
+    console.warn("Web Audio decodeAudioData thất bại trên video game, thử tách WAV bằng FFmpeg.wasm:", err);
+  }
+
+  try {
+    const wavBuf = await extractAudioWavWithFfmpegWasm(file);
+    if (wavBuf && wavBuf.byteLength > 44) {
+      const AudioCtx =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+      const ctx = new AudioCtx();
+      try {
+        const decoded = await ctx.decodeAudioData(wavBuf.slice(0));
+        if (decoded && decoded.length > 0) {
+          return { buffer: decoded, note: "Đã tự tách âm thanh WAV tương thích từ video giả lập." };
+        }
+      } finally {
+        ctx.close().catch(() => {});
+      }
+    }
+  } catch (wavErr) {
+    console.warn("FFmpeg.wasm WAV fallback không tách được âm thanh game:", wavErr);
+  }
+
+  return {
+    buffer: null,
+    note: "Track tiếng game bị lỗi/rỗng hoặc không tương thích — tiếp tục edit với tiếng game im lặng.",
+  };
+}
+
+async function handleVideoFile(file: File): Promise<void> {
+  setProgress(5, `Đang kiểm tra & nạp ${file.name}...`);
+  try {
+    const track = await loadAndPrepareVideoTrack(file, (pct, msg) => setProgress(pct, msg));
+    const activeFile = track.file;
     state.track = track;
     state.keepSegments = [{ start: 0, end: Math.max(0.25, track.durationSec - 0.001), label: "clean" }];
     state.badSegments = [];
@@ -1140,7 +1180,7 @@ async function handleVideoFile(file: File): Promise<void> {
     $("tab-exported").setAttribute("disabled", "true");
 
     if (state.sourceUrl) URL.revokeObjectURL(state.sourceUrl);
-    state.sourceUrl = URL.createObjectURL(file);
+    state.sourceUrl = URL.createObjectURL(activeFile);
 
     const video = $<HTMLVideoElement>("source-video");
     video.src = state.sourceUrl;
@@ -1151,34 +1191,33 @@ async function handleVideoFile(file: File): Promise<void> {
 
     updateEmptyHint();
     $("video-dropzone").classList.add("loaded");
-    $("video-label").textContent = file.name;
-    $("video-meta").textContent = `${track.width}x${track.height} @ ${track.fps.toFixed(1)}fps · ${track.durationSec.toFixed(1)}s`;
+    $("video-label").textContent = activeFile.name;
+    const normSuffix = track.normalizationNote ? ` · ${track.normalizationNote}` : "";
+    $("video-meta").textContent =
+      `${track.width}x${track.height} @ ${track.fps.toFixed(1)}fps · ${track.durationSec.toFixed(1)}s${normSuffix}`;
+    if (track.decoderTier === 4 && track.normalizationNote) {
+      showToast(`${track.normalizationNote} (${track.width}x${track.height})`);
+    }
 
     $<HTMLInputElement>("seek-bar").max = String(track.durationSec);
     switchTab("live");
     renderCurrentVideoFrame();
     drawCutMap();
 
-    setProgress(15, "Đang giải mã track âm thanh game...");
+    setProgress(96, "Đang giải mã track âm thanh game...");
     if (track.hasAudio) {
-      try {
-        state.gameAudio = await decodeAudioFromFile(file);
-      } catch (audErr) {
-        state.gameAudio = null;
-        showToast(
-          `Không giải mã được tiếng game: ${(audErr as Error).message}. Kiểm tra định dạng AAC/MP4.`,
-          true
-        );
+      const audRes = await decodeGameAudioSafely(activeFile);
+      state.gameAudio = audRes.buffer;
+      if (audRes.note) {
+        showToast(audRes.note, !audRes.buffer);
       }
     } else {
       state.gameAudio = null;
     }
-    if (track.hasAudio && !state.gameAudio) {
-      showToast("Track tiếng game trống hoặc không hỗ trợ giải mã trên trình duyệt.", true);
-    }
-    setProgress(100, `Đã sẵn sàng ${file.name}`);
+    setProgress(100, `Đã sẵn sàng ${activeFile.name}`);
   } catch (err) {
-    setProgress(0, "Lỗi đọc video");
+    console.error("Video import failed:", err);
+    setProgress(0, `Lỗi đọc video: ${(err as Error).message}`);
     showToast((err as Error).message, true);
   }
 }

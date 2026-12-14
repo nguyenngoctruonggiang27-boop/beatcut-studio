@@ -2580,10 +2580,39 @@
       const fps = appState.activeTab === "preview" ? 60 : (appState.videoFps || 60);
       video.currentTime = Math.min(video.duration || 9999, video.currentTime + 1 / fps);
     });
-    video.addEventListener("error", () => {
-      if (video.getAttribute("src")) {
-        showToast("Trình duyệt không phát được định dạng video này.", true);
+    const autoNormalizedIds = new Set();
+    video.addEventListener("error", async () => {
+      if (!video.getAttribute("src")) return;
+      const vidId = appState.videoId;
+      if (vidId && appState.activeTab === "source" && !autoNormalizedIds.has(vidId)) {
+        autoNormalizedIds.add(vidId);
+        showToast("Video không tương thích WebView — đang tự chuẩn hóa bằng FFmpeg cục bộ...");
+        try {
+          const res = await fetch("/api/video/normalize", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ video_id: vidId }),
+          });
+          const data = await res.json().catch(() => ({}));
+          if (!res.ok) {
+            throw new Error(data.detail || `HTTP ${res.status}`);
+          }
+          appState.videoId = data.media_id;
+          appState.videoUrl = data.media_url;
+          appState.videoFps = Number(data.info?.fps) || 60;
+          appState.videoDuration = Number(data.info?.duration_sec) || appState.videoDuration;
+          $("video-meta").textContent =
+            `${data.info.width}x${data.info.height} @ ${appState.videoFps.toFixed(1)}fps (${appState.videoDuration.toFixed(1)}s • H.264 60fps)`;
+          video.src = `${data.media_url}?t=${Date.now()}`;
+          video.load();
+          showToast(`Đã chuẩn hóa (${data.original_codec || "video"} -> H.264 60fps) thành công!`);
+          return;
+        } catch (normErr) {
+          showToast(`Không tự chuẩn hóa được video: ${normErr.message}`, true);
+          return;
+        }
       }
+      showToast("Trình duyệt không phát được định dạng video này.", true);
     });
     video.addEventListener("timeupdate", () => {
       $("timecode-display").textContent = formatTC(video.currentTime);

@@ -8,6 +8,11 @@ import { buildGopDecodeRanges, resolveTargetFps } from "./demuxer";
 import { audioBufferToStereoPCM, mixStereoAudioPCM, renderMixedAudioPCM } from "./audioEngine";
 import { computeCutTimestamps } from "./beatChoreographer";
 import { buildDualPhotoTimeline, evaluateDualPhotoFrame } from "./keyframeTimeline";
+import {
+  seekHtmlVideo,
+  selectVideoDecoderConfig,
+  withDetachedHtmlVideo,
+} from "./videoDecoderFallback";
 import type {
   AspectMode,
   DualPhotoExportOptions,
@@ -264,76 +269,153 @@ export async function exportHardwareMp4(opts: ExportOptions): Promise<ExportResu
   let frameCount = 0;
   const downsampleActive = track.fps > targetFps * 1.15;
 
-  const decBaseCfg: VideoDecoderConfig = {
-    codec: track.codec,
-    codedWidth: track.width,
-    codedHeight: track.height,
-    description: track.description,
-    hardwareAcceleration: "prefer-hardware",
-  };
-  const decSup = await VideoDecoder.isConfigSupported(decBaseCfg).catch(() => ({ supported: false }));
-  const decCfg = decSup.supported
-    ? decBaseCfg
-    : { ...decBaseCfg, hardwareAcceleration: "no-preference" as HardwareAcceleration };
+  const decSel =
+    track.decodeMode === "html_video" || track.samples.length === 0
+      ? null
+      : await selectVideoDecoderConfig(track);
 
-  const videoDecoder = new VideoDecoder({
-    output(frame: VideoFrame) {
-      try {
-        if (signal?.aborted || encError) return;
-        const tsUs = frame.timestamp ?? 0;
-        while (segIdx < keepSegments.length && tsUs > keepSegments[segIdx].end * 1_000_000 + 8_000) {
-          segIdx++;
-        }
-        if (segIdx >= keepSegments.length) return;
-
-        const seg = keepSegments[segIdx];
-        const segStartUs = seg.start * 1_000_000;
-        if (tsUs < segStartUs - 8_000) return;
-
-        const localUs = Math.max(0, tsUs - segStartUs);
-        let outTsUs = segTargetStartUs[segIdx] + Math.round(localUs);
-        if (downsampleActive && outTsUs < lastGridUs + frameStepUs * 0.75) {
-          return;
-        }
-        lastGridUs = outTsUs;
-        outTsUs = Math.max(lastEncodedTsUs + 1000, outTsUs);
-        lastEncodedTsUs = outTsUs;
-
-        const impProg =
-          impactMode !== "none" ? computeImpactProgressAt(outTsUs / 1_000_000, cutTimestamps) : 0;
-
-        gpu.render(frame, track.width, track.height, {
-          preset: opts.colorFilter,
-          intensity: opts.colorIntensity,
-          aspectMode: opts.aspectMode,
-          flipSourceY: true,
-          impactMode,
-          impactProgress: impProg,
-          panX: opts.panX ?? 0,
-        });
-
-        const outFrame = new VideoFrame(gpuCanvas, {
-          timestamp: outTsUs,
-          duration: frameStepUs,
-        });
-        try {
-          const keyFrame = frameCount % (targetFps * 2) === 0;
-          videoEncoder.encode(outFrame, { keyFrame });
-          frameCount++;
-        } finally {
-          outFrame.close();
-        }
-      } finally {
-        frame.close();
-      }
-    },
-    error(err) {
-      encError = new Error(`Lỗi VideoDecoder phần cứng: ${err.message}`);
-    },
-  });
-  videoDecoder.configure(decCfg);
-
+  let videoDecoder: VideoDecoder | null = null;
   try {
+    if (!decSel) {
+      // Tier 3 HTMLVideoElement fallback decode + WebGL2 + VideoEncoder
+      let outTsUs = 0;
+      const stepSec = 1 / targetFps;
+      const totalOutSteps = keepSegments.reduce(
+        (acc, seg) => acc + Math.max(1, Math.round(Math.max(0.05, seg.end - seg.start) * targetFps)),
+        0
+      );
+      let doneSteps = 0;
+
+      await withDetachedHtmlVideo(track.file, async (video) => {
+        for (const seg of keepSegments) {
+          const segDur = Math.max(0.05, seg.end - seg.start);
+          const steps = Math.max(1, Math.round(segDur * targetFps));
+          for (let f = 0; f < steps; f++) {
+            if (signal?.aborted) throw new Error("Đã hủy xuất video.");
+            if (encError) throw encError;
+            while (videoEncoder.encodeQueueSize > 4) {
+              if (signal?.aborted) throw new Error("Đã hủy xuất video.");
+              if (encError) throw encError;
+              await sleep(5);
+            }
+
+            const srcTime = Math.min(seg.end - 0.004, seg.start + f * stepSec);
+            await seekHtmlVideo(video, srcTime);
+
+            const impProg =
+              impactMode !== "none" ? computeImpactProgressAt(outTsUs / 1_000_000, cutTimestamps) : 0;
+
+            gpu.render(video, track.width, track.height, {
+              preset: opts.colorFilter,
+              intensity: opts.colorIntensity,
+              aspectMode: opts.aspectMode,
+              flipSourceY: true,
+              impactMode,
+              impactProgress: impProg,
+              panX: opts.panX ?? 0,
+            });
+
+            const outFrame = new VideoFrame(gpuCanvas, {
+              timestamp: outTsUs,
+              duration: frameStepUs,
+            });
+            try {
+              const keyFrame = frameCount % (targetFps * 2) === 0;
+              videoEncoder.encode(outFrame, { keyFrame });
+              frameCount++;
+            } finally {
+              outFrame.close();
+            }
+
+            outTsUs += frameStepUs;
+            doneSteps++;
+            if (onProgress && doneSteps % 10 === 0) {
+              const pct = 5 + Math.min(80, (doneSteps / Math.max(1, totalOutSteps)) * 80);
+              const elapsedSec = Math.max(0.05, (performance.now() - wallStart) / 1000);
+              const outSecDone = outTsUs / 1_000_000;
+              onProgress({
+                percent: pct,
+                speedX: Number((outSecDone / elapsedSec).toFixed(2)),
+                message: `Đang render GPU (HTMLVideo ${pct.toFixed(0)}%)...`,
+              });
+            }
+          }
+        }
+      });
+
+      await videoEncoder.flush();
+      if (encError) throw encError;
+
+      return finalizeMuxedMp4Result({
+        muxer,
+        aacOut,
+        totalOutDurSec,
+        outW,
+        outH,
+        targetFps,
+        codecLabel,
+        wallStart,
+        onProgress,
+      });
+    }
+
+    videoDecoder = new VideoDecoder({
+      output(frame: VideoFrame) {
+        try {
+          if (signal?.aborted || encError) return;
+          const tsUs = frame.timestamp ?? 0;
+          while (segIdx < keepSegments.length && tsUs > keepSegments[segIdx].end * 1_000_000 + 8_000) {
+            segIdx++;
+          }
+          if (segIdx >= keepSegments.length) return;
+
+          const seg = keepSegments[segIdx];
+          const segStartUs = seg.start * 1_000_000;
+          if (tsUs < segStartUs - 8_000) return;
+
+          const localUs = Math.max(0, tsUs - segStartUs);
+          let outTsUs = segTargetStartUs[segIdx] + Math.round(localUs);
+          if (downsampleActive && outTsUs < lastGridUs + frameStepUs * 0.75) {
+            return;
+          }
+          lastGridUs = outTsUs;
+          outTsUs = Math.max(lastEncodedTsUs + 1000, outTsUs);
+          lastEncodedTsUs = outTsUs;
+
+          const impProg =
+            impactMode !== "none" ? computeImpactProgressAt(outTsUs / 1_000_000, cutTimestamps) : 0;
+
+          gpu.render(frame, track.width, track.height, {
+            preset: opts.colorFilter,
+            intensity: opts.colorIntensity,
+            aspectMode: opts.aspectMode,
+            flipSourceY: true,
+            impactMode,
+            impactProgress: impProg,
+            panX: opts.panX ?? 0,
+          });
+
+          const outFrame = new VideoFrame(gpuCanvas, {
+            timestamp: outTsUs,
+            duration: frameStepUs,
+          });
+          try {
+            const keyFrame = frameCount % (targetFps * 2) === 0;
+            videoEncoder.encode(outFrame, { keyFrame });
+            frameCount++;
+          } finally {
+            outFrame.close();
+          }
+        } finally {
+          frame.close();
+        }
+      },
+      error(err) {
+        encError = new Error(`Lỗi VideoDecoder phần cứng: ${err.message}`);
+      },
+    });
+    videoDecoder.configure(decSel.config);
+
     const gopRanges = buildGopDecodeRanges(track.samples, keepSegments);
     const totalSamplesToFeed = gopRanges.reduce((a, r) => a + (r.endIdx - r.startIdx + 1), 0);
     let fed = 0;
@@ -388,7 +470,7 @@ export async function exportHardwareMp4(opts: ExportOptions): Promise<ExportResu
       onProgress,
     });
   } finally {
-    if (videoDecoder.state !== "closed") videoDecoder.close();
+    if (videoDecoder && videoDecoder.state !== "closed") videoDecoder.close();
     if (videoEncoder.state !== "closed") videoEncoder.close();
     gpu.dispose();
   }

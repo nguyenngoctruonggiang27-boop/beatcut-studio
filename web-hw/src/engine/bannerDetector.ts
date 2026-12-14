@@ -1,5 +1,10 @@
 import { buildGopDecodeRanges } from "./demuxer";
 import type { DemuxedVideoTrack, TimeInterval } from "./types";
+import {
+  seekHtmlVideo,
+  selectVideoDecoderConfig,
+  withDetachedHtmlVideo,
+} from "./videoDecoderFallback";
 
 /**
  * Port of Python `_classify_bad_frame` (detector/banner_cutter.py).
@@ -194,18 +199,51 @@ function makeCanvas2D(w: number, h: number): {
   return { canvas, ctx };
 }
 
+async function scanBannersViaHtmlVideo(
+  track: DemuxedVideoTrack,
+  scanW: number,
+  scanH: number,
+  ctx: OffscreenCanvasRenderingContext2D | CanvasRenderingContext2D,
+  onProgress?: (pct: number, msg: string) => void,
+  signal?: AbortSignal
+): Promise<TimeInterval[]> {
+  const stepSec = 0.25; // 4 fps via HTMLVideoElement seek
+  const totalSteps = Math.max(1, Math.ceil(track.durationSec / stepSec));
+  const rawHits: TimeInterval[] = [];
+
+  await withDetachedHtmlVideo(track.file, async (video) => {
+    for (let i = 0; i < totalSteps; i++) {
+      if (signal?.aborted) throw new Error("Đã hủy quét banner.");
+      const tSec = Math.min(Math.max(0, track.durationSec - 0.02), i * stepSec);
+      await seekHtmlVideo(video, tSec);
+      ctx.drawImage(video, 0, 0, scanW, scanH);
+      const img = ctx.getImageData(0, 0, scanW, scanH);
+      const label = classifyBadFrameRGBA(img.data, scanW, scanH);
+      if (label) {
+        rawHits.push({
+          start: tSec,
+          end: Math.min(track.durationSec, tSec + stepSec),
+          label,
+        });
+      }
+      if (onProgress && i % 8 === 0) {
+        const pct = Math.min(95, ((i + 1) / totalSteps) * 95);
+        onProgress(pct, `Đang quét banner HTMLVideo (${pct.toFixed(0)}%)...`);
+      }
+    }
+  });
+  return rawHits;
+}
+
 /**
- * Hardware-accelerated banner scan using WebCodecs VideoDecoder + 320x180 OffscreenCanvas (~5 fps).
+ * Hardware-accelerated banner scan using WebCodecs VideoDecoder + 320x180 OffscreenCanvas (~5 fps),
+ * with automatic Software WebCodecs (Tier 2) and HTMLVideoElement (Tier 3) fallback.
  */
 export async function scanBannersHardware(
   track: DemuxedVideoTrack,
   onProgress?: (pct: number, msg: string) => void,
   signal?: AbortSignal
 ): Promise<{ badSegments: TimeInterval[]; keepSegments: TimeInterval[] }> {
-  if (typeof VideoDecoder === "undefined") {
-    throw new Error("Trình duyệt không hỗ trợ VideoDecoder (hãy mở bằng Safari 16+ hoặc Chrome).");
-  }
-
   const scanW = 320;
   const scanH = Math.max(90, Math.round((track.height / Math.max(1, track.width)) * scanW) & ~1);
   const { ctx } = makeCanvas2D(scanW, scanH);
@@ -213,19 +251,20 @@ export async function scanBannersHardware(
   const sampleStepUs = 200_000; // 5 fps
   const stepSec = 0.2;
   let nextSampleUs = 0;
-  const rawHits: TimeInterval[] = [];
+  let rawHits: TimeInterval[] = [];
 
-  const baseConfig: VideoDecoderConfig = {
-    codec: track.codec,
-    codedWidth: track.width,
-    codedHeight: track.height,
-    description: track.description,
-    hardwareAcceleration: "prefer-hardware",
-  };
-  let config = baseConfig;
-  const sup = await VideoDecoder.isConfigSupported(baseConfig).catch(() => ({ supported: false }));
-  if (!sup.supported) {
-    config = { ...baseConfig, hardwareAcceleration: "no-preference" };
+  const decSel =
+    track.decodeMode === "html_video" || track.samples.length === 0
+      ? null
+      : await selectVideoDecoderConfig(track);
+
+  if (!decSel) {
+    rawHits = await scanBannersViaHtmlVideo(track, scanW, scanH, ctx, onProgress, signal);
+    const badSegments = mergeBadHits(rawHits, 0.35, 0.15);
+    const keepSegments = invertBadToKeepSegments(badSegments, track.durationSec, 0.25);
+    validateKeepSegments(keepSegments, track.durationSec);
+    onProgress?.(100, `Xong quét banner: giữ ${keepSegments.length} đoạn sạch, loại ${badSegments.length} đoạn.`);
+    return { badSegments, keepSegments };
   }
 
   let decodeErr: Error | null = null;
@@ -256,7 +295,7 @@ export async function scanBannersHardware(
     },
   });
 
-  decoder.configure(config);
+  decoder.configure(decSel.config);
   const samples = track.samples;
   // Find keyframe before every 0.2s target or just feed whole stream with backpressure
   const ranges = buildGopDecodeRanges(samples, [{ start: 0, end: track.durationSec, label: "all" }]);

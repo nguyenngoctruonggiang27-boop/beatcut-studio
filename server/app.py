@@ -618,7 +618,12 @@ BROWSER_SAFE_CONTAINERS = {".mp4", ".m4v", ".mov", ".webm"}
 def needs_browser_proxy(probe: ProbeResult) -> bool:
     vcodec = probe.codec_video.lower()
     acodec = probe.codec_audio.lower()
+    pfmt = (probe.pix_fmt or "").lower()
     if vcodec not in BROWSER_SAFE_VCODECS:
+        return True
+    if pfmt and pfmt not in ("yuv420p", "yuvj420p"):
+        return True
+    if probe.raw_r_fps > 240.0:
         return True
     if probe.has_audio and acodec not in BROWSER_SAFE_ACODECS:
         return True
@@ -627,16 +632,17 @@ def needs_browser_proxy(probe: ProbeResult) -> bool:
     return False
 
 
-def create_browser_preview_proxy(src_path: Path, out_path: Path, has_audio: bool) -> Path:
+def normalize_video_with_local_ffmpeg(src_path: Path, out_path: Path, has_audio: bool) -> Path:
+    """Transcode emulator / incompatible MP4 into clean H.264 60fps yuv420p + AAC + faststart."""
     ensure_dir(out_path.parent)
-    args = [
+    base_args = [
         "-y",
         "-threads",
         "2",
         "-i",
         str(src_path),
         "-vf",
-        "fps=60,scale='min(1280,iw)':-2:flags=fast_bilinear,setsar=1",
+        "scale=trunc(iw/2)*2:trunc(ih/2)*2,setsar=1",
         "-r",
         "60",
         "-fps_mode",
@@ -650,17 +656,24 @@ def create_browser_preview_proxy(src_path: Path, out_path: Path, has_audio: bool
         "-preset",
         "ultrafast",
         "-crf",
-        "25",
+        "18",
         "-pix_fmt",
         "yuv420p",
     ]
     if has_audio:
-        args.extend(["-c:a", "aac", "-b:a", "128k", "-ar", "44100", "-ac", "2"])
-    else:
-        args.append("-an")
-    args.extend(["-movflags", "+faststart", str(out_path)])
-    run_ffmpeg(args, timeout=180)
+        audio_args = ["-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2"]
+        try:
+            run_ffmpeg([*base_args, *audio_args, "-movflags", "+faststart", str(out_path)], timeout=240)
+            return out_path
+        except Exception:
+            # Retry without audio if the emulator MP4 audio track is corrupted or silent
+            pass
+    run_ffmpeg([*base_args, "-an", "-movflags", "+faststart", str(out_path)], timeout=240)
     return out_path
+
+
+def create_browser_preview_proxy(src_path: Path, out_path: Path, has_audio: bool) -> Path:
+    return normalize_video_with_local_ffmpeg(src_path, out_path, has_audio)
 
 
 def _prepare_video_response_media(src_path: Path, probe: ProbeResult, sid: str = "default") -> tuple[str, bool]:
@@ -962,6 +975,59 @@ async def stream_media(media_id: str, request: Request, download: int = 0) -> Re
         "Cache-Control": "no-cache",
     }
     return StreamingResponse(_iter_file(), status_code=206, media_type=media_type, headers=headers)
+
+
+class VideoNormalizeReq(BaseModel):
+    video_id: str
+
+
+@app.post("/api/video/normalize")
+async def api_normalize_video(request: Request, req: VideoNormalizeReq) -> dict[str, Any]:
+    sess = _get_session(request)
+    sid = sess.session_id
+    src_path = sess.media_registry.get(req.video_id)
+    if src_path is None and sid == "default":
+        src_path = state.media_registry.get(req.video_id)
+    if src_path is None or not src_path.is_file():
+        raise HTTPException(status_code=404, detail="Không tìm thấy file video cần chuẩn hóa.")
+
+    orig_probe = await asyncio.to_thread(probe_media, src_path)
+    ensure_dir(WEB_PROXY_DIR)
+    norm_path = WEB_PROXY_DIR / f"norm_{uuid.uuid4().hex[:10]}.mp4"
+    try:
+        await asyncio.to_thread(normalize_video_with_local_ffmpeg, src_path, norm_path, orig_probe.has_audio)
+        norm_probe = await asyncio.to_thread(probe_media, norm_path)
+    except Exception as exc:
+        safe_delete_temp(norm_path)
+        raise HTTPException(status_code=500, detail=f"Lỗi FFmpeg chuẩn hóa video: {exc}") from exc
+
+    norm_info = MediaInfo(
+        path=str(norm_path),
+        duration_sec=norm_probe.duration_sec,
+        width=norm_probe.width,
+        height=norm_probe.height,
+        fps=norm_probe.fps,
+        is_vfr=norm_probe.is_vfr,
+        has_audio=norm_probe.has_audio,
+        sample_rate=norm_probe.sample_rate,
+    )
+    new_id = state.register_media(norm_path, sid=sid)
+    sess.video_id = new_id
+    sess.video_info = norm_info
+    if sid == "default":
+        state.video_id = new_id
+        state.video_info = norm_info
+    state.add_log(
+        f"Đã chuẩn hóa video ({orig_probe.codec_video or 'unknown'} -> H.264 CFR 60fps).",
+        sid=sid,
+    )
+    return {
+        "media_id": new_id,
+        "media_url": f"/api/media/{new_id}",
+        "normalized": True,
+        "original_codec": orig_probe.codec_video,
+        "info": norm_info.model_dump(),
+    }
 
 
 @app.get("/api/presets/games")

@@ -24,7 +24,7 @@ from assembler.dual_photo_renderer import (
     render_dual_photo_mp4,
 )
 from assembler.linear_renderer import build_instant_ffmpeg_command
-from bootstrap.ffmpeg_utils import find_ffmpeg, probe_media
+from bootstrap.ffmpeg_utils import find_ffmpeg, probe_media, run_ffmpeg
 from bootstrap.safe_fs import safe_delete_temp
 from core.models import MediaInfo, TimeInterval
 from detector.banner_cutter import build_instant_clean_timeline
@@ -391,3 +391,57 @@ def test_bw_drop_reveal_recipe_timeline_parity():
     tl = build_dual_photo_timeline(12.0, 5.0, [], recipe=recipe)
     assert evaluate_dual_photo_frame(tl, 4.0)["bwAmount"] == 1.0
     assert evaluate_dual_photo_frame(tl, 5.3)["bwAmount"] < 0.05
+
+
+def test_pc_api_video_normalize_from_msi_mp4v(tmp_path: Path):
+    src_mp4v = tmp_path / "msi_fake_mp4v.mp4"
+    run_ffmpeg(
+        [
+            "-y",
+            "-f", "lavfi", "-i", "testsrc=duration=2:size=320x180:rate=24",
+            "-f", "lavfi", "-i", "sine=frequency=440:duration=2",
+            "-c:v", "mpeg4", "-vtag", "mp4v", "-q:v", "5",
+            "-c:a", "aac", "-b:a", "96k", "-shortest",
+            str(src_mp4v),
+        ],
+        timeout=60,
+    )
+    src_probe = probe_media(src_mp4v)
+    assert src_probe.codec_video.lower() == "mpeg4"
+
+    norm_path = None
+    orig_path = None
+    old_env = os.environ.get("BEATCUT_NO_AUTOSHUTDOWN")
+    os.environ["BEATCUT_NO_AUTOSHUTDOWN"] = "1"
+    try:
+        with TestClient(app) as client:
+            with open(src_mp4v, "rb") as f:
+                up = client.post(
+                    "/api/upload",
+                    data={"kind": "video"},
+                    files={"file": ("msi_fake_mp4v.mp4", f, "video/mp4")},
+                )
+            assert up.status_code == 200
+            up_data = up.json()
+            orig_path = Path(up_data["info"]["path"])
+            assert up_data["proxy_generated"] is True
+
+            res = client.post("/api/video/normalize", json={"video_id": up_data["media_id"]})
+            assert res.status_code == 200
+            ndata = res.json()
+            assert ndata["normalized"] is True
+            assert ndata["original_codec"].lower() == "mpeg4"
+            norm_path = Path(ndata["info"]["path"])
+            nprobe = probe_media(norm_path)
+            assert nprobe.codec_video.lower() == "h264"
+            assert nprobe.pix_fmt.lower() in ("yuv420p", "yuvj420p")
+            assert nprobe.has_audio is True
+    finally:
+        if norm_path and norm_path.exists():
+            safe_delete_temp(norm_path)
+        if orig_path and orig_path.exists():
+            safe_delete_temp(orig_path)
+        if old_env is None:
+            os.environ.pop("BEATCUT_NO_AUTOSHUTDOWN", None)
+        else:
+            os.environ["BEATCUT_NO_AUTOSHUTDOWN"] = old_env

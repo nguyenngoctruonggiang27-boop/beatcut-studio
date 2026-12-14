@@ -236,6 +236,11 @@ export interface DemuxedVideoTrack {
   fps: number;
   hasAudio: boolean;
   samples: DemuxedSample[];
+  decodeMode?: "webcodecs" | "html_video";
+  decoderTier?: 1 | 2 | 3 | 4;
+  preferredHardwareAcceleration?: HardwareAcceleration;
+  normalizedFromCodec?: string;
+  normalizationNote?: string;
 }
 
 export interface MusicScanResult {

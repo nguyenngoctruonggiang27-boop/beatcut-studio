@@ -6,6 +6,11 @@ import type {
   StereoPCM,
   TimeInterval,
 } from "./types";
+import {
+  seekHtmlVideo,
+  selectVideoDecoderConfig,
+  withDetachedHtmlVideo,
+} from "./videoDecoderFallback";
 
 export function sanitizeSample(v: number): number {
   return Number.isFinite(v) ? (v > 1 ? 1 : v < -1 ? -1 : v) : 0;
@@ -563,6 +568,63 @@ export async function estimateAutoSyncHardware(
   const startUs = safeStart * 1_000_000;
   const endUs = (safeStart + scanDur) * 1_000_000;
 
+  let prevGray: Float32Array | null = null;
+  let prevLuma = 0;
+  let lastBin = -1;
+
+  const scoreFrame = (src: CanvasImageSource, bin: number) => {
+    ctx.drawImage(src, 0, 0, w, h);
+    const data = ctx.getImageData(0, 0, w, h).data;
+    const x0 = Math.floor(w * 0.2), x1 = Math.floor(w * 0.8);
+    const y0 = Math.floor(h * 0.15), y1 = Math.floor(h * 0.85);
+    const count = (x1 - x0) * (y1 - y0);
+    const gray = new Float32Array(count);
+    let lumaSum = 0;
+    let ptr = 0;
+    for (let y = y0; y < y1; y++) {
+      for (let x = x0; x < x1; x++) {
+        const p = (y * w + x) * 4;
+        const g = 0.299 * data[p] + 0.587 * data[p + 1] + 0.114 * data[p + 2];
+        gray[ptr++] = g;
+        lumaSum += g;
+      }
+    }
+    const luma = lumaSum / Math.max(1, count);
+    if (prevGray) {
+      let diffSum = 0;
+      for (let i = 0; i < count; i++) diffSum += Math.abs(gray[i] - prevGray[i]);
+      const motion = diffSum / (count * 255);
+      const flash = Math.max(0, (luma - prevLuma) / 35);
+      const score = 0.55 * Math.min(1, motion * 4) + 0.45 * Math.min(1, flash);
+      visualSpikes[bin] = Math.max(visualSpikes[bin], score);
+      if (lastBin >= 0 && bin - lastBin > 1 && bin - lastBin <= 6) {
+        visualSpikes[bin - 1] = Math.max(visualSpikes[bin - 1], score * 0.65);
+      }
+    }
+    prevGray = gray;
+    prevLuma = luma;
+    lastBin = bin;
+  };
+
+  const decSel =
+    track.decodeMode === "html_video" || samples.length === 0
+      ? null
+      : await selectVideoDecoderConfig(track);
+
+  if (!decSel) {
+    const stepSec = 0.04; // 25 fps HTMLVideo fallback sampling
+    const steps = Math.max(1, Math.floor(scanDur / stepSec));
+    await withDetachedHtmlVideo(track.file, async (video) => {
+      for (let i = 0; i < steps; i++) {
+        const t = safeStart + i * stepSec;
+        await seekHtmlVideo(video, t);
+        const bin = Math.min(nBins - 1, Math.max(0, Math.round((t - safeStart) * 100)));
+        scoreFrame(video, bin);
+      }
+    });
+    return estimateAVOffsetFromSignals(audioOnset, visualSpikes, 600, 10);
+  }
+
   // Locate first keyframe at or before startUs
   let firstKf = 0;
   for (let i = 0; i < samples.length; i++) {
@@ -570,56 +632,13 @@ export async function estimateAutoSyncHardware(
     if (samples[i].timestampUs > startUs) break;
   }
 
-  let prevGray: Float32Array | null = null;
-  let prevLuma = 0;
-  let lastBin = -1;
-
-  const sup = await VideoDecoder.isConfigSupported({
-    codec: track.codec,
-    codedWidth: track.width,
-    codedHeight: track.height,
-    description: track.description,
-    hardwareAcceleration: "prefer-hardware",
-  }).catch(() => ({ supported: false }));
-
   const decoder = new VideoDecoder({
     output(frame: VideoFrame) {
       try {
         const tsUs = frame.timestamp ?? 0;
         if (tsUs < startUs || tsUs > endUs) return;
         const bin = Math.min(nBins - 1, Math.max(0, Math.round(((tsUs - startUs) / 1_000_000) * 100)));
-        ctx.drawImage(frame, 0, 0, w, h);
-        const data = ctx.getImageData(0, 0, w, h).data;
-        const x0 = Math.floor(w * 0.2), x1 = Math.floor(w * 0.8);
-        const y0 = Math.floor(h * 0.15), y1 = Math.floor(h * 0.85);
-        const count = (x1 - x0) * (y1 - y0);
-        const gray = new Float32Array(count);
-        let lumaSum = 0;
-        let ptr = 0;
-        for (let y = y0; y < y1; y++) {
-          for (let x = x0; x < x1; x++) {
-            const p = (y * w + x) * 4;
-            const g = 0.299 * data[p] + 0.587 * data[p + 1] + 0.114 * data[p + 2];
-            gray[ptr++] = g;
-            lumaSum += g;
-          }
-        }
-        const luma = lumaSum / Math.max(1, count);
-        if (prevGray) {
-          let diffSum = 0;
-          for (let i = 0; i < count; i++) diffSum += Math.abs(gray[i] - prevGray[i]);
-          const motion = diffSum / (count * 255);
-          const flash = Math.max(0, (luma - prevLuma) / 35);
-          const score = 0.55 * Math.min(1, motion * 4) + 0.45 * Math.min(1, flash);
-          visualSpikes[bin] = Math.max(visualSpikes[bin], score);
-          if (lastBin >= 0 && bin - lastBin > 1 && bin - lastBin <= 6) {
-            // Interpolate sparse 30/60fps frame scores gently into intermediate 10ms bins
-            visualSpikes[bin - 1] = Math.max(visualSpikes[bin - 1], score * 0.65);
-          }
-        }
-        prevGray = gray;
-        prevLuma = luma;
-        lastBin = bin;
+        scoreFrame(frame, bin);
       } finally {
         frame.close();
       }
@@ -627,13 +646,7 @@ export async function estimateAutoSyncHardware(
     error() {},
   });
 
-  decoder.configure({
-    codec: track.codec,
-    codedWidth: track.width,
-    codedHeight: track.height,
-    description: track.description,
-    hardwareAcceleration: sup.supported ? "prefer-hardware" : "no-preference",
-  });
+  decoder.configure(decSel.config);
 
   try {
     for (let i = firstKf; i < samples.length; i++) {
