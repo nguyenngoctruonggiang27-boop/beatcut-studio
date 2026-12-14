@@ -10,6 +10,10 @@ import {
 } from "../engine/bannerDetector";
 import { buildAacAudioSpecificConfig, stripAdtsHeaderIfPresent } from "../engine/aacUtils";
 import { encodeMonoWavBase64 } from "../engine/aiMusicDirector";
+import { analyzeMusicTelemetry } from "../engine/musicTelemetry";
+import { buildArchetypeRecipe, chooseAutoEditRecipe } from "../engine/autoDirector";
+import { buildCaptionCues } from "../engine/captionEngine";
+import { directEditRecipe, sanitizeRecipe } from "../engine/deepseekDirector";
 import {
   analyzeBeatsAndDrop,
   analyzeFullTrackForDualPhoto,
@@ -890,5 +894,214 @@ describe("BeatCut Hardware Edition Core Engine", () => {
     const fullRes = analyzeFullTrackForDualPhoto(dropTrack, sr, 15);
     const absDrop = fullRes.musicStartOffset + fullRes.dropTime;
     expect(Math.abs(absDrop - 5.4)).toBeLessThan(0.12);
+  });
+
+  it("Auto-Director picks chill_intro for gentle no-drop tracks with lightLeak and zero tilt", () => {
+    const gentleTelemetry = {
+      bpm: 100,
+      introDuration: 5.0,
+      dropTime: 5.0,
+      clipDurationSec: 15.0,
+      dropContrastDb: 1.5,
+      hasStrongDrop: false,
+      hasStutterIntro: false,
+      stutterTimes: [],
+      kickCoverageRatio: 0.1,
+      energyTimeline: Array(15).fill(0.35),
+      preDropEnergy: 0.35,
+      postDropEnergy: 0.38,
+    };
+    const recipe = chooseAutoEditRecipe(gentleTelemetry, 2, "auto");
+    expect(recipe.archetypeId).toBe("chill_intro");
+    expect(recipe.overlays.lightLeakIntro).toBe(true);
+    expect(recipe.motionParams.photo2TiltStartDeg).toBe(0);
+    expect(recipe.motionParams.photo2TiltEndDeg).toBe(0);
+
+    const tl = buildDualPhotoTimeline({
+      durationSec: 15,
+      dropTime: 5.0,
+      beatTimes: [],
+      recipe,
+      photoCount: 2,
+    });
+    const stEarly = evaluateDualPhotoFrame(tl, 0.4);
+    expect(stEarly.lightLeak).toBeGreaterThan(0.3);
+    const stAfter = evaluateDualPhotoFrame(tl, 6.0);
+    expect(stAfter.rotationRad).toBe(0);
+  });
+
+  it("Auto-Director picks bw_drop_reveal or radial_rgb_drop on clean intro + strong drop and drops B&W at drop", () => {
+    const tel = {
+      bpm: 128,
+      introDuration: 5.0,
+      dropTime: 5.0,
+      clipDurationSec: 15.0,
+      dropContrastDb: 9.0,
+      hasStrongDrop: true,
+      hasStutterIntro: false,
+      stutterTimes: [],
+      kickCoverageRatio: 0.65,
+      energyTimeline: [0.2, 0.2, 0.2, 0.2, 0.2, 0.9, 0.9, 0.9],
+      preDropEnergy: 0.2,
+      postDropEnergy: 0.9,
+    };
+    const picked = chooseAutoEditRecipe(tel, 2, "auto");
+    expect(["bw_drop_reveal", "radial_rgb_drop"]).toContain(picked.archetypeId);
+
+    const bwRecipe = buildArchetypeRecipe("bw_drop_reveal", tel);
+    const tlBw = buildDualPhotoTimeline({
+      durationSec: 15,
+      dropTime: 5.0,
+      beatTimes: [],
+      recipe: bwRecipe,
+      photoCount: 2,
+    });
+    expect(evaluateDualPhotoFrame(tlBw, 4.0).bwAmount).toBe(1);
+    expect(evaluateDualPhotoFrame(tlBw, 5.3).bwAmount).toBeLessThan(0.05);
+  });
+
+  it("Auto-Director detects stutter intro clicks and selects stutter_bass", () => {
+    const stutterTel = {
+      bpm: 132,
+      introDuration: 3.6,
+      dropTime: 3.6,
+      clipDurationSec: 12.0,
+      dropContrastDb: 9.5,
+      hasStrongDrop: true,
+      hasStutterIntro: true,
+      stutterTimes: [2.9, 3.06, 3.22, 3.38],
+      kickCoverageRatio: 0.7,
+      energyTimeline: [0.15, 0.15, 0.4, 0.85, 0.9],
+      preDropEnergy: 0.3,
+      postDropEnergy: 0.88,
+    };
+    expect(chooseAutoEditRecipe(stutterTel, 2, "auto").archetypeId).toBe("stutter_bass");
+
+    const sr = 16000;
+    const pcm = new Float32Array(sr * 12);
+    for (let i = 0; i < Math.floor(2.6 * sr); i++) {
+      pcm[i] = 0.08 * Math.sin((2 * Math.PI * 330 * i) / sr);
+    }
+    for (const sec of [2.9, 3.06, 3.22, 3.38]) {
+      const i0 = Math.floor(sec * sr);
+      for (let k = 0; k < Math.floor(0.04 * sr) && i0 + k < pcm.length; k++) {
+        pcm[i0 + k] += 0.65 * Math.sin((2 * Math.PI * 1800 * k) / sr) * Math.exp(-k / 150);
+      }
+    }
+    for (let sec = 3.6; sec < 11.8; sec += 0.46) {
+      const i0 = Math.floor(sec * sr);
+      for (let k = 0; k < Math.floor(0.18 * sr) && i0 + k < pcm.length; k++) {
+        pcm[i0 + k] += 0.9 * Math.sin((2 * Math.PI * 58 * k) / sr) * Math.exp(-k / 1400);
+      }
+    }
+    const analysis = analyzeFullTrackForDualPhoto(pcm, sr, 12);
+    const measured = analyzeMusicTelemetry(pcm, sr, analysis);
+    expect(measured.hasStutterIntro || measured.stutterTimes.length >= 3).toBe(true);
+  });
+
+  it("captionEngine parses LRC timestamps and formats stacked 2-line ~ tilde captions", () => {
+    const lrcCues = buildCaptionCues("[00:01.00]Đến bên anh em mong\n[00:03.50]được che chở anh à!", {
+      clipStartSec: 0,
+      clipDur: 15,
+      anchorTimes: [],
+      caseMode: "upper_no_accent",
+    });
+    expect(lrcCues.length).toBe(1);
+    expect(lrcCues[0].start).toBe(1.0);
+    expect(lrcCues[0].line1).toBe("DEN BEN ANH EM MONG");
+    expect(lrcCues[0].line2).toBe("~ DUOC CHE CHO ANH A! ~");
+
+    const plainCues = buildCaptionCues("Line one\nLine two\nLine three\nLine four", {
+      clipStartSec: 0,
+      clipDur: 15,
+      anchorTimes: [],
+      caseMode: "keep",
+    });
+    expect(plainCues.length).toBe(2);
+    plainCues.forEach((c) => {
+      expect(c.start).toBeGreaterThanOrEqual(0.4);
+      expect(c.end).toBeLessThanOrEqual(14.7);
+    });
+  });
+
+  it("deepseekDirector sanitizes JSON/drifts safely and falls back cleanly offline", async () => {
+    const telemetry = {
+      bpm: 124,
+      introDuration: 5.0,
+      dropTime: 5.0,
+      clipDurationSec: 15.0,
+      dropContrastDb: 8.0,
+      hasStrongDrop: true,
+      hasStutterIntro: false,
+      stutterTimes: [],
+      kickCoverageRatio: 0.6,
+      energyTimeline: [0.2, 0.2, 0.8, 0.8],
+      preDropEnergy: 0.2,
+      postDropEnergy: 0.8,
+    };
+    const fallback = chooseAutoEditRecipe(telemetry, 2, "auto");
+
+    let called = 0;
+    const spyFetch: typeof fetch = async () => {
+      called++;
+      return new Response("{}");
+    };
+    const noKeyRes = await directEditRecipe({
+      cfg: { apiKey: "", baseUrl: "https://api.deepseek.com/v1", model: "deepseek-chat" },
+      telemetry,
+      photoCount: 2,
+      offlineRecipe: fallback,
+      clipDur: 15,
+      caseMode: "upper_no_accent",
+      fetchImpl: spyFetch,
+    });
+    expect(noKeyRes.source).toBe("offline");
+    expect(called).toBe(0);
+
+    const badJsonFetch: typeof fetch = async () =>
+      new Response(JSON.stringify({ choices: [{ message: { content: "not json" } }] }), { status: 200 });
+    const badRes = await directEditRecipe({
+      cfg: { apiKey: "sk-dummy", baseUrl: "https://api.deepseek.com/v1", model: "deepseek-chat" },
+      telemetry,
+      photoCount: 2,
+      offlineRecipe: fallback,
+      clipDur: 15,
+      caseMode: "upper_no_accent",
+      fetchImpl: badJsonFetch,
+    });
+    expect(badRes.source).toBe("offline");
+    expect(badRes.error).toBeTruthy();
+
+    const goodFetch: typeof fetch = async () =>
+      new Response(
+        JSON.stringify({
+          choices: [
+            {
+              message: {
+                content: JSON.stringify({
+                  archetypeId: "chill_intro",
+                  motionParams: { photo1DriftAmp: 0.5 },
+                }),
+              },
+            },
+          ],
+        }),
+        { status: 200 }
+      );
+    const okRes = await directEditRecipe({
+      cfg: { apiKey: "sk-dummy", baseUrl: "https://api.deepseek.com/v1", model: "deepseek-chat" },
+      telemetry,
+      photoCount: 2,
+      offlineRecipe: fallback,
+      clipDur: 15,
+      caseMode: "upper_no_accent",
+      fetchImpl: goodFetch,
+    });
+    expect(okRes.source).toBe("deepseek");
+    expect(okRes.recipe.archetypeId).toBe("chill_intro");
+    expect(okRes.recipe.motionParams.photo1DriftAmp).toBe(0.016);
+
+    const sanitizedBadArch = sanitizeRecipe({ archetypeId: "nonexistent_mode" }, fallback, telemetry);
+    expect(sanitizedBadArch.archetypeId).toBe(fallback.archetypeId);
   });
 });

@@ -12,7 +12,7 @@ from typing import Any, Callable, Literal
 
 import cv2
 import numpy as np
-from PIL import Image, ImageOps
+from PIL import Image, ImageDraw, ImageFont, ImageOps
 
 from assembler.lut_generator import get_lut_cube_path
 from bootstrap.ffmpeg_utils import ProcessRegistry, find_ffmpeg, get_safe_ffmpeg_threads, probe_media
@@ -493,6 +493,7 @@ def build_dual_photo_timeline(
     motion_grid_times: list[float] | None = None,
     kick_times: list[float] | None = None,
     photo1_motion_strength: Photo1MotionStrength = "medium",
+    recipe: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     dur = max(1.0, float(duration_sec))
     cut_t = round(max(0.4, min(dur - 0.3, float(drop_time))), 3)
@@ -502,6 +503,23 @@ def build_dual_photo_timeline(
         photo1_motion_strength if photo1_motion_strength in ("subtle", "medium", "strong") else "medium"
     )
     p1_mult = 0.65 if p1_strength == "subtle" else (1.35 if p1_strength == "strong" else 1.0)
+
+    eff_transition = transition_style
+    eff_p2_orig = bool(photo2_keep_original_color)
+    eff_vignette = bool(vignette_enabled)
+    amp_x_override: float | None = None
+    if isinstance(recipe, dict):
+        mp = recipe.get("motionParams") or {}
+        if isinstance(mp, dict) and mp.get("photo1DriftAmp") is not None:
+            amp_x_override = max(0.0, min(0.016, float(mp["photo1DriftAmp"])))
+        if recipe.get("transitionStyle") in ("double_flash", "soft_blur", "none"):
+            eff_transition = recipe["transitionStyle"]
+        if "photo2Filter" in recipe:
+            eff_p2_orig = recipe["photo2Filter"] == "original"
+        ov = recipe.get("overlays") or {}
+        if isinstance(ov, dict) and "vignette" in ov:
+            eff_vignette = bool(vignette_enabled) and bool(ov["vignette"])
+
     fallback = None
     motion_src = motion_grid_times if (motion_grid_times and len(motion_grid_times) >= 2) else photo1_key_times
     if not motion_src or len(motion_src) < 2 or not photo2_beat_times:
@@ -527,37 +545,41 @@ def build_dual_photo_timeline(
     else:
         p2_times[0] = cut_t
 
-    p1_kfs = [
-        {
-            "timeSec": t,
-            "offsetX": max(-0.016, min(0.016, _PHOTO1_PLUS_PATTERN[i % len(_PHOTO1_PLUS_PATTERN)][0] * p1_mult)),
-            "offsetY": max(-0.015, min(0.015, _PHOTO1_PLUS_PATTERN[i % len(_PHOTO1_PLUS_PATTERN)][1] * p1_mult)),
-            "scale": 1.14,
-        }
-        for i, t in enumerate(p1_times)
-    ]
+    p1_kfs = []
+    for i, t in enumerate(p1_times):
+        ux, uy = _PHOTO1_PLUS_PATTERN[i % len(_PHOTO1_PLUS_PATTERN)]
+        if amp_x_override is not None:
+            sx = (amp_x_override if ux > 0 else (-amp_x_override if ux < 0 else 0.0))
+            sy = (amp_x_override * 0.85 if uy > 0 else (-amp_x_override * 0.85 if uy < 0 else 0.0))
+        else:
+            sx = max(-0.016, min(0.016, ux * p1_mult))
+            sy = max(-0.015, min(0.015, uy * p1_mult))
+        p1_kfs.append({"timeSec": t, "offsetX": sx, "offsetY": sy, "scale": 1.14})
 
     if kick_times is not None:
         clean_kicks = sorted({round(float(k), 3) for k in kick_times if 0.0 <= float(k) <= dur})
     else:
         clean_kicks = sorted({round(float(x), 3) for x in [*[t for t in p1_times if 0.55 <= t < cut_t - 0.04], *p2_times]})
 
-    return {
+    res = {
         "durationSec": dur,
         "dropTime": cut_t,
         "bpm": eff_bpm,
         "pulseStrength": pulse_strength,
         "flashIntensity": flash_val,
-        "photo2KeepOriginalColor": bool(photo2_keep_original_color),
+        "photo2KeepOriginalColor": eff_p2_orig,
         "photo2SmoothTilt": bool(photo2_smooth_tilt),
-        "vignetteEnabled": bool(vignette_enabled),
-        "transitionStyle": transition_style if transition_style in ("double_flash", "soft_blur", "none") else "double_flash",
+        "vignetteEnabled": eff_vignette,
+        "transitionStyle": eff_transition if eff_transition in ("double_flash", "soft_blur", "none") else "double_flash",
         "photo1MotionStrength": p1_strength,
         "photo1Keyframes": p1_kfs,
         "photo1FlashTimes": clean_kicks,
         "photo2BeatTimes": p2_times,
         "kickTimes": clean_kicks,
     }
+    if isinstance(recipe, dict):
+        res["recipe"] = recipe
+    return res
 
 
 def evaluate_double_flash_transition(
@@ -752,8 +774,10 @@ def evaluate_dual_photo_frame(timeline: dict[str, Any], t_sec: float) -> dict[st
     dur = max(1.0, float(timeline["durationSec"]))
     t = max(0.0, min(dur, float(t_sec)))
     cut_t = float(timeline["dropTime"])
+    recipe = timeline.get("recipe")
     flash_scale = float(timeline.get("flashIntensity", 1.0))
-    peak_alpha = max(0.0, min(0.40, _BASE_EXPOSURE_PEAK * flash_scale))
+    base_peak = float((recipe or {}).get("motionParams", {}).get("exposurePulseAmp", _BASE_EXPOSURE_PEAK)) if isinstance(recipe, dict) else _BASE_EXPOSURE_PEAK
+    peak_alpha = max(0.0, min(0.40, base_peak * flash_scale))
     vignette_enabled = bool(timeline.get("vignetteEnabled", True))
     blur_angle = 0.42
 
@@ -769,10 +793,31 @@ def evaluate_dual_photo_frame(timeline: dict[str, Any], t_sec: float) -> dict[st
 
     photo2_filtered = not timeline.get("photo2KeepOriginalColor", True)
 
+    bw_amount = 0.0
+    light_leak = 0.0
+    if isinstance(recipe, dict):
+        arch = recipe.get("archetypeId", "radial_rgb_drop")
+        ov = recipe.get("overlays") or {}
+        if arch == "bw_drop_reveal":
+            bw_amount = 1.0 if t < cut_t else (1.0 - _smooth01(dt_rel / 0.18))
+            if ov.get("lightLeakIntro"):
+                light_leak = 0.4 * (1.0 - abs(dt_rel) / 0.3) if abs(dt_rel) < 0.3 else 0.0
+        elif arch == "stutter_bass":
+            bw_amount = 1.0 if t < cut_t else (1.0 - _smooth01(dt_rel / 0.10))
+        elif ov.get("bwReveal"):
+            bw_amount = 1.0 if t < cut_t else (1.0 - _smooth01(dt_rel / 0.18))
+        if arch == "chill_intro" or (ov.get("lightLeakIntro") and arch != "bw_drop_reveal"):
+            intro_l = (0.85 * _smooth01(t / 0.12) * (1.0 - _smooth01((t - 0.25) / 0.95))) if t < 1.2 else 0.0
+            drop_l = (0.35 * (1.0 - abs(dt_rel) / 0.35)) if abs(dt_rel) < 0.35 else 0.0
+            light_leak = intro_l + drop_l
+
     if t < cut_t:
-        intro_u = _out_cubic(t / _INTRO_FADE_SEC) if t < _INTRO_FADE_SEC else 1.0
+        is_chill = isinstance(recipe, dict) and recipe.get("archetypeId") == "chill_intro"
+        i_dur = 0.8 if is_chill else _INTRO_FADE_SEC
+        i_blur_amp = 0.022 if is_chill else _INTRO_BLUR_AMP
+        intro_u = _out_cubic(t / i_dur) if t < i_dur else 1.0
         fade_alpha = intro_u
-        intro_blur = _INTRO_BLUR_AMP * (1.0 - intro_u) if t < _INTRO_FADE_SEC else 0.0
+        intro_blur = i_blur_amp * (1.0 - intro_u) if t < i_dur else 0.0
 
         kfs = timeline["photo1Keyframes"]
         offset_x, offset_y = 0.0, 0.0
@@ -806,6 +851,8 @@ def evaluate_dual_photo_frame(timeline: dict[str, Any], t_sec: float) -> dict[st
             "darkDip": tr["darkDip"],
             "blackFlashAlpha": overlay_alpha,
             "fadeAlpha": fade_alpha,
+            "bwAmount": bw_amount,
+            "lightLeak": light_leak,
             "timeSec": t,
         }
 
@@ -813,14 +860,19 @@ def evaluate_dual_photo_frame(timeline: dict[str, Any], t_sec: float) -> dict[st
     safe_base_scale = 1.08
     t2 = max(0.001, dur - cut_t)
     p = max(0.0, min(1.0, dt_drop / t2))
-    visual_zoom = 1.10 - 0.10 * p
-    rot_deg = 2.0 - 4.0 * p
+    mp = (recipe.get("motionParams") or {}) if isinstance(recipe, dict) else {}
+    z_start = float(mp.get("photo2ZoomStart", 1.10))
+    z_end = float(mp.get("photo2ZoomEnd", 1.00))
+    t_start = float(mp.get("photo2TiltStartDeg", 2.0))
+    t_end = float(mp.get("photo2TiltEndDeg", -2.0))
+    visual_zoom = z_start + (z_end - z_start) * p
+    rot_deg = t_start + (t_end - t_start) * p
 
     scale = safe_base_scale * (visual_zoom + tr["zoomPulse"])
     rotation_rad = math.radians(rot_deg) if timeline.get("photo2SmoothTilt", True) else 0.0
 
     strength = timeline["pulseStrength"]
-    lift_y = 0.0035 if strength == "light" else (0.0078 if strength == "strong" else 0.0052)
+    lift_y = float(mp["midBeatLiftY"]) if "midBeatLiftY" in mp else (0.0035 if strength == "light" else (0.0078 if strength == "strong" else 0.0052))
     kick_period = _estimate_kick_period(kicks, float(timeline["bpm"]))
     p2_kicks = [k for k in kicks if k >= cut_t - 0.02]
     offset_y = 0.0
@@ -866,8 +918,41 @@ def evaluate_dual_photo_frame(timeline: dict[str, Any], t_sec: float) -> dict[st
         "darkDip": tr["darkDip"],
         "blackFlashAlpha": overlay_alpha,
         "fadeAlpha": fade_alpha,
+        "bwAmount": bw_amount,
+        "lightLeak": light_leak,
         "timeSec": t,
     }
+
+
+def _prerender_caption_cue(cue: dict[str, Any], w: int, h: int) -> tuple[float, float, np.ndarray, np.ndarray]:
+    """Pre-render 2-line CapCut caption cue once to normalized RGB & Alpha arrays."""
+    img = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(img)
+    font_path = None
+    for cand in (r"C:\Windows\Fonts\segoeui.ttf", r"C:\Windows\Fonts\arial.ttf"):
+        if os.path.isfile(cand):
+            font_path = cand
+            break
+    f1_sz = max(18, int(round(0.036 * h)))
+    f2_sz = max(15, int(round(0.88 * f1_sz)))
+    try:
+        font1 = ImageFont.truetype(font_path, f1_sz) if font_path else ImageFont.load_default()
+        font2 = ImageFont.truetype(font_path, f2_sz) if font_path else ImageFont.load_default()
+    except Exception:
+        font1 = font2 = ImageFont.load_default()
+
+    l1 = str(cue.get("line1", "")).strip()
+    l2 = str(cue.get("line2", "")).strip()
+    y1 = int(round(0.72 * h))
+    y2 = int(round(y1 + 1.3 * f1_sz))
+    if l1:
+        draw.text((w * 0.5, y1), l1, font=font1, fill=(255, 255, 255, 235), anchor="ms")
+    if l2:
+        draw.text((w * 0.5, y2), l2, font=font2, fill=(255, 255, 255, 235), anchor="ms")
+    arr = np.asarray(img, dtype=np.float32) / 255.0
+    rgb = arr[..., :3]
+    alpha = arr[..., 3:4]
+    return float(cue.get("start", 0.0)), float(cue.get("end", 0.0)), rgb, alpha
 
 
 def _prepare_graded_fullscreen_source(
@@ -1103,6 +1188,8 @@ def render_dual_photo_mp4(
     music_volume: float = 1.0,
     music_start_sec: float = 0.0,
     photo1_motion_strength: Photo1MotionStrength = "medium",
+    recipe: dict[str, Any] | None = None,
+    captions: list[dict[str, Any]] | None = None,
     progress_cb: Callable[[float, str], None] | None = None,
 ) -> Path:
     """Render calibrated 9:16 Dual-Photo Split Blur-Pulse MP4 via local FFmpeg pipe."""
@@ -1139,7 +1226,10 @@ def render_dual_photo_mp4(
         vignette_enabled=vignette_enabled,
         transition_style=transition_style,
         photo1_motion_strength=photo1_motion_strength,
+        recipe=recipe,
     )
+    if isinstance(recipe, dict) and "photo2Filter" in recipe:
+        photo2_keep_original_color = recipe["photo2Filter"] == "original"
 
     if progress_cb:
         progress_cb(5.0, f"Đang chuẩn bị ảnh & bộ lọc {w}x{h} ({fps}fps)...")
@@ -1284,6 +1374,14 @@ def render_dual_photo_mp4(
 
     px_scale = max(0.5, h / 1280.0)
     grain_rng = np.random.default_rng(1337)
+    yy_n, xx_n = np.mgrid[0:h, 0:w].astype(np.float32)
+    px_n = xx_n / float(max(1, w))
+    py_n = yy_n / float(max(1, h))
+    dvx = (px_n + 0.05) * 1.0
+    dvy = (py_n + 0.05) * 0.75
+    leak_spatial = (np.exp(-(dvx * dvx + dvy * dvy) * 3.2) + 0.55 * np.exp(-(px_n * px_n) * 18.0))[..., None]
+    leak_orange = np.array([1.0, 0.45, 0.12], dtype=np.float32)[None, None, :]
+    prerendered_caps = [_prerender_caption_cue(c, w, h) for c in (captions or []) if c.get("line1")]
 
     try:
         assert proc.stdin is not None
@@ -1336,6 +1434,13 @@ def render_dual_photo_mp4(
                     cy_d = int((dust_y[idx_d] + dust_vy[idx_d] * t_sec) % h)
                     frame[cy_d, cx_d] = frame[cy_d, cx_d] * 0.86 + 0.14
 
+            # Smooth film B&W Reveal (before bloom)
+            bw_amt = float(st.get("bwAmount", 0.0))
+            if bw_amt > 0.001:
+                lum_bw = (0.2126 * frame[..., 0] + 0.7152 * frame[..., 1] + 0.0722 * frame[..., 2])[..., None]
+                bw_rgb = np.clip((lum_bw - 0.5) * 1.12 + 0.5, 0.0, 1.0)
+                frame = frame * (1.0 - bw_amt) + bw_rgb * bw_amt
+
             bloom_g = float(st.get("bloomGain", 0.0))
             if bloom_g > 0.0005:
                 lum_b = 0.2126 * frame[..., 0] + 0.7152 * frame[..., 1] + 0.0722 * frame[..., 2]
@@ -1345,6 +1450,13 @@ def render_dual_photo_mp4(
             # Rule 5: Global Soft Dark Vignette applied to BOTH Photo 1 & Photo 2
             if st.get("vignetteEnabled", True):
                 frame = frame * vignette
+
+            # Warm Orange Film Burn Light Leak (Screen blend)
+            leak_amt = float(st.get("lightLeak", 0.0))
+            if leak_amt > 0.001:
+                pulse_l = 0.85 + 0.15 * math.sin(t_sec * 2.3)
+                lc = np.clip(leak_orange * leak_amt * leak_spatial * pulse_l, 0.0, 1.0)
+                frame = 1.0 - (1.0 - frame) * (1.0 - lc)
 
             # Optical Exposure Dip (highlight-preserving curve) + Double-Flash blink darkDip
             ev = max(0.0, min(0.45, float(st["blackFlashAlpha"])))
@@ -1361,6 +1473,14 @@ def render_dual_photo_mp4(
             lum_g = 0.2126 * frame[..., 0] + 0.7152 * frame[..., 1] + 0.0722 * frame[..., 2]
             grain = (grain_rng.random((h, w), dtype=np.float32) - 0.5) * 0.018 * (0.35 + 2.6 * lum_g * (1.0 - lum_g))
             frame = np.clip(frame + grain[..., None], 0.0, 1.0)
+
+            for cs, ce, c_rgb, c_alpha in prerendered_caps:
+                if cs <= t_sec <= ce:
+                    c_a = _smooth01((t_sec - cs) / 0.22) * _smooth01((ce - t_sec) / 0.18)
+                    if c_a > 0.005:
+                        eff_a = c_alpha * c_a
+                        frame = frame * (1.0 - eff_a) + c_rgb * eff_a
+                    break
 
             frame *= max(0.0, min(1.0, st["fadeAlpha"]))
 

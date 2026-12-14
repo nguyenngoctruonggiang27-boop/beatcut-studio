@@ -69,7 +69,7 @@ function percentileSorted(sorted: Float32Array, q: number): number {
   return sorted[idx];
 }
 
-interface KickEnvelopeData {
+export interface KickEnvelopeData {
   effSr: number;
   dur: number;
   hopDt: number;
@@ -82,7 +82,7 @@ interface KickEnvelopeData {
   p95Flux: number;
 }
 
-function extractKickAndMidEnvelopes(mono: Float32Array, sampleRate: number): KickEnvelopeData | null {
+export function extractKickAndMidEnvelopes(mono: Float32Array, sampleRate: number): KickEnvelopeData | null {
   if (mono.length < 512) return null;
   const sr = Math.max(8000, sampleRate);
   const decim = Math.max(1, Math.floor(sr / 16000));

@@ -1,6 +1,8 @@
 import type {
+  ArchetypeChoice,
   AspectMode,
   BeatDensity,
+  CaptionCaseMode,
   ColorFilterId,
   DualPhotoDurationMode,
   DualPhotoQuality,
@@ -16,6 +18,7 @@ import type {
 } from "./types";
 
 const SETTINGS_KEY = "beatcut_hw_settings_v1";
+const DEEPSEEK_CFG_KEY = "beatcut_deepseek_cfg_v1";
 const DB_NAME = "beatcut-hw-vault";
 const DB_VERSION = 1;
 const STORE_NAME = "tracks";
@@ -45,6 +48,11 @@ export const DEFAULT_USER_SETTINGS: UserSettings = {
   dualPhoto1Motion: "medium",
   dualAiEnabled: false,
   dualAiApiKey: "",
+  dualArchetype: "auto",
+  fxLightLeak: true,
+  fxDust: true,
+  fxCaption: true,
+  captionCase: "upper_no_accent",
 };
 
 const VALID_FILTERS = new Set<ColorFilterId>([
@@ -67,6 +75,15 @@ const VALID_MUSIC_START_MODES = new Set<DualMusicStartMode>(["auto_drop", "start
 const VALID_BEAT_DENSITIES = new Set<BeatDensity>(["0.5x", "1x", "2x"]);
 const VALID_TRANSITION_STYLES = new Set<TransitionStyle>(["double_flash", "soft_blur", "none"]);
 const VALID_P1_MOTIONS = new Set<Photo1MotionStrength>(["subtle", "medium", "strong"]);
+const VALID_ARCHETYPES = new Set<ArchetypeChoice>([
+  "auto",
+  "chill_intro",
+  "bw_drop_reveal",
+  "stutter_bass",
+  "radial_rgb_drop",
+  "multi_glitch_grid",
+]);
+const VALID_CAPTION_CASES = new Set<CaptionCaseMode>(["upper_no_accent", "keep"]);
 
 function clampNum(v: unknown, min: number, max: number, fallback: number): number {
   const n = typeof v === "number" ? v : Number(v);
@@ -133,6 +150,15 @@ export function sanitizeUserSettings(raw: Partial<UserSettings> | null | undefin
       : d.dualPhoto1Motion,
     dualAiEnabled: typeof raw.dualAiEnabled === "boolean" ? raw.dualAiEnabled : d.dualAiEnabled,
     dualAiApiKey: typeof raw.dualAiApiKey === "string" ? raw.dualAiApiKey.slice(0, 256) : d.dualAiApiKey,
+    dualArchetype: VALID_ARCHETYPES.has(raw.dualArchetype as ArchetypeChoice)
+      ? (raw.dualArchetype as ArchetypeChoice)
+      : d.dualArchetype,
+    fxLightLeak: typeof raw.fxLightLeak === "boolean" ? raw.fxLightLeak : d.fxLightLeak,
+    fxDust: typeof raw.fxDust === "boolean" ? raw.fxDust : d.fxDust,
+    fxCaption: typeof raw.fxCaption === "boolean" ? raw.fxCaption : d.fxCaption,
+    captionCase: VALID_CAPTION_CASES.has(raw.captionCase as CaptionCaseMode)
+      ? (raw.captionCase as CaptionCaseMode)
+      : d.captionCase,
   };
 }
 
@@ -162,6 +188,72 @@ export function saveUserSettings(
     // Ignore storage quota errors cleanly
   }
   return merged;
+}
+
+export interface StoredDeepSeekConfig {
+  apiKey: string;
+  baseUrl: string;
+  model: string;
+}
+
+const DEFAULT_DS_CFG: StoredDeepSeekConfig = {
+  apiKey: "",
+  baseUrl: "https://api.deepseek.com/v1",
+  model: "deepseek-chat",
+};
+
+export function loadDeepSeekConfig(
+  storageObj?: Pick<Storage, "getItem"> | null
+): StoredDeepSeekConfig {
+  try {
+    const store =
+      storageObj !== undefined ? storageObj : typeof localStorage !== "undefined" ? localStorage : null;
+    if (!store) return { ...DEFAULT_DS_CFG };
+    const raw = store.getItem(DEEPSEEK_CFG_KEY);
+    if (!raw) return { ...DEFAULT_DS_CFG };
+    const parsed = JSON.parse(raw) as Partial<StoredDeepSeekConfig>;
+    return {
+      apiKey: typeof parsed.apiKey === "string" ? parsed.apiKey.slice(0, 256) : "",
+      baseUrl:
+        typeof parsed.baseUrl === "string" && parsed.baseUrl.trim()
+          ? parsed.baseUrl.trim().slice(0, 256)
+          : DEFAULT_DS_CFG.baseUrl,
+      model:
+        typeof parsed.model === "string" && parsed.model.trim()
+          ? parsed.model.trim().slice(0, 128)
+          : DEFAULT_DS_CFG.model,
+    };
+  } catch {
+    return { ...DEFAULT_DS_CFG };
+  }
+}
+
+export function saveDeepSeekConfig(
+  partial: Partial<StoredDeepSeekConfig>,
+  storageObj?: Pick<Storage, "getItem" | "setItem"> | null
+): StoredDeepSeekConfig {
+  const prev = loadDeepSeekConfig(storageObj);
+  const next: StoredDeepSeekConfig = {
+    apiKey: typeof partial.apiKey === "string" ? partial.apiKey.trim().slice(0, 256) : prev.apiKey,
+    baseUrl:
+      typeof partial.baseUrl === "string" && partial.baseUrl.trim()
+        ? partial.baseUrl.trim().slice(0, 256)
+        : prev.baseUrl,
+    model:
+      typeof partial.model === "string" && partial.model.trim()
+        ? partial.model.trim().slice(0, 128)
+        : prev.model,
+  };
+  try {
+    const store =
+      storageObj !== undefined ? storageObj : typeof localStorage !== "undefined" ? localStorage : null;
+    if (store) {
+      store.setItem(DEEPSEEK_CFG_KEY, JSON.stringify(next));
+    }
+  } catch {
+    // Ignore storage quota errors cleanly
+  }
+  return next;
 }
 
 function openVaultDB(): Promise<IDBDatabase> {

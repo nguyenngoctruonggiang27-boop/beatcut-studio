@@ -4,6 +4,8 @@ import type {
   DualPhotoFrameState,
   DualPhotoKeyframe,
   DualPhotoTimeline,
+  EditRecipe,
+  FxToggles,
   Photo1MotionStrength,
   PulseStrength,
   TransitionStyle,
@@ -107,6 +109,14 @@ export interface BuildTimelineInput {
   transitionStyle?: TransitionStyle;
   /** Photo 1 (+) drift strength: 'subtle' (~0.7%), 'medium' (default ~1.1%), 'strong' (~1.5%). */
   photo1MotionStrength?: Photo1MotionStrength;
+  /** Optional Auto-Director EditRecipe overriding motion, transitions & CapCut FX modules. */
+  recipe?: EditRecipe;
+  /** Distinct photo slot count (1..5). Defaults to 2. */
+  photoCount?: number;
+  /** Detected pre-drop rapid stutter timestamps (sec) for stutter_bass archetype. */
+  stutterTimes?: number[];
+  /** Individual UI toggles for Light Leak, Dust/Sparkles, and Captions. */
+  fxToggles?: FxToggles;
 }
 
 function deriveFallbackGrid(
@@ -193,10 +203,39 @@ export function buildDualPhotoTimeline(input: BuildTimelineInput): DualPhotoTime
     p2Times[0] = cutT;
   }
 
+  const recipe = input.recipe;
   const p1Motion: Photo1MotionStrength = input.photo1MotionStrength ?? "medium";
   const motionMult = p1Motion === "subtle" ? 0.65 : p1Motion === "strong" ? 1.35 : 1.0;
-  const ampX = Math.min(0.016, BASE_DRIFT_X * motionMult);
-  const ampY = Math.min(0.016, BASE_DRIFT_Y * motionMult);
+  const ampX = recipe
+    ? Math.min(0.016, Math.max(0, recipe.motionParams.photo1DriftAmp))
+    : Math.min(0.016, BASE_DRIFT_X * motionMult);
+  const ampY = recipe ? Number((ampX * 0.85).toFixed(5)) : Math.min(0.016, BASE_DRIFT_Y * motionMult);
+
+  const effTransition: TransitionStyle = recipe ? recipe.transitionStyle : (input.transitionStyle ?? "double_flash");
+  const effPhoto2KeepOrig = recipe
+    ? recipe.photo2Filter === "original"
+    : (input.photo2KeepOriginalColor ?? true);
+  const effVignette = (input.vignetteEnabled ?? true) && (recipe ? recipe.overlays.vignette : true);
+  const photoCount = Math.max(1, Math.min(5, Math.round(input.photoCount ?? 2)));
+  const fxToggles: FxToggles = input.fxToggles
+    ? { ...input.fxToggles }
+    : { lightLeak: true, dust: true, caption: true };
+
+  const photoSchedule: { start: number; idx: number }[] = [{ start: 0, idx: 0 }];
+  if (photoCount >= 2) {
+    photoSchedule.push({ start: cutT, idx: 1 });
+  }
+  if (photoCount >= 3) {
+    const cycleStep = (8 * 60) / bpm;
+    let cursor = recipe?.archetypeId === "multi_glitch_grid" ? cutT + 2.0 : cutT + cycleStep;
+    let nextIdx = 2 % photoCount;
+    if (nextIdx === 0 && photoCount > 1) nextIdx = 1;
+    while (cursor < dur - 0.15) {
+      photoSchedule.push({ start: Number(cursor.toFixed(3)), idx: nextIdx });
+      nextIdx = nextIdx >= photoCount - 1 ? 1 : nextIdx + 1;
+      cursor += cycleStep;
+    }
+  }
 
   const photo1Keyframes: DualPhotoKeyframe[] = p1Times.map((t, idx) => {
     const pos = PHOTO1_PLUS_UNIT[idx % PHOTO1_PLUS_UNIT.length];
@@ -234,15 +273,20 @@ export function buildDualPhotoTimeline(input: BuildTimelineInput): DualPhotoTime
     bpm,
     pulseStrength,
     flashIntensity,
-    photo2KeepOriginalColor: input.photo2KeepOriginalColor ?? true,
+    photo2KeepOriginalColor: effPhoto2KeepOrig,
     photo2SmoothTilt: input.photo2SmoothTilt ?? true,
-    vignetteEnabled: input.vignetteEnabled ?? true,
-    transitionStyle: input.transitionStyle ?? "double_flash",
+    vignetteEnabled: effVignette,
+    transitionStyle: effTransition,
     photo1MotionStrength: p1Motion,
     photo1Keyframes,
     photo1FlashTimes: kickTimes,
     photo2BeatTimes: p2Times,
     kickTimes,
+    ...(recipe ? { recipe } : {}),
+    ...(input.photoCount !== undefined ? { photoCount } : {}),
+    ...(input.stutterTimes ? { stutterTimes: [...input.stutterTimes] } : {}),
+    ...(input.fxToggles ? { fxToggles } : {}),
+    ...(photoCount >= 3 || recipe ? { photoSchedule } : {}),
   };
 }
 
@@ -475,8 +519,10 @@ export function evaluateDualPhotoFrame(
   const dur = Math.max(1.0, timeline.durationSec);
   const t = Math.max(0, Math.min(dur, tSec));
   const cutT = timeline.dropTime;
+  const recipe = timeline.recipe;
   const flashScale = timeline.flashIntensity ?? 1.0;
-  const peakAlpha = Math.max(0, Math.min(0.40, BASE_EXPOSURE_PEAK * flashScale));
+  const basePeak = recipe ? recipe.motionParams.exposurePulseAmp : BASE_EXPOSURE_PEAK;
+  const peakAlpha = Math.max(0, Math.min(0.40, basePeak * flashScale));
   const blurAngle = 0.42;
 
   const tStyle: TransitionStyle = timeline.transitionStyle ?? "double_flash";
@@ -496,12 +542,153 @@ export function evaluateDualPhotoFrame(
 
   const photo2Filtered = !timeline.photo2KeepOriginalColor;
 
+  // Auto-Director CapCut FX channels (all strictly 0 when no recipe is present)
+  let bwAmount = 0;
+  let lightLeak = 0;
+  let dustSparkle = 0;
+  let glitchAmount = 0;
+  let gridMode = 0;
+  let stutterFlash = 0;
+
+  if (recipe) {
+    const fx = timeline.fxToggles ?? { lightLeak: true, dust: true, caption: true };
+    const ov = recipe.overlays;
+    const arch = recipe.archetypeId;
+
+    if (fx.lightLeak) {
+      if (arch === "chill_intro" || (ov.lightLeakIntro && arch !== "bw_drop_reveal")) {
+        const introLeak =
+          t < 1.2 ? 0.85 * smooth01(t / 0.12) * (1 - smooth01((t - 0.25) / 0.95)) : 0;
+        const dropLeak = Math.abs(dtRel) < 0.35 ? 0.35 * (1 - Math.abs(dtRel) / 0.35) : 0;
+        lightLeak = introLeak + dropLeak;
+      } else if (arch === "bw_drop_reveal") {
+        lightLeak = Math.abs(dtRel) < 0.3 ? 0.4 * (1 - Math.abs(dtRel) / 0.3) : 0;
+      }
+    }
+
+    if (fx.dust) {
+      if (arch === "chill_intro") {
+        dustSparkle = 0.6;
+      } else if (arch === "bw_drop_reveal") {
+        dustSparkle = t >= cutT ? 0.35 : 0;
+      } else if (arch === "multi_glitch_grid") {
+        dustSparkle = 0.3;
+      } else if (ov.filmDust || ov.sparkles) {
+        dustSparkle = 0.3;
+      }
+    }
+
+    if (arch === "bw_drop_reveal") {
+      bwAmount = t < cutT ? 1 : 1 - smooth01(dtRel / 0.18);
+    } else if (arch === "stutter_bass") {
+      bwAmount = t < cutT ? 1 : 1 - smooth01(dtRel / 0.10);
+    } else if (ov.bwReveal) {
+      bwAmount = t < cutT ? 1 : 1 - smooth01(dtRel / 0.18);
+    }
+
+    if (arch === "stutter_bass" || ov.stutterFlash) {
+      const sTimes =
+        timeline.stutterTimes && timeline.stutterTimes.length > 0
+          ? timeline.stutterTimes
+          : [cutT - 0.6, cutT - 0.45, cutT - 0.3, cutT - 0.15];
+      for (let i = 0; i < sTimes.length; i++) {
+        const s = sTimes[i];
+        if (t >= s && t < s + 0.11) {
+          stutterFlash = (i % 2 === 0 ? -0.8 : 0.6) * (1 - (t - s) / 0.11);
+          break;
+        }
+      }
+    }
+
+    if (arch === "multi_glitch_grid" || ov.grid3x3AtDrop) {
+      glitchAmount = Math.abs(dtRel) < 0.2 ? 1 - Math.abs(dtRel) / 0.2 : 0;
+      if (dtRel >= 0 && dtRel <= 2.0) {
+        gridMode = smooth01(dtRel / 0.12) * (1 - smooth01((dtRel - 1.75) / 0.25));
+      }
+    }
+  }
+
+  // Multi-photo scheduling (only when photoCount >= 3; otherwise A=0, B=1, filterA=true)
+  let photoIndexA = 0;
+  let photoIndexB = 1;
+  let filterA = true;
+  let finalPhotoMix = tr.photoMix;
+  if ((timeline.photoCount ?? 2) >= 3 && timeline.photoSchedule && timeline.photoSchedule.length >= 2) {
+    const sched = timeline.photoSchedule;
+    if (t < sched[1].start) {
+      photoIndexA = 0;
+      photoIndexB = 1;
+      filterA = true;
+      finalPhotoMix = tr.photoMix;
+    } else {
+      let curK = 1;
+      for (let k = 1; k < sched.length; k++) {
+        if (t >= sched[k].start) curK = k;
+        else break;
+      }
+      // Check smooth cross-dissolve around post-drop schedule switches k >= 2
+      let switched = false;
+      for (let k = 2; k < sched.length; k++) {
+        const s = sched[k].start;
+        if (t >= s - 0.06 && t <= s + 0.06) {
+          photoIndexA = sched[k - 1].idx;
+          photoIndexB = sched[k].idx;
+          finalPhotoMix = smooth01((t - (s - 0.06)) / 0.12);
+          filterA = photo2Filtered;
+          switched = true;
+          break;
+        }
+      }
+      if (!switched) {
+        if (curK === 1 && dtRel < 0.36) {
+          photoIndexA = 0;
+          photoIndexB = 1;
+          filterA = true;
+          finalPhotoMix = tr.photoMix;
+        } else {
+          const curIdx = sched[curK].idx;
+          photoIndexA = curIdx;
+          photoIndexB = curIdx;
+          filterA = curK === 1 && tr.photoMix < 0.999 ? true : photo2Filtered;
+          finalPhotoMix = curIdx === 0 ? 0 : 1;
+        }
+      }
+    }
+  }
+
+  const fxSpread = recipe
+    ? {
+        bwAmount,
+        lightLeak,
+        dustSparkle,
+        glitchAmount,
+        gridMode,
+        stutterFlash,
+        photoIndexA,
+        photoIndexB,
+        filterA,
+      }
+    : {
+        bwAmount: 0,
+        lightLeak: 0,
+        dustSparkle: 0,
+        glitchAmount: 0,
+        gridMode: 0,
+        stutterFlash: 0,
+        photoIndexA: 0,
+        photoIndexB: 1,
+        filterA: true,
+      };
+
   if (t < cutT) {
     // -------------------- SEGMENT 1: PHOTO 1 (CALM FILM DRIFT + CALIBRATED SMOOTH FADE-IN) --------------------
-    const introDur = INTRO_FADE_SEC;
+    const introDur = recipe?.archetypeId === "chill_intro" ? 0.8 : INTRO_FADE_SEC;
     const introU = t < introDur ? outCubic(t / introDur) : 1.0;
     const fadeAlpha = introU;
-    const introBlur = t < introDur ? INTRO_BLUR_AMP * (1.0 - introU) : 0;
+    let introBlur = t < introDur ? (recipe?.archetypeId === "chill_intro" ? 0.022 : INTRO_BLUR_AMP) * (1.0 - introU) : 0;
+    if (recipe?.archetypeId === "multi_glitch_grid" && t < 1.2) {
+      introBlur = Math.max(introBlur, 0.02 * (1 - smooth01(t / 1.2)));
+    }
 
     // Gentle Plus (+) drift over slow beats using smooth Bezier (0.22, 0.88, 0.36, 1.0)
     const kfs = timeline.photo1Keyframes;
@@ -527,7 +714,7 @@ export function evaluateDualPhotoFrame(
       activePhoto: 1,
       applyPhoto1Filter: true,
       photo2Filtered,
-      photoMix: tr.photoMix,
+      photoMix: finalPhotoMix,
       vignetteEnabled: timeline.vignetteEnabled,
       offsetX,
       offsetY,
@@ -542,6 +729,7 @@ export function evaluateDualPhotoFrame(
       blackFlashAlpha: overlayAlpha,
       fadeAlpha,
       timeSec: t,
+      ...fxSpread,
     };
   }
 
@@ -552,14 +740,24 @@ export function evaluateDualPhotoFrame(
   const safeBaseScale = 1.08;
   const T2 = Math.max(0.001, dur - cutT);
   const p = clamp01(dtDrop / T2);
-  const visualZoom = 1.10 - 0.10 * p;
-  const rotDeg = 2.0 - 4.0 * p;
+  const zStart = recipe ? recipe.motionParams.photo2ZoomStart : 1.10;
+  const zEnd = recipe ? recipe.motionParams.photo2ZoomEnd : 1.0;
+  const tStart = recipe ? recipe.motionParams.photo2TiltStartDeg : 2.0;
+  const tEnd = recipe ? recipe.motionParams.photo2TiltEndDeg : -2.0;
+  const visualZoom = zStart + (zEnd - zStart) * p;
+  const rotDeg = tStart + (tEnd - tStart) * p;
   const scale = safeBaseScale * (visualZoom + tr.zoomPulse);
   const rotationRad = timeline.photo2SmoothTilt ? (rotDeg * Math.PI) / 180 : 0;
 
   // Photo 2 Y=0 on true kick, Y=5 (+liftY) midway between continuous kicks (0 during drumless breaks)
   const strength = timeline.pulseStrength;
-  const liftY = strength === "light" ? 0.0035 : strength === "strong" ? 0.0078 : 0.0052;
+  const liftY = recipe
+    ? recipe.motionParams.midBeatLiftY
+    : strength === "light"
+      ? 0.0035
+      : strength === "strong"
+        ? 0.0078
+        : 0.0052;
   const kickPeriod = estimateKickPeriod(timeline.kickTimes, timeline.bpm);
   const p2Kicks = timeline.kickTimes.filter((k) => k >= cutT - 0.02);
   let offsetY = 0;
@@ -603,7 +801,7 @@ export function evaluateDualPhotoFrame(
     activePhoto: 2,
     applyPhoto1Filter: photo2Filtered,
     photo2Filtered,
-    photoMix: tr.photoMix,
+    photoMix: finalPhotoMix,
     vignetteEnabled: timeline.vignetteEnabled,
     offsetX: 0,
     offsetY,
@@ -618,5 +816,6 @@ export function evaluateDualPhotoFrame(
     blackFlashAlpha: overlayAlpha,
     fadeAlpha,
     timeSec: t,
+    ...fxSpread,
   };
 }

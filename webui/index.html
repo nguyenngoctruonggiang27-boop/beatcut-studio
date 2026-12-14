@@ -37,7 +37,7 @@
       <!-- 2-MODE DESKTOP SWITCHER -->
       <div class="style-pills pc-mode-tabs" role="tablist" aria-label="Chế độ dựng video">
         <button class="pill active" id="pc-tab-highlight" type="button" role="tab" aria-selected="true">Highlight Video (1.0x)</button>
-        <button class="pill" id="pc-tab-dual" type="button" role="tab" aria-selected="false">2 Ảnh Theo Nhịp</button>
+        <button class="pill" id="pc-tab-dual" type="button" role="tab" aria-selected="false">Edit Ảnh AI (Auto-Director)</button>
       </div>
 
       <div class="topbar-actions">
@@ -196,10 +196,36 @@
           </section>
         </div>
 
-        <!-- ==================== TAB 2: 2 ẢNH THEO NHỊP ==================== -->
+        <!-- ==================== TAB 2: EDIT ẢNH AI (AUTO-DIRECTOR) ==================== -->
         <div id="pc-panel-dual" class="sidebar-stack hidden">
+          <section class="panel" id="auto-director-card" data-archetype="radial_rgb_drop">
+            <h2 class="panel-title">0. AI Đạo diễn (Auto-Director)</h2>
+            <div class="director-summary">
+              <div class="dz-text" id="auto-director-text">AI nhận diện: Chưa nạp nhạc &rarr; Mặc định: Nháy Đúp RGB</div>
+              <div class="dz-meta" id="auto-director-reason">Nạp nhạc để Auto-Director tự phân tích &amp; chọn phương án tối ưu.</div>
+              <span class="dz-meta" id="auto-director-source">Offline Director</span>
+            </div>
+            <label class="field-label" for="dual-archetype">Phương án Edit (5 Archetypes)</label>
+            <select id="dual-archetype" class="input-select">
+              <option value="auto" selected>Tự động (Auto)</option>
+              <option value="chill_intro">Chill Intro (Cháy phim cam)</option>
+              <option value="bw_drop_reveal">Lột Màu B&amp;W</option>
+              <option value="stutter_bass">Stutter Bass (Nháy nhanh)</option>
+              <option value="radial_rgb_drop">Nháy Đúp RGB</option>
+              <option value="multi_glitch_grid">Glitch 9 Ô (3x3)</option>
+            </select>
+            <div class="fx-toggle-grid">
+              <label class="toggle-line" for="fx-light-leak"><input type="checkbox" id="fx-light-leak" checked /><span>Cháy phim</span></label>
+              <label class="toggle-line" for="fx-dust"><input type="checkbox" id="fx-dust" checked /><span>Hạt bụi</span></label>
+              <label class="toggle-line" for="fx-caption"><input type="checkbox" id="fx-caption" checked /><span>Cap 2 dòng</span></label>
+            </div>
+            <button id="btn-ds-direct" class="btn btn-primary btn-xs" type="button" style="width:100%;margin-top:6px;">
+              AI DeepSeek chọn phương án
+            </button>
+          </section>
+
           <section class="panel">
-            <h2 class="panel-title">1. Chọn 2 Ảnh Nối Tiếp (Full 9:16)</h2>
+            <h2 class="panel-title">1. Chọn 1&ndash;5 Ảnh Nối Tiếp (Full 9:16)</h2>
             <div class="dual-photo-grid">
               <div class="dropzone" id="photo-top-dropzone">
                 <input type="file" id="photo-top-input" accept="image/*,.png,.jpg,.jpeg,.webp" hidden />
@@ -212,6 +238,12 @@
                 <div class="dz-meta" id="photo-bottom-meta">Drop &rarr; Hết · Full 9:16</div>
               </div>
             </div>
+            <div class="dropzone" id="photo-extra-dropzone" style="margin-top:6px;">
+              <input type="file" id="photo-extra-input" accept="image/*,.png,.jpg,.jpeg,.webp" multiple hidden />
+              <div class="dz-text" id="photo-extra-label">+ Thêm Ảnh 3&ndash;5 (Cho Glitch 9 Ô)</div>
+              <div class="dz-meta" id="photo-extra-meta">Chưa có ảnh phụ (0/3)</div>
+            </div>
+            <button id="btn-photo-extra-clear" class="btn btn-ghost btn-xs hidden" type="button" style="margin-top:4px;">Xóa ảnh 3&ndash;5</button>
 
             <div class="weights-box">
               <div class="weight-row">
@@ -364,7 +396,12 @@
               <option value="film_cool">Phim Lạnh (Mẫu 2)</option>
               <option value="ig_plum_rose_matte">IG Hồng Mận Mờ (Chuẩn mẫu)</option>
               <option value="none">Tắt (Giữ gốc)</option>
+              <option value="custom_cube">LUT CapCut PC (.cube)</option>
             </select>
+            <div class="vault-head" style="margin-top:4px;">
+              <button class="btn btn-ghost btn-xs" id="btn-capcut-luts" type="button">Quét LUT CapCut PC</button>
+              <select id="capcut-lut-select" class="input-select hidden" style="flex:1;margin-left:6px;"></select>
+            </div>
 
             <div class="weights-box">
               <div class="weight-row">
@@ -388,6 +425,39 @@
 
             <button class="btn btn-accent btn-full btn-cta" id="btn-dual-export" type="button">Xuất MP4 2 Ảnh Theo Nhịp</button>
             <div class="audio-diag hidden" id="dual-export-diag"></div>
+          </section>
+
+          <section class="panel">
+            <h2 class="panel-title">3. Cap 2 Dòng &amp; DeepSeek AI</h2>
+            <textarea id="caption-input" class="input-textarea" rows="3" placeholder="Dán lời bài hát hoặc .lrc ([00:01.00]...)"></textarea>
+            <div class="dual-photo-grid" style="margin-top:6px;">
+              <div>
+                <label class="field-label" for="caption-case">Kiểu chữ Cap</label>
+                <select id="caption-case" class="input-select">
+                  <option value="upper_no_accent" selected>IN HOA KHÔNG DẤU</option>
+                  <option value="keep">Có dấu giữ nguyên</option>
+                </select>
+              </div>
+              <div style="display:flex;flex-direction:column;gap:4px;justify-content:flex-end;">
+                <button class="btn btn-ghost btn-xs" id="btn-caption-apply" type="button">Áp dụng Cap (LRC / chia đều)</button>
+                <button class="btn btn-primary btn-xs" id="btn-caption-ai" type="button">AI Chia Cap 2 Dòng (DeepSeek)</button>
+                <button class="btn btn-ghost btn-xs" id="btn-whisper-lyrics" type="button">Tự tách lời từ nhạc (Whisper PC)</button>
+              </div>
+            </div>
+            <div id="caption-list" class="caption-list"></div>
+
+            <details id="ds-settings" class="ds-settings">
+              <summary>Cài đặt DeepSeek AI (V4.1 / .env.local)</summary>
+              <div class="ds-body">
+                <input type="password" id="ds-api-key" class="input-select" placeholder="DeepSeek API Key (bỏ trống nếu dùng .env.local)" autocomplete="off" />
+                <input type="text" id="ds-base-url" class="input-select" placeholder="https://api.deepseek.com/v1" value="https://api.deepseek.com/v1" />
+                <input type="text" id="ds-model" class="input-select" placeholder="deepseek-chat" value="deepseek-chat" />
+                <div class="vault-head">
+                  <button class="btn btn-ghost btn-xs" id="btn-ds-test" type="button">Test kết nối</button>
+                  <span class="dz-meta" id="ds-status">Đang kiểm tra .env.local...</span>
+                </div>
+              </div>
+            </details>
           </section>
         </div>
 

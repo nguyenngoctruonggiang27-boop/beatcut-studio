@@ -754,6 +754,84 @@ html, body {
   border-left-color: var(--red);
 }
 
+.director-summary {
+  background: rgba(15, 23, 42, 0.55);
+  border: 1px solid rgba(148, 163, 184, 0.22);
+  border-radius: 8px;
+  padding: 8px 10px;
+  margin-bottom: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.fx-toggle-grid {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 6px;
+  margin-top: 6px;
+}
+
+.input-textarea {
+  width: 100%;
+  background: var(--bg-input, #0f131a);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 8px;
+  font-size: 12px;
+  font-family: inherit;
+  resize: vertical;
+  box-sizing: border-box;
+}
+
+.caption-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 8px;
+  max-height: 200px;
+  overflow-y: auto;
+}
+
+.caption-row {
+  display: grid;
+  grid-template-columns: 56px 1fr 1fr 28px;
+  gap: 4px;
+  align-items: center;
+}
+
+.caption-row input {
+  background: var(--bg-input, #0f131a);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 4px 6px;
+  font-size: 11px;
+  min-width: 0;
+}
+
+.ds-settings {
+  margin-top: 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 6px 8px;
+  font-size: 12px;
+}
+
+.ds-settings summary {
+  cursor: pointer;
+  color: var(--text-muted, #94a3b8);
+  font-weight: 500;
+}
+
+.ds-body {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 8px;
+}
+
 @media (max-width: 768px) {
   .workspace {
     display: flex;

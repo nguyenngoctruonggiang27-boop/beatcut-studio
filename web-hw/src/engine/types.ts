@@ -130,6 +130,11 @@ export interface UserSettings {
   dualPhoto1Motion: Photo1MotionStrength;
   dualAiEnabled: boolean;
   dualAiApiKey: string;
+  dualArchetype: ArchetypeChoice;
+  fxLightLeak: boolean;
+  fxDust: boolean;
+  fxCaption: boolean;
+  captionCase: CaptionCaseMode;
 }
 
 export interface FavoriteTrackMeta {
@@ -177,6 +182,11 @@ export interface DualPhotoTimeline {
   photo1FlashTimes: number[];
   photo2BeatTimes: number[];
   kickTimes: number[];
+  recipe?: EditRecipe;
+  photoCount?: number;
+  stutterTimes?: number[];
+  fxToggles?: FxToggles;
+  photoSchedule?: { start: number; idx: number }[];
 }
 
 export interface DualPhotoFrameState {
@@ -198,6 +208,15 @@ export interface DualPhotoFrameState {
   blackFlashAlpha: number;
   fadeAlpha: number;
   timeSec: number;
+  bwAmount?: number;
+  lightLeak?: number;
+  dustSparkle?: number;
+  glitchAmount?: number;
+  gridMode?: number;
+  stutterFlash?: number;
+  photoIndexA?: number;
+  photoIndexB?: number;
+  filterA?: boolean;
 }
 
 export interface DemuxedSample {
@@ -313,6 +332,12 @@ export interface DualPhotoExportOptions {
   colorFilter: ColorFilterId;
   colorIntensity: number;
   customLutContent?: string | null;
+  extraImages?: ImageBitmap[];
+  photoCount?: number;
+  recipe?: EditRecipe;
+  captions?: CaptionCue[];
+  stutterTimes?: number[];
+  fxToggles?: FxToggles;
   signal?: AbortSignal;
   onProgress?: (p: ExportProgress) => void;
 }
@@ -328,4 +353,77 @@ export interface ExportResult {
   audioEngineLabel?: string;
   audioPacketCount?: number;
   warning?: string;
+}
+
+export type ArchetypeId =
+  | "chill_intro"
+  | "bw_drop_reveal"
+  | "stutter_bass"
+  | "radial_rgb_drop"
+  | "multi_glitch_grid";
+export type ArchetypeChoice = "auto" | ArchetypeId;
+export type Photo2FilterMode = "original" | "same_as_photo1";
+export type CaptionCaseMode = "upper_no_accent" | "keep";
+
+export interface MusicTelemetry {
+  bpm: number;
+  introDuration: number;
+  dropTime: number;
+  clipDurationSec: number;
+  dropContrastDb: number;
+  hasStrongDrop: boolean;
+  hasStutterIntro: boolean;
+  stutterTimes: number[];
+  kickCoverageRatio: number;
+  energyTimeline: number[];
+  preDropEnergy: number;
+  postDropEnergy: number;
+}
+
+export interface EditRecipeOverlays {
+  lightLeakIntro: boolean;
+  filmDust: boolean;
+  sparkles: boolean;
+  vignette: boolean;
+  bwReveal: boolean;
+  grid3x3AtDrop: boolean;
+  stutterFlash: boolean;
+}
+
+export interface EditRecipeMotion {
+  photo1DriftAmp: number;
+  photo2TiltStartDeg: number;
+  photo2TiltEndDeg: number;
+  photo2ZoomStart: number;
+  photo2ZoomEnd: number;
+  midBeatLiftY: number;
+  exposurePulseAmp: number;
+}
+
+export interface EditRecipe {
+  archetypeId: ArchetypeId;
+  label: string;
+  reasoning: string;
+  introStyle: "fade_black" | "light_leak_blur" | "bw_drift" | "stutter_dark" | "blur_focus";
+  transitionStyle: TransitionStyle;
+  mainMotionStyle: "plus_drift" | "slow_float" | "kick_pulse" | "tilt_zoom" | "grid_cycle";
+  photo1Filter: ColorFilterId;
+  photo2Filter: Photo2FilterMode;
+  overlays: EditRecipeOverlays;
+  motionParams: EditRecipeMotion;
+  captionStyle: "two_line_tilde" | "none";
+  source?: "offline" | "deepseek";
+}
+
+export interface CaptionCue {
+  start: number;
+  end: number;
+  line1: string;
+  line2: string;
+}
+
+export interface FxToggles {
+  lightLeak: boolean;
+  dust: boolean;
+  caption: boolean;
 }

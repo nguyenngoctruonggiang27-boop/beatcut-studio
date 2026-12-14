@@ -1,5 +1,6 @@
 import { ArrayBufferTarget, Muxer } from "mp4-muxer";
 import { parseCubeLut } from "../gpu/cubeParser";
+import { CaptionRenderer } from "../gpu/captionRenderer";
 import { WebGL2ColorProcessor } from "../gpu/colorShader";
 import { PhotoMotionRenderer } from "../gpu/photoMotionShader";
 import { encodePcmToAacLC, type AacEncodeOutput } from "./aacUtils";
@@ -455,10 +456,16 @@ export async function exportDualPhotoVideo(opts: DualPhotoExportOptions): Promis
   const gpuCanvas = createGpuCanvas(outW, outH);
   const gpu = new PhotoMotionRenderer(gpuCanvas);
   gpu.resize(outW, outH);
-  gpu.setTopImage(opts.topImage, opts.topImage.width, opts.topImage.height);
-  gpu.setBottomImage(opts.bottomImage, opts.bottomImage.width, opts.bottomImage.height);
+  const allPhotos = [opts.topImage, opts.bottomImage, ...(opts.extraImages ?? []).slice(0, 3)];
+  allPhotos.forEach((bmp, i) => gpu.setPhotoImage(i, bmp, bmp.width, bmp.height));
   if (opts.colorFilter === "custom_cube" && opts.customLutContent) {
     gpu.setCustomCubeLut(parseCubeLut(opts.customLutContent));
+  }
+
+  const capEnabled = Boolean(opts.captions && opts.captions.length > 0 && opts.fxToggles?.caption !== false);
+  const capRenderer = capEnabled ? new CaptionRenderer(outW, outH) : null;
+  if (!capRenderer) {
+    gpu.setCaptionCanvas(null);
   }
 
   const timeline = buildDualPhotoTimeline({
@@ -477,6 +484,10 @@ export async function exportDualPhotoVideo(opts: DualPhotoExportOptions): Promis
     vignetteEnabled: opts.vignetteEnabled ?? true,
     transitionStyle: opts.transitionStyle ?? "double_flash",
     photo1MotionStrength: opts.photo1MotionStrength ?? "medium",
+    recipe: opts.recipe,
+    photoCount: opts.photoCount,
+    stutterTimes: opts.stutterTimes,
+    fxToggles: opts.fxToggles,
   });
 
   let encError: Error | null = null;
@@ -503,6 +514,11 @@ export async function exportDualPhotoVideo(opts: DualPhotoExportOptions): Promis
 
       const tSec = f / targetFps;
       const frameState = evaluateDualPhotoFrame(timeline, tSec);
+      if (capRenderer && opts.captions) {
+        if (capRenderer.draw(opts.captions, tSec, true)) {
+          gpu.setCaptionCanvas(capRenderer.canvas);
+        }
+      }
       gpu.renderFrame({
         topTransform: opts.topTransform,
         bottomTransform: opts.bottomTransform,

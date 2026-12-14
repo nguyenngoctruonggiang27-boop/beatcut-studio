@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import gc
+import importlib.util
 import json
 import mimetypes
 import os
@@ -11,6 +12,8 @@ import re
 import secrets
 import signal
 import time
+import urllib.error
+import urllib.request
 import uuid
 from collections import deque
 from contextlib import asynccontextmanager
@@ -175,6 +178,60 @@ def _is_pin_authorized(request: Request) -> bool:
         return True
     hdr_pin = request.headers.get("x-beatcut-pin", "").strip()
     return bool(hdr_pin and secrets.compare_digest(hdr_pin, state.pin_code))
+
+
+def _require_local_request(request: Request) -> None:
+    if _is_cloud_mode() or _is_external_request(request):
+        raise HTTPException(status_code=403, detail="Tính năng này chỉ hỗ trợ khi chạy cục bộ trên PC.")
+
+
+_ENV_LOCAL_CACHE: dict[str, str] | None = None
+
+
+def _load_env_local() -> dict[str, str]:
+    global _ENV_LOCAL_CACHE
+    if _ENV_LOCAL_CACHE is None:
+        parsed: dict[str, str] = {}
+        env_path = PROJECT_ROOT / ".env.local"
+        try:
+            if env_path.is_file():
+                for raw_line in env_path.read_text(encoding="utf-8").splitlines():
+                    line = raw_line.strip()
+                    if not line or line.startswith("#") or "=" not in line:
+                        continue
+                    k, v = line.split("=", 1)
+                    parsed[k.strip()] = v.strip().strip('"').strip("'")
+        except Exception:
+            parsed = {}
+        _ENV_LOCAL_CACHE = parsed
+    return _ENV_LOCAL_CACHE
+
+
+def _get_env_val(key: str, default: str = "") -> str:
+    env_v = os.environ.get(key)
+    if env_v is not None and env_v.strip():
+        return env_v.strip()
+    local_v = _load_env_local().get(key)
+    if local_v is not None and local_v.strip():
+        return local_v.strip()
+    return default
+
+
+def _capcut_lut_roots() -> list[Path]:
+    roots: list[Path] = []
+    local_app = os.environ.get("LOCALAPPDATA") or ""
+    if local_app:
+        for rel in (Path(local_app) / "CapCut" / "User Data", Path(local_app) / "CapCut"):
+            try:
+                if rel.is_dir():
+                    res = rel.resolve()
+                    if res not in roots:
+                        roots.append(res)
+            except Exception:
+                pass
+    return roots
+    sid = state.session_manager.resolve_session_id(request)
+    return state.session_manager.get_or_create(sid)
 
 
 def _get_session(request: Request) -> SessionData:
@@ -1409,6 +1466,135 @@ async def api_instant_update_segments(req: UpdateSegmentsReq, request: Request) 
     return {"timeline": spec.model_dump()}
 
 
+@app.get("/api/deepseek/config")
+async def api_deepseek_config() -> dict[str, Any]:
+    key = _get_env_val("DEEPSEEK_API_KEY", "")
+    base_url = _get_env_val("DEEPSEEK_BASE_URL", "https://api.deepseek.com/v1")
+    model = _get_env_val("DEEPSEEK_MODEL", "deepseek-chat")
+    return {"configured": bool(key), "baseUrl": base_url, "model": model}
+
+
+@app.post("/api/deepseek/chat")
+async def api_deepseek_chat(request: Request, body: dict[str, Any]) -> Any:
+    _require_local_request(request)
+    ui_key = str(body.get("apiKey") or "").strip()
+    api_key = ui_key or _get_env_val("DEEPSEEK_API_KEY", "")
+    if not api_key:
+        raise HTTPException(status_code=400, detail="Chưa có DeepSeek API Key (nhập trên giao diện hoặc .env.local).")
+    base_url = str(body.get("baseUrl") or _get_env_val("DEEPSEEK_BASE_URL", "https://api.deepseek.com/v1")).strip()
+    if not base_url.startswith("https://"):
+        raise HTTPException(status_code=400, detail="Base URL của DeepSeek phải bắt đầu bằng https://")
+    model = str(body.get("model") or _get_env_val("DEEPSEEK_MODEL", "deepseek-chat")).strip()
+    messages = body.get("messages")
+    if not isinstance(messages, list) or not messages:
+        raise HTTPException(status_code=400, detail="Thiếu messages gửi DeepSeek.")
+
+    upstream_url = f"{base_url.rstrip('/')}/chat/completions"
+    payload: dict[str, Any] = {
+        "model": model,
+        "messages": messages,
+        "temperature": float(body.get("temperature", 0.3)),
+    }
+    if body.get("response_format"):
+        payload["response_format"] = body["response_format"]
+
+    def _call_upstream() -> Any:
+        req = urllib.request.Request(
+            upstream_url,
+            data=json.dumps(payload).encode("utf-8"),
+            headers={
+                "Content-Type": "application/json",
+                "Authorization": f"Bearer {api_key}",
+            },
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            return json.loads(resp.read().decode("utf-8", errors="replace"))
+
+    try:
+        return await asyncio.to_thread(_call_upstream)
+    except urllib.error.HTTPError as exc:
+        raise HTTPException(status_code=502, detail=f"DeepSeek lỗi HTTP {exc.code}.") from exc
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Không kết nối được DeepSeek ({type(exc).__name__}).") from exc
+
+
+@app.post("/api/lyrics/whisper")
+async def api_lyrics_whisper(
+    request: Request,
+    audio_file: UploadFile = File(...),
+) -> dict[str, Any]:
+    _require_local_request(request)
+    if importlib.util.find_spec("faster_whisper") is None:
+        raise HTTPException(
+            status_code=501,
+            detail="Chưa cài faster-whisper. Chạy: .venv\\Scripts\\pip install faster-whisper",
+        )
+    sess = _get_session(request)
+    tmp_dir = (sess.uploads_dir if sess.session_id != "default" else UPLOADS_DIR) / f"wsp_{uuid.uuid4().hex[:8]}"
+    ensure_dir(tmp_dir)
+    tmp_audio = tmp_dir / _safe_filename(audio_file.filename or "audio.mp3")
+    try:
+        with open(tmp_audio, "wb") as f:
+            f.write(await audio_file.read())
+
+        def _transcribe() -> list[dict[str, Any]]:
+            from faster_whisper import WhisperModel  # type: ignore
+
+            model = WhisperModel("base", device="cpu", compute_type="int8")
+            segs, _ = model.transcribe(str(tmp_audio), beam_size=3)
+            return [
+                {"start": round(float(s.start), 3), "end": round(float(s.end), 3), "text": str(s.text).strip()}
+                for s in segs
+                if str(s.text).strip()
+            ]
+
+        segments = await asyncio.to_thread(_transcribe)
+        return {"segments": segments}
+    finally:
+        safe_delete_temp(tmp_dir)
+
+
+@app.get("/api/capcut/luts")
+async def api_capcut_luts(request: Request) -> list[dict[str, str]]:
+    _require_local_request(request)
+    roots = _capcut_lut_roots()
+    found: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for root in roots:
+        root_depth = len(root.parts)
+        for dirpath, dirnames, filenames in os.walk(root):
+            cur = Path(dirpath)
+            if len(cur.parts) - root_depth >= 8:
+                dirnames[:] = []
+            for fn in filenames:
+                if fn.lower().endswith(".cube"):
+                    fp = str((cur / fn).resolve())
+                    if fp not in seen:
+                        seen.add(fp)
+                        found.append({"name": fn, "path": fp})
+                        if len(found) >= 200:
+                            return found
+    return found
+
+
+@app.get("/api/capcut/lut-file")
+async def api_capcut_lut_file(request: Request, path: str) -> Response:
+    _require_local_request(request)
+    roots = _capcut_lut_roots()
+    try:
+        target = Path(path).resolve()
+    except Exception as exc:
+        raise HTTPException(status_code=403, detail="Đường dẫn LUT không hợp lệ.") from exc
+    if target.suffix.lower() != ".cube" or not target.is_file():
+        raise HTTPException(status_code=403, detail="Chỉ cho phép đọc file .cube hợp lệ.")
+    if not any(target.is_relative_to(r) for r in roots):
+        raise HTTPException(status_code=403, detail="Đường dẫn nằm ngoài thư mục CapCut PC cho phép.")
+    if target.stat().st_size > 4 * 1024 * 1024:
+        raise HTTPException(status_code=403, detail="File LUT vượt quá 4 MB.")
+    return Response(content=target.read_text(encoding="utf-8", errors="replace"), media_type="text/plain; charset=utf-8")
+
+
 @app.post("/api/dual-photo/save")
 async def api_dual_photo_save(
     request: Request,
@@ -1481,6 +1667,8 @@ async def api_dual_photo_export(
     color_intensity: float = Form(0.85),
     music_volume: float = Form(1.0),
     music_start_sec: float = Form(0.0),
+    recipe_json: str = Form(""),
+    captions_json: str = Form(""),
 ) -> dict[str, Any]:
     """FFmpeg PC local fallback/primary renderer for 2 Ảnh Giật Mờ (H.264 yuv420p + AAC stereo)."""
     sess = _get_session(request)
@@ -1520,6 +1708,22 @@ async def api_dual_photo_export(
         p1_keys = [float(x) for x in json.loads(photo1_key_times or "[]")]
         p2_beats = [float(x) for x in json.loads(photo2_beat_times or "[]")]
         k_times = [float(x) for x in json.loads(kick_times)] if (kick_times or "").strip() else None
+        parsed_recipe: dict[str, Any] | None = None
+        if (recipe_json or "").strip():
+            try:
+                cand_r = json.loads(recipe_json)
+                if isinstance(cand_r, dict):
+                    parsed_recipe = cand_r
+            except Exception:
+                parsed_recipe = None
+        parsed_captions: list[dict[str, Any]] | None = None
+        if (captions_json or "").strip():
+            try:
+                cand_c = json.loads(captions_json)
+                if isinstance(cand_c, list):
+                    parsed_captions = [c for c in cand_c if isinstance(c, dict)]
+            except Exception:
+                parsed_captions = None
 
         state.set_progress("dual_photo", 5.0, "Đang render FFmpeg PC 2 Ảnh Theo Nhịp...", sid=sid)
         state.add_log(f"Xuất 2 Ảnh Theo Nhịp bằng FFmpeg PC ({quality}, {duration_sec:.1f}s)...", sid=sid)
@@ -1555,6 +1759,8 @@ async def api_dual_photo_export(
                 color_intensity=float(color_intensity),
                 music_volume=float(music_volume),
                 music_start_sec=float(music_start_sec),
+                recipe=parsed_recipe,
+                captions=parsed_captions,
                 progress_cb=lambda pct, msg: state.set_progress("dual_photo", pct, msg, sid=sid),
             )
     except Exception as exc:

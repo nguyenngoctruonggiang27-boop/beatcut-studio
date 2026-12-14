@@ -2,6 +2,7 @@ import "./ui/styles.css";
 import { parseCubeLut } from "./gpu/cubeParser";
 import { COLOR_PRESETS, WebGL2ColorProcessor } from "./gpu/colorShader";
 import { PhotoMotionRenderer } from "./gpu/photoMotionShader";
+import { CaptionRenderer } from "./gpu/captionRenderer";
 import { demuxMp4File } from "./engine/demuxer";
 import { scanBannersHardware } from "./engine/bannerDetector";
 import {
@@ -12,6 +13,14 @@ import {
   scanMusicPCM,
 } from "./engine/audioEngine";
 import { analyzeMusicWithGemini } from "./engine/aiMusicDirector";
+import { analyzeMusicTelemetry } from "./engine/musicTelemetry";
+import { chooseAutoEditRecipe, describeTelemetry } from "./engine/autoDirector";
+import { buildCaptionCues } from "./engine/captionEngine";
+import {
+  directEditRecipe,
+  requestDeepSeekCaptions,
+  testDeepSeekConnection,
+} from "./engine/deepseekDirector";
 import {
   analyzeFullTrackForDualPhoto,
   buildQuantizedKickGrid,
@@ -30,23 +39,31 @@ import {
   deleteFavoriteTrack,
   getFavoriteTrack,
   listFavoriteTracks,
+  loadDeepSeekConfig,
   loadUserSettings,
+  saveDeepSeekConfig,
   saveFavoriteTrack,
   saveUserSettings,
 } from "./engine/storage";
 import type {
+  ArchetypeChoice,
   AspectMode,
   BeatDensity,
+  CaptionCaseMode,
+  CaptionCue,
   ColorFilterId,
   CutSegment,
   DemuxedVideoTrack,
   DualMusicStartMode,
   DualPhotoDurationMode,
   DualPhotoQuality,
+  EditRecipe,
   FavoriteTrackMeta,
   FullTrackDualAnalysis,
+  FxToggles,
   ImpactMode,
   MusicScanResult,
+  MusicTelemetry,
   Photo1MotionStrength,
   PhotoTransform,
   PulseStrength,
@@ -99,6 +116,7 @@ interface AppState {
   // Tab 2 state
   topBitmap: ImageBitmap | null;
   bottomBitmap: ImageBitmap | null;
+  extraBitmaps: ImageBitmap[];
   topTransform: PhotoTransform;
   bottomTransform: PhotoTransform;
   dualBeatTimes: number[];
@@ -113,6 +131,10 @@ interface AppState {
   dualBeatDensity: BeatDensity;
   dualFlashPercent: number;
   dualFullAnalysis: FullTrackDualAnalysis | null;
+  dualTelemetry: MusicTelemetry | null;
+  dualRecipe: EditRecipe | null;
+  dualCaptions: CaptionCue[];
+  captionRenderer: CaptionRenderer | null;
   dualActiveCandIdx: number;
   dualPlay: DualPlaySession | null;
 }
@@ -144,6 +166,7 @@ const state: AppState = {
   vaultTracks: [],
   topBitmap: null,
   bottomBitmap: null,
+  extraBitmaps: [],
   topTransform: { panX: 0, panY: 0, zoom: 1.0 },
   bottomTransform: { panX: 0, panY: 0, zoom: 1.0 },
   dualBeatTimes: [],
@@ -158,6 +181,10 @@ const state: AppState = {
   dualBeatDensity: "1x",
   dualFlashPercent: 19,
   dualFullAnalysis: null,
+  dualTelemetry: null,
+  dualRecipe: null,
+  dualCaptions: [],
+  captionRenderer: null,
   dualActiveCandIdx: 0,
   dualPlay: null,
 };
@@ -294,6 +321,7 @@ function initGpuProcessors(): void {
     state.gpu.resize(640, 360);
     state.splitGpu = new PhotoMotionRenderer(dualCanvas);
     state.splitGpu.resize(540, 960);
+    state.captionRenderer = new CaptionRenderer(540, 960);
 
     if (typeof VideoEncoder === "undefined") {
       $("gpu-badge").textContent = "WebGL2 OK (Thiếu WebCodecs)";
@@ -337,10 +365,24 @@ function renderCurrentVideoFrame(): void {
   });
 }
 
+function getCurrentFxToggles(): FxToggles {
+  return {
+    lightLeak: $<HTMLInputElement>("fx-light-leak").checked,
+    dust: $<HTMLInputElement>("fx-dust").checked,
+    caption: $<HTMLInputElement>("fx-caption").checked,
+  };
+}
+
+function getDualPhotoCount(): number {
+  return (state.topBitmap ? 1 : 0) + (state.bottomBitmap ? 1 : 0) + state.extraBitmaps.length;
+}
+
 function renderDualPreviewFrame(tSec?: number): void {
   if (!state.splitGpu) return;
   const t = tSec !== undefined ? tSec : state.dualCurrentTimeSec;
   state.dualCurrentTimeSec = t;
+  const fx = getCurrentFxToggles();
+  const photoCount = Math.max(1, getDualPhotoCount() || 2);
   const timeline = buildDualPhotoTimeline({
     durationSec: state.dualDurationSec,
     dropTime: state.dualDropTime,
@@ -357,8 +399,21 @@ function renderDualPreviewFrame(tSec?: number): void {
     vignetteEnabled: $<HTMLInputElement>("dual-vignette").checked,
     transitionStyle: $<HTMLSelectElement>("dual-transition-style").value as TransitionStyle,
     photo1MotionStrength: $<HTMLSelectElement>("dual-p1-motion").value as Photo1MotionStrength,
+    recipe: state.dualRecipe ?? undefined,
+    photoCount,
+    stutterTimes: state.dualTelemetry?.stutterTimes,
+    fxToggles: fx,
   });
   const fs = evaluateDualPhotoFrame(timeline, t);
+  if (state.captionRenderer) {
+    if (state.dualCaptions.length > 0 && fx.caption) {
+      if (state.captionRenderer.draw(state.dualCaptions, t, true)) {
+        state.splitGpu.setCaptionCanvas(state.captionRenderer.canvas);
+      }
+    } else {
+      state.splitGpu.setCaptionCanvas(null);
+    }
+  }
   const effTopTransform = state.topBitmap ? state.topTransform : state.bottomTransform;
   const effBotTransform = state.bottomBitmap ? state.bottomTransform : state.topTransform;
   state.splitGpu.renderFrame({
@@ -808,11 +863,148 @@ function recomputeDualDurationAndBeats(): void {
     } else {
       $("dual-ai-status").textContent = "Offline Quantized Grid";
     }
+    runAutoDirector();
   } else {
     state.dualFullAnalysis = null;
+    state.dualTelemetry = null;
+    state.dualRecipe = null;
     state.dualActiveCandIdx = 0;
     applyDualWindowFromOffset(0);
+    runAutoDirector();
   }
+}
+
+function applyRecipeToControls(recipe: EditRecipe, telemetryText?: string): void {
+  state.dualRecipe = recipe;
+  const card = $("auto-director-card");
+  card.setAttribute("data-archetype", recipe.archetypeId);
+  $("auto-director-text").textContent = telemetryText
+    ? `AI nhận diện: ${telemetryText} → Đề xuất: ${recipe.label}`
+    : `Đang chọn: ${recipe.label}`;
+  $("auto-director-reason").textContent = recipe.reasoning;
+  $("auto-director-source").textContent =
+    recipe.source === "deepseek" ? "DeepSeek AI Director" : "Offline Director";
+
+  const trSel = $<HTMLSelectElement>("dual-transition-style");
+  if (Array.from(trSel.options).some((o) => o.value === recipe.transitionStyle)) {
+    trSel.value = recipe.transitionStyle;
+  }
+  const colSel = $<HTMLSelectElement>("dual-color-filter");
+  if (Array.from(colSel.options).some((o) => o.value === recipe.photo1Filter)) {
+    colSel.value = recipe.photo1Filter;
+  }
+  $<HTMLInputElement>("dual-vignette").checked = recipe.overlays.vignette;
+  $<HTMLInputElement>("dual-p2-clean").checked = recipe.photo2Filter === "original";
+}
+
+function runAutoDirector(): void {
+  const card = $("auto-director-card");
+  if (!state.musicAudio || !state.dualFullAnalysis) {
+    state.dualTelemetry = null;
+    state.dualRecipe = null;
+    card.setAttribute("data-archetype", "radial_rgb_drop");
+    $("auto-director-text").textContent = "AI nhận diện: Chưa nạp nhạc → Mặc định: Nháy Đúp RGB";
+    $("auto-director-reason").textContent =
+      "Nạp nhạc để Auto-Director tự phân tích năng lượng & chọn phương án tối ưu.";
+    $("auto-director-source").textContent = "Offline Director";
+    renderDualPreviewFrame(state.dualCurrentTimeSec);
+    return;
+  }
+  const analysis: FullTrackDualAnalysis = {
+    ...state.dualFullAnalysis,
+    dropTime: state.dualDropTime,
+    bpm: state.dualBpm,
+    musicStartOffset: state.dualMusicStartOffset,
+    kickTimes: state.dualKickTimes,
+  };
+  const mono = audioBufferToMono(state.musicAudio);
+  const telemetry = analyzeMusicTelemetry(mono, state.musicAudio.sampleRate, analysis);
+  state.dualTelemetry = telemetry;
+  const choice = $<HTMLSelectElement>("dual-archetype").value as ArchetypeChoice;
+  const photoCount = Math.max(1, getDualPhotoCount() || 2);
+  const recipe = chooseAutoEditRecipe(telemetry, photoCount, choice);
+  applyRecipeToControls(recipe, describeTelemetry(telemetry));
+  renderDualPreviewFrame(state.dualCurrentTimeSec);
+}
+
+function renderCaptionList(): void {
+  const box = $("caption-list");
+  box.innerHTML = "";
+  state.dualCaptions.forEach((cue, idx) => {
+    const row = document.createElement("div");
+    row.className = "caption-row";
+
+    const stIn = document.createElement("input");
+    stIn.type = "number";
+    stIn.step = "0.1";
+    stIn.min = "0";
+    stIn.max = String(state.dualDurationSec);
+    stIn.value = cue.start.toFixed(1);
+    stIn.addEventListener("change", () => {
+      const val = Math.max(0, Math.min(state.dualDurationSec - 0.1, Number(stIn.value) || 0));
+      state.dualCaptions[idx].start = val;
+      if (state.dualCaptions[idx].end <= val + 0.1) {
+        state.dualCaptions[idx].end = Math.min(state.dualDurationSec, val + 1.5);
+      }
+      state.captionRenderer?.invalidate();
+      renderDualPreviewFrame();
+    });
+
+    const l1In = document.createElement("input");
+    l1In.type = "text";
+    l1In.value = cue.line1;
+    l1In.addEventListener("input", () => {
+      state.dualCaptions[idx].line1 = l1In.value;
+      state.captionRenderer?.invalidate();
+      renderDualPreviewFrame();
+    });
+
+    const l2In = document.createElement("input");
+    l2In.type = "text";
+    l2In.value = cue.line2;
+    l2In.addEventListener("input", () => {
+      state.dualCaptions[idx].line2 = l2In.value;
+      state.captionRenderer?.invalidate();
+      renderDualPreviewFrame();
+    });
+
+    const delBtn = document.createElement("button");
+    delBtn.type = "button";
+    delBtn.className = "btn btn-ghost btn-xs";
+    delBtn.textContent = "×";
+    delBtn.addEventListener("click", () => {
+      state.dualCaptions.splice(idx, 1);
+      state.captionRenderer?.invalidate();
+      renderCaptionList();
+      renderDualPreviewFrame();
+    });
+
+    row.append(stIn, l1In, l2In, delBtn);
+    box.appendChild(row);
+  });
+}
+
+function applyCaptionsFromTextarea(): void {
+  const raw = $<HTMLTextAreaElement>("caption-input").value;
+  if (!raw.trim()) {
+    state.dualCaptions = [];
+    state.captionRenderer?.invalidate();
+    renderCaptionList();
+    renderDualPreviewFrame();
+    return;
+  }
+  const caseMode = $<HTMLSelectElement>("caption-case").value as CaptionCaseMode;
+  const anchors = state.dualKickTimes.length > 0 ? state.dualKickTimes : state.dualPhoto2BeatTimes;
+  state.dualCaptions = buildCaptionCues(raw, {
+    clipStartSec: state.dualMusicStartOffset,
+    clipDur: state.dualDurationSec,
+    anchorTimes: anchors,
+    caseMode,
+  });
+  state.captionRenderer?.invalidate();
+  renderCaptionList();
+  renderDualPreviewFrame();
+  showToast(`Đã tạo ${state.dualCaptions.length} đoạn Cap 2 dòng!`);
 }
 
 async function runAiMusicDirectorScan(silent = false): Promise<void> {
@@ -1031,9 +1223,44 @@ async function handleDualPhotoFile(slot: "top" | "bottom", file: File): Promise<
     }
     updateEmptyHint();
     focusDualPhoto(slot === "top" ? 1 : 2);
+    if (state.musicAudio && state.dualFullAnalysis) runAutoDirector();
   } catch (err) {
     showToast(`Không đọc được Ảnh ${slot === "top" ? "1" : "2"}: ${(err as Error).message}`, true);
   }
+}
+
+async function handleExtraPhotoFiles(files: FileList): Promise<void> {
+  state.extraBitmaps.forEach((b) => b.close());
+  state.extraBitmaps = [];
+  const chosen = Array.from(files).slice(0, 3);
+  for (let i = 0; i < chosen.length; i++) {
+    try {
+      const bmp = await createImageBitmap(chosen[i]);
+      state.extraBitmaps.push(bmp);
+      state.splitGpu?.setPhotoImage(2 + i, bmp, bmp.width, bmp.height);
+    } catch {
+      // skip invalid file cleanly
+    }
+  }
+  $("photo-extra-meta").textContent =
+    state.extraBitmaps.length > 0
+      ? `Đã nạp ${state.extraBitmaps.length}/3 ảnh phụ (${chosen.map((f) => f.name).join(", ")})`
+      : "Chưa có ảnh phụ (0/3)";
+  $("btn-photo-extra-clear").classList.toggle("hidden", state.extraBitmaps.length === 0);
+  updateEmptyHint();
+  if (state.musicAudio && state.dualFullAnalysis) runAutoDirector();
+  renderDualPreviewFrame();
+}
+
+function clearExtraPhotos(): void {
+  state.extraBitmaps.forEach((b) => b.close());
+  state.extraBitmaps = [];
+  $<HTMLInputElement>("photo-extra-input").value = "";
+  $("photo-extra-meta").textContent = "Chưa có ảnh phụ (0/3)";
+  $("btn-photo-extra-clear").classList.add("hidden");
+  updateEmptyHint();
+  if (state.musicAudio && state.dualFullAnalysis) runAutoDirector();
+  renderDualPreviewFrame();
 }
 
 function applyPersistedSettings(): void {
@@ -1076,6 +1303,17 @@ function applyPersistedSettings(): void {
   $<HTMLInputElement>("dual-ai-enabled").checked = s.dualAiEnabled;
   $<HTMLInputElement>("dual-ai-key").value = s.dualAiApiKey;
   $("dual-ai-status").textContent = s.dualAiEnabled && s.dualAiApiKey.trim() ? "AI Gemini Ready" : "Offline Quantized Grid";
+  $<HTMLSelectElement>("dual-archetype").value = s.dualArchetype;
+  $<HTMLInputElement>("fx-light-leak").checked = s.fxLightLeak;
+  $<HTMLInputElement>("fx-dust").checked = s.fxDust;
+  $<HTMLInputElement>("fx-caption").checked = s.fxCaption;
+  $<HTMLSelectElement>("caption-case").value = s.captionCase;
+
+  const ds = loadDeepSeekConfig();
+  $<HTMLInputElement>("ds-api-key").value = ds.apiKey;
+  $<HTMLInputElement>("ds-base-url").value = ds.baseUrl;
+  $<HTMLInputElement>("ds-model").value = ds.model;
+  $("ds-status").textContent = ds.apiKey.trim() ? `Đã lưu key (${ds.model})` : "Chưa cấu hình Key";
   updateSafeZoneVisibility();
 }
 
@@ -1104,6 +1342,11 @@ function persistCurrentSettings(): void {
     dualPhoto1Motion: $<HTMLSelectElement>("dual-p1-motion").value as Photo1MotionStrength,
     dualAiEnabled: $<HTMLInputElement>("dual-ai-enabled").checked,
     dualAiApiKey: $<HTMLInputElement>("dual-ai-key").value,
+    dualArchetype: $<HTMLSelectElement>("dual-archetype").value as ArchetypeChoice,
+    fxLightLeak: $<HTMLInputElement>("fx-light-leak").checked,
+    fxDust: $<HTMLInputElement>("fx-dust").checked,
+    fxCaption: $<HTMLInputElement>("fx-caption").checked,
+    captionCase: $<HTMLSelectElement>("caption-case").value as CaptionCaseMode,
   });
 }
 
@@ -1280,6 +1523,117 @@ function wireEvents(): void {
   $("photo-bottom-input").addEventListener("change", (e) => {
     const f = (e.target as HTMLInputElement).files?.[0];
     if (f) void handleDualPhotoFile("bottom", f);
+  });
+  $("photo-extra-dropzone").addEventListener("click", () => $("photo-extra-input").click());
+  $("photo-extra-input").addEventListener("change", (e) => {
+    const fl = (e.target as HTMLInputElement).files;
+    if (fl && fl.length > 0) void handleExtraPhotoFiles(fl);
+  });
+  $("btn-photo-extra-clear").addEventListener("click", clearExtraPhotos);
+
+  $("dual-archetype").addEventListener("change", () => {
+    persistCurrentSettings();
+    runAutoDirector();
+  });
+  ["fx-light-leak", "fx-dust", "fx-caption"].forEach((id) => {
+    $(id).addEventListener("change", () => {
+      persistCurrentSettings();
+      state.captionRenderer?.invalidate();
+      renderDualPreviewFrame();
+    });
+  });
+
+  $("caption-case").addEventListener("change", () => {
+    persistCurrentSettings();
+    if ($<HTMLTextAreaElement>("caption-input").value.trim()) {
+      applyCaptionsFromTextarea();
+    }
+  });
+  $("btn-caption-apply").addEventListener("click", applyCaptionsFromTextarea);
+
+  const syncDsCfg = () => {
+    const saved = saveDeepSeekConfig({
+      apiKey: $<HTMLInputElement>("ds-api-key").value,
+      baseUrl: $<HTMLInputElement>("ds-base-url").value,
+      model: $<HTMLInputElement>("ds-model").value,
+    });
+    $("ds-status").textContent = saved.apiKey ? `Đã lưu key (${saved.model})` : "Chưa cấu hình Key";
+  };
+  ["ds-api-key", "ds-base-url", "ds-model"].forEach((id) => {
+    $(id).addEventListener("change", syncDsCfg);
+  });
+  $("btn-ds-test").addEventListener("click", async () => {
+    syncDsCfg();
+    $("ds-status").textContent = "Đang kiểm tra kết nối...";
+    const res = await testDeepSeekConnection(loadDeepSeekConfig());
+    $("ds-status").textContent = res.message;
+    showToast(res.message, !res.ok);
+  });
+
+  $("btn-ds-direct").addEventListener("click", async () => {
+    syncDsCfg();
+    if (!state.dualTelemetry || !state.dualRecipe) {
+      showToast("Hãy nạp nhạc trước để Auto-Director có dữ liệu cho DeepSeek!", true);
+      return;
+    }
+    $("auto-director-source").textContent = "Đang hỏi DeepSeek V4.1...";
+    const res = await directEditRecipe({
+      cfg: loadDeepSeekConfig(),
+      telemetry: state.dualTelemetry,
+      photoCount: Math.max(1, getDualPhotoCount() || 2),
+      lyrics: $<HTMLTextAreaElement>("caption-input").value,
+      offlineRecipe: state.dualRecipe,
+      clipDur: state.dualDurationSec,
+      caseMode: $<HTMLSelectElement>("caption-case").value as CaptionCaseMode,
+    });
+    applyRecipeToControls(res.recipe, describeTelemetry(state.dualTelemetry));
+    if (res.captions && res.captions.length > 0) {
+      state.dualCaptions = res.captions;
+      state.captionRenderer?.invalidate();
+      renderCaptionList();
+    }
+    if (res.error) {
+      $("auto-director-source").textContent = `Offline fallback (${res.error})`;
+      showToast(`DeepSeek fallback Offline: ${res.error}`, true);
+    } else if (res.source === "deepseek") {
+      showToast(`DeepSeek đã chọn phương án: ${res.recipe.label}`);
+    }
+    renderDualPreviewFrame();
+  });
+
+  $("btn-caption-ai").addEventListener("click", async () => {
+    syncDsCfg();
+    const rawLyrics = $<HTMLTextAreaElement>("caption-input").value;
+    if (!rawLyrics.trim()) {
+      showToast("Hãy dán lời bài hát vào ô Cap trước!", true);
+      return;
+    }
+    const cfg = loadDeepSeekConfig();
+    if (!cfg.apiKey) {
+      applyCaptionsFromTextarea();
+      showToast("Chưa có DeepSeek key — đã chia Cap 2 dòng Offline.");
+      return;
+    }
+    $("ds-status").textContent = "Đang chia Cap 2 dòng với DeepSeek...";
+    const out = await requestDeepSeekCaptions({
+      cfg,
+      lyrics: rawLyrics,
+      clipDur: state.dualDurationSec,
+      dropTime: state.dualDropTime,
+      bpm: state.dualBpm,
+      caseMode: $<HTMLSelectElement>("caption-case").value as CaptionCaseMode,
+    });
+    if (out.captions && out.captions.length > 0) {
+      state.dualCaptions = out.captions;
+      state.captionRenderer?.invalidate();
+      renderCaptionList();
+      renderDualPreviewFrame();
+      $("ds-status").textContent = `DeepSeek chia xong ${out.captions.length} câu Cap`;
+      showToast(`DeepSeek đã chia ${out.captions.length} câu Cap 2 dòng!`);
+    } else {
+      applyCaptionsFromTextarea();
+      $("ds-status").textContent = out.error ? `Fallback Offline (${out.error})` : "Fallback Offline";
+    }
   });
 
   $("dual-top-zoom").addEventListener("input", () => {
@@ -1852,6 +2206,12 @@ function wireEvents(): void {
         colorFilter: dualFilterSel.value as ColorFilterId,
         colorIntensity: Number($<HTMLInputElement>("dual-color-intensity").value) / 100,
         customLutContent: state.customLutContent,
+        extraImages: state.extraBitmaps,
+        photoCount: Math.max(1, getDualPhotoCount() || 2),
+        recipe: state.dualRecipe ?? undefined,
+        captions: state.dualCaptions,
+        stutterTimes: state.dualTelemetry?.stutterTimes,
+        fxToggles: getCurrentFxToggles(),
         signal,
         onProgress: (p) => setProgress(p.percent, p.message, p.speedX),
       });

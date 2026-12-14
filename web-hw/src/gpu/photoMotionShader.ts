@@ -1,10 +1,12 @@
 import type { ColorFilterId, DualPhotoFrameState, PhotoTransform } from "../engine/types";
+import { GLSL_CAPCUT_FX_MODULES } from "./capcutFxModules";
 import { GLSL_COLOR_GRADE_HELPERS, linkProgram, presetToModeInt } from "./colorShader";
 import type { ParsedCubeLut } from "./cubeParser";
 
 export interface PhotoMotionRenderOptions {
   topTransform: PhotoTransform;
   bottomTransform: PhotoTransform;
+  transforms?: PhotoTransform[];
   frameState: DualPhotoFrameState;
   preset: ColorFilterId;
   intensity: number; // 0..1
@@ -52,6 +54,14 @@ uniform float u_applyFilter2;    // >0.5 apply LUT to Photo 2
 uniform float u_vignetteEnabled; // >0.5 apply global soft dark vignette across BOTH photos
 uniform float u_blackFlash;      // 0..0.85 applied LAST
 uniform float u_fade;            // 0..1 intro/outro fade applied LAST
+uniform float u_bwAmount;
+uniform float u_lightLeak;
+uniform float u_dustSparkle;
+uniform float u_glitchAmount;
+uniform float u_gridMode;
+uniform float u_stutterFlash;
+uniform sampler2D u_capTex;
+uniform float u_capEnabled;
 uniform int u_mode;
 uniform float u_intensity;
 uniform float u_lutSize;
@@ -59,6 +69,7 @@ uniform float u_time;
 out vec4 fragColor;
 
 ${GLSL_COLOR_GRADE_HELPERS}
+${GLSL_CAPCUT_FX_MODULES}
 
 float hash21(vec2 p) {
   p = fract(p * vec2(127.1, 311.7));
@@ -111,7 +122,8 @@ vec3 sampleSplit(sampler2D tex, vec2 uv, vec2 splitVec) {
 }
 
 vec3 sample20TapRadialSpiralBlur(sampler2D tex, vec2 baseUv, vec2 radDir, float distC, float bAmt, float splitAmt) {
-  float cleanSplit = clamp(splitAmt, 0.0, 0.008);
+  float maxSplit = u_glitchAmount > 0.001 ? 0.020 : 0.008;
+  float cleanSplit = clamp(splitAmt, 0.0, maxSplit);
   vec2 baseSplitVec = radDir * (0.30 + 0.70 * clamp(distC * 1.9, 0.0, 1.3)) * cleanSplit;
   if (bAmt <= 0.00025) {
     return sampleSplit(tex, baseUv, baseSplitVec);
@@ -148,9 +160,20 @@ void main() {
   float splitAmt = clamp(u_rgbSplit, 0.0, 0.025);
   float mixW = clamp(u_photoMix, 0.0, 1.0);
 
+  // 1. Grid 3x3 UV split
+  float gm = clamp(u_gridMode, 0.0, 1.0);
+  vec2 sampleLocal = gridUv(imgLocal, gm);
+
+  // 2. Glitch horizontal block offsets + extra RGB split
+  float gAmt = clamp(u_glitchAmount, 0.0, 1.0);
+  if (gAmt > 0.001) {
+    sampleLocal = glitchShift(sampleLocal, gAmt, u_time);
+    splitAmt += 0.012 * gAmt;
+  }
+
   vec3 col = vec3(0.0);
   if (mixW < 0.999) {
-    vec2 uv1 = computeSafeCoverUv(imgLocal, u_imgSize1, u_userTransform1);
+    vec2 uv1 = computeSafeCoverUv(sampleLocal, u_imgSize1, u_userTransform1);
     vec3 c1 = sample20TapRadialSpiralBlur(u_tex1, uv1, radDir, distC, bAmt, splitAmt);
     if (u_applyFilter1 > 0.5) {
       c1 = applyColorPreset(c1, u_mode, u_intensity, u_lut, u_lutSize);
@@ -161,7 +184,7 @@ void main() {
   }
 
   if (mixW > 0.001) {
-    vec2 uv2 = computeSafeCoverUv(imgLocal, u_imgSize2, u_userTransform2);
+    vec2 uv2 = computeSafeCoverUv(sampleLocal, u_imgSize2, u_userTransform2);
     vec3 c2 = sample20TapRadialSpiralBlur(u_tex2, uv2, radDir, distC, bAmt, splitAmt);
     if (u_applyFilter2 > 0.5) {
       c2 = applyColorPreset(c2, u_mode, u_intensity, u_lut, u_lutSize);
@@ -169,21 +192,58 @@ void main() {
     col = mixW >= 0.999 ? c2 : mix(col, c2, mixW);
   }
 
-  // Soft Highlight Bloom (preserves detail without clipping solids flat white)
+  // 3. Soft 3x3 grid cell border gaps
+  if (gm > 0.001) {
+    vec2 cellFrac = fract(imgLocal * 3.0);
+    vec2 edgeDist = min(cellFrac, 1.0 - cellFrac);
+    float gap = 1.0 - smoothstep(0.0, 0.012, min(edgeDist.x, edgeDist.y));
+    col = mix(col, col * 0.25, gap * gm);
+  }
+
+  // 4. Smooth film B&W Reveal (before bloom)
+  float bwAmt = clamp(u_bwAmount, 0.0, 1.0);
+  if (bwAmt > 0.001) {
+    float l = dot(col, vec3(0.2126, 0.7152, 0.0722));
+    vec3 bw = clamp((vec3(l) - 0.5) * 1.12 + 0.5, 0.0, 1.0);
+    col = mix(col, bw, bwAmt);
+  }
+
+  // 5. Soft Highlight Bloom -> Soft Dark Vignette
   float bloom = clamp(u_bloomGain, 0.0, 0.55);
   if (bloom > 0.0005) {
     float lumB = dot(col, vec3(0.2126, 0.7152, 0.0722));
     col += col * vec3(1.04, 0.99, 0.96) * bloom * (0.45 + 0.55 * lumB);
   }
 
-  // Rule 5: Soft Dark Vignette applied across BOTH Photo 1 & Photo 2
   if (u_vignetteEnabled > 0.5) {
     float vigDist = length(relCenter * vec2(1.15, 1.05));
     float vignetteMask = smoothstep(0.45, 0.82, vigDist);
     col *= (1.0 - 0.36 * vignetteMask);
   }
 
-  // Optical Exposure Dip (keeps highlights crisp & airy, deepens midtones cleanly -> zero muddy gray)
+  // 6. CapCut Warm Orange Film Burn Light Leak (Screen blend)
+  float leakAmt = clamp(u_lightLeak, 0.0, 1.0);
+  if (leakAmt > 0.001) {
+    float leak = lightLeakMask(v_uv, u_time);
+    vec3 lc = clamp(vec3(1.0, 0.45, 0.12) * leakAmt * leak, 0.0, 1.0);
+    col = 1.0 - (1.0 - col) * (1.0 - lc);
+  }
+
+  // 7. Extra Film Dust + Twinkling Glitter Sparkles
+  float dsAmt = clamp(u_dustSparkle, 0.0, 1.0);
+  if (dsAmt > 0.001) {
+    float extraDust = filmDustPinpoints(v_uv + vec2(0.13, 0.27), u_time * 1.15);
+    col = mix(col, vec3(0.96, 0.94, 0.91), clamp(extraDust * dsAmt * 4.0, 0.0, 0.55));
+    float sp = dustSparkle(v_uv, u_resolution, u_time);
+    col += vec3(1.0, 0.96, 0.88) * sp * 0.55 * dsAmt;
+  }
+
+  // 8. Pre-drop rapid Stutter Flash
+  if (abs(u_stutterFlash) > 0.001) {
+    col *= (1.0 + 0.45 * clamp(u_stutterFlash, -1.0, 1.0));
+  }
+
+  // 9. Optical Exposure Dip -> Opening Double-Flash darkDip -> Micro Film Grain
   float ev = clamp(u_blackFlash, 0.0, 0.85);
   if (ev > 0.0005) {
     vec3 exposed = col * (1.0 - ev * 0.62);
@@ -191,17 +251,22 @@ void main() {
     col = mix(col, exposed, 0.92);
   }
 
-  // Opening Double-Flash sharp blink darkDip
   float dip = clamp(u_darkDip, 0.0, 0.85);
   if (dip > 0.0005) {
     col *= (1.0 - dip);
   }
 
-  // Animated Micro Film Grain (0.018 midtone-weighted) across BOTH Photo 1 & Photo 2
   float lumG = dot(col, vec3(0.2126, 0.7152, 0.0722));
   float grainNoise = hash21(v_uv * u_resolution + vec2(fract(u_time * 13.37) * 521.0, fract(u_time * 7.91) * 389.0)) - 0.5;
   col += grainNoise * 0.018 * (0.35 + 2.6 * lumG * (1.0 - lumG));
 
+  // 10. Crisp 2-line Caption Canvas Overlay
+  if (u_capEnabled > 0.5) {
+    vec4 cap = texture(u_capTex, vec2(v_uv.x, 1.0 - v_uv.y));
+    col = mix(col, cap.rgb, cap.a);
+  }
+
+  // 11. Intro/Outro Fade LAST
   col *= clamp(u_fade, 0.0, 1.0);
 
   fragColor = vec4(clamp(col, 0.0, 1.0), 1.0);
@@ -214,16 +279,14 @@ export class PhotoMotionRenderer {
   private prog: WebGLProgram;
   private vao: WebGLVertexArrayObject;
   private vbo: WebGLBuffer;
-  private texTop: WebGLTexture;
-  private texBottom: WebGLTexture;
+  private photoTex: WebGLTexture[] = [];
+  private photoSizes: { w: number; h: number }[] = [];
+  private capTex: WebGLTexture;
+  private hasCap = false;
   private lutTex: WebGLTexture;
 
   private lutSize = 2;
   private hasCustomLut = false;
-  private topW = 1;
-  private topH = 1;
-  private botW = 1;
-  private botH = 1;
   private width = 0;
   private height = 0;
 
@@ -257,8 +320,13 @@ export class PhotoMotionRenderer {
     gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
     gl.bindVertexArray(null);
 
-    this.texTop = this.create2DTexture(gl);
-    this.texBottom = this.create2DTexture(gl);
+    for (let i = 0; i < 5; i++) {
+      this.photoTex.push(this.create2DTexture(gl));
+      this.photoSizes.push({ w: 1, h: 1 });
+    }
+    this.capTex = this.create2DTexture(gl);
+    gl.bindTexture(gl.TEXTURE_2D, this.capTex);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([0, 0, 0, 0]));
     this.lutTex = gl.createTexture()!;
     this.initIdentityLut();
   }
@@ -301,22 +369,35 @@ export class PhotoMotionRenderer {
     this.hasCustomLut = true;
   }
 
-  setTopImage(img: TexImageSource, w: number, h: number): void {
+  setPhotoImage(index: number, img: TexImageSource, w: number, h: number): void {
+    const idx = Math.max(0, Math.min(4, index | 0));
     const gl = this.gl;
     gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, 0);
-    gl.bindTexture(gl.TEXTURE_2D, this.texTop);
+    gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, 0);
+    gl.bindTexture(gl.TEXTURE_2D, this.photoTex[idx]);
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, img);
-    this.topW = Math.max(1, w);
-    this.topH = Math.max(1, h);
+    this.photoSizes[idx] = { w: Math.max(1, w), h: Math.max(1, h) };
+  }
+
+  setTopImage(img: TexImageSource, w: number, h: number): void {
+    this.setPhotoImage(0, img, w, h);
   }
 
   setBottomImage(img: TexImageSource, w: number, h: number): void {
+    this.setPhotoImage(1, img, w, h);
+  }
+
+  setCaptionCanvas(src: TexImageSource | null): void {
+    if (!src) {
+      this.hasCap = false;
+      return;
+    }
     const gl = this.gl;
     gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, 0);
-    gl.bindTexture(gl.TEXTURE_2D, this.texBottom);
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, img);
-    this.botW = Math.max(1, w);
-    this.botH = Math.max(1, h);
+    gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, 0);
+    gl.bindTexture(gl.TEXTURE_2D, this.capTex);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, src);
+    this.hasCap = true;
   }
 
   resize(width: number, height: number): void {
@@ -338,8 +419,21 @@ export class PhotoMotionRenderer {
     const rawMode = presetToModeInt(opts.preset, this.hasCustomLut);
     const mode = opts.bypassColor ? 0 : rawMode;
     const intensity = opts.bypassColor ? 0 : Math.max(0, Math.min(1, opts.intensity));
-    const applyFilter1 = !opts.bypassColor ? 1.0 : 0.0;
+    const applyFilter1 = (st.filterA ?? true) && !opts.bypassColor ? 1.0 : 0.0;
     const applyFilter2 = st.photo2Filtered && !opts.bypassColor ? 1.0 : 0.0;
+
+    const idxA = Math.max(0, Math.min(4, st.photoIndexA ?? 0));
+    const idxB = Math.max(0, Math.min(4, st.photoIndexB ?? 1));
+    const getXf = (idx: number): PhotoTransform => {
+      if (opts.transforms && opts.transforms[idx]) return opts.transforms[idx];
+      if (idx === 0) return opts.topTransform;
+      if (idx === 1) return opts.bottomTransform;
+      return { panX: 0, panY: 0, zoom: 1.0 };
+    };
+    const xfA = getXf(idxA);
+    const xfB = getXf(idxB);
+    const szA = this.photoSizes[idxA];
+    const szB = this.photoSizes[idxB];
 
     gl.bindVertexArray(this.vao);
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
@@ -347,32 +441,26 @@ export class PhotoMotionRenderer {
     gl.useProgram(this.prog);
 
     gl.activeTexture(gl.TEXTURE0);
-    gl.bindTexture(gl.TEXTURE_2D, this.texTop);
+    gl.bindTexture(gl.TEXTURE_2D, this.photoTex[idxA]);
     gl.uniform1i(gl.getUniformLocation(this.prog, "u_tex1"), 0);
 
     gl.activeTexture(gl.TEXTURE1);
-    gl.bindTexture(gl.TEXTURE_2D, this.texBottom);
+    gl.bindTexture(gl.TEXTURE_2D, this.photoTex[idxB]);
     gl.uniform1i(gl.getUniformLocation(this.prog, "u_tex2"), 1);
 
     gl.activeTexture(gl.TEXTURE2);
     gl.bindTexture(gl.TEXTURE_3D, this.lutTex);
     gl.uniform1i(gl.getUniformLocation(this.prog, "u_lut"), 2);
 
+    gl.activeTexture(gl.TEXTURE3);
+    gl.bindTexture(gl.TEXTURE_2D, this.capTex);
+    gl.uniform1i(gl.getUniformLocation(this.prog, "u_capTex"), 3);
+
     gl.uniform2f(gl.getUniformLocation(this.prog, "u_resolution"), this.width, this.height);
-    gl.uniform2f(gl.getUniformLocation(this.prog, "u_imgSize1"), this.topW, this.topH);
-    gl.uniform2f(gl.getUniformLocation(this.prog, "u_imgSize2"), this.botW, this.botH);
-    gl.uniform3f(
-      gl.getUniformLocation(this.prog, "u_userTransform1"),
-      opts.topTransform.panX,
-      opts.topTransform.panY,
-      opts.topTransform.zoom
-    );
-    gl.uniform3f(
-      gl.getUniformLocation(this.prog, "u_userTransform2"),
-      opts.bottomTransform.panX,
-      opts.bottomTransform.panY,
-      opts.bottomTransform.zoom
-    );
+    gl.uniform2f(gl.getUniformLocation(this.prog, "u_imgSize1"), szA.w, szA.h);
+    gl.uniform2f(gl.getUniformLocation(this.prog, "u_imgSize2"), szB.w, szB.h);
+    gl.uniform3f(gl.getUniformLocation(this.prog, "u_userTransform1"), xfA.panX, xfA.panY, xfA.zoom);
+    gl.uniform3f(gl.getUniformLocation(this.prog, "u_userTransform2"), xfB.panX, xfB.panY, xfB.zoom);
     gl.uniform2f(gl.getUniformLocation(this.prog, "u_offset"), st.offsetX, st.offsetY);
     gl.uniform1f(gl.getUniformLocation(this.prog, "u_scale"), st.scale);
     gl.uniform1f(gl.getUniformLocation(this.prog, "u_rotation"), st.rotationRad);
@@ -387,6 +475,13 @@ export class PhotoMotionRenderer {
     gl.uniform1f(gl.getUniformLocation(this.prog, "u_vignetteEnabled"), st.vignetteEnabled ? 1.0 : 0.0);
     gl.uniform1f(gl.getUniformLocation(this.prog, "u_blackFlash"), st.blackFlashAlpha);
     gl.uniform1f(gl.getUniformLocation(this.prog, "u_fade"), st.fadeAlpha);
+    gl.uniform1f(gl.getUniformLocation(this.prog, "u_bwAmount"), st.bwAmount ?? 0);
+    gl.uniform1f(gl.getUniformLocation(this.prog, "u_lightLeak"), st.lightLeak ?? 0);
+    gl.uniform1f(gl.getUniformLocation(this.prog, "u_dustSparkle"), st.dustSparkle ?? 0);
+    gl.uniform1f(gl.getUniformLocation(this.prog, "u_glitchAmount"), st.glitchAmount ?? 0);
+    gl.uniform1f(gl.getUniformLocation(this.prog, "u_gridMode"), st.gridMode ?? 0);
+    gl.uniform1f(gl.getUniformLocation(this.prog, "u_stutterFlash"), st.stutterFlash ?? 0);
+    gl.uniform1f(gl.getUniformLocation(this.prog, "u_capEnabled"), this.hasCap ? 1.0 : 0.0);
     gl.uniform1i(gl.getUniformLocation(this.prog, "u_mode"), mode);
     gl.uniform1f(gl.getUniformLocation(this.prog, "u_intensity"), intensity);
     gl.uniform1f(gl.getUniformLocation(this.prog, "u_lutSize"), this.lutSize);
@@ -398,8 +493,8 @@ export class PhotoMotionRenderer {
 
   dispose(): void {
     const gl = this.gl;
-    gl.deleteTexture(this.texTop);
-    gl.deleteTexture(this.texBottom);
+    for (const tex of this.photoTex) gl.deleteTexture(tex);
+    gl.deleteTexture(this.capTex);
     gl.deleteTexture(this.lutTex);
     gl.deleteBuffer(this.vbo);
     gl.deleteVertexArray(this.vao);

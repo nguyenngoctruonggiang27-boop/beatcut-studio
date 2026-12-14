@@ -338,3 +338,56 @@ def test_api_dual_photo_export_endpoint(tmp_path: Path):
             os.environ.pop("BEATCUT_NO_AUTOSHUTDOWN", None)
         else:
             os.environ["BEATCUT_NO_AUTOSHUTDOWN"] = old_env
+
+
+def test_deepseek_config_never_leaks_key(monkeypatch):
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "sk-test-123")
+    with TestClient(app) as client:
+        r = client.get("/api/deepseek/config")
+        assert r.status_code == 200
+        assert "sk-test-123" not in r.text
+        data = r.json()
+        assert data["configured"] is True
+        assert "baseUrl" in data and "model" in data
+
+
+def test_capcut_lut_file_blocks_traversal_and_outside_paths(tmp_path: Path):
+    outside = tmp_path / "evil.cube"
+    outside.write_text("TITLE evil\n", encoding="utf-8")
+    with TestClient(app) as client:
+        r = client.get("/api/capcut/lut-file", params={"path": str(outside)})
+        assert r.status_code == 403
+
+
+def test_whisper_endpoint_returns_501_when_missing(tmp_path: Path, monkeypatch):
+    import importlib.util
+
+    orig_find = importlib.util.find_spec
+    monkeypatch.setattr(importlib.util, "find_spec", lambda name, *a, **kw: None if name == "faster_whisper" else orig_find(name, *a, **kw))
+    wav_file = tmp_path / "a.wav"
+    _make_wav(wav_file, dur=0.5)
+    with TestClient(app) as client:
+        with open(wav_file, "rb") as fa:
+            r = client.post("/api/lyrics/whisper", files={"audio_file": ("a.wav", fa, "audio/wav")})
+        assert r.status_code == 501
+
+
+def test_bw_drop_reveal_recipe_timeline_parity():
+    recipe = {
+        "archetypeId": "bw_drop_reveal",
+        "transitionStyle": "double_flash",
+        "photo2Filter": "original",
+        "overlays": {"vignette": True, "lightLeakIntro": False, "bwReveal": True},
+        "motionParams": {
+            "photo1DriftAmp": 0.008,
+            "photo2TiltStartDeg": 1.5,
+            "photo2TiltEndDeg": -1.5,
+            "photo2ZoomStart": 1.08,
+            "photo2ZoomEnd": 1.0,
+            "midBeatLiftY": 0.0052,
+            "exposurePulseAmp": 0.187,
+        },
+    }
+    tl = build_dual_photo_timeline(12.0, 5.0, [], recipe=recipe)
+    assert evaluate_dual_photo_frame(tl, 4.0)["bwAmount"] == 1.0
+    assert evaluate_dual_photo_frame(tl, 5.3)["bwAmount"] < 0.05

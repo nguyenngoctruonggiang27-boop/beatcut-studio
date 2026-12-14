@@ -7,6 +7,19 @@ import {
 } from "./engine/audioEngine";
 import { analyzeMusicWithGemini } from "./engine/aiMusicDirector";
 import {
+  ARCHETYPE_LABELS,
+  buildArchetypeRecipe,
+  chooseAutoEditRecipe,
+  describeTelemetry,
+} from "./engine/autoDirector";
+import { analyzeMusicTelemetry } from "./engine/musicTelemetry";
+import { buildCaptionCues } from "./engine/captionEngine";
+import {
+  directEditRecipe,
+  requestDeepSeekCaptions,
+  testDeepSeekConnection,
+} from "./engine/deepseekDirector";
+import {
   analyzeBeatsAndDrop,
   analyzeFullTrackForDualPhoto,
   buildBpmBeatGrid,
@@ -35,15 +48,20 @@ import {
   saveFavoriteTrack,
 } from "./engine/storage";
 import type {
+  CaptionCue,
   ColorFilterId,
   DualPhotoQuality,
+  EditRecipe,
   ExportProgress,
   ExportResult,
+  FxToggles,
   Photo1MotionStrength,
   PhotoTransform,
   PulseStrength,
   TransitionStyle,
 } from "./engine/types";
+import { CaptionRenderer } from "./gpu/captionRenderer";
+import { parseCubeLut } from "./gpu/cubeParser";
 import { COLOR_PRESETS } from "./gpu/colorShader";
 import { PhotoMotionRenderer } from "./gpu/photoMotionShader";
 
@@ -78,6 +96,13 @@ export interface PcDualExportRequest {
   quality: DualPhotoQuality;
   colorFilter: ColorFilterId;
   colorIntensity: number;
+  customLutContent?: string | null;
+  extraImages?: ImageBitmap[];
+  photoCount?: number;
+  recipe?: EditRecipe;
+  captions?: CaptionCue[];
+  stutterTimes?: number[];
+  fxToggles?: FxToggles;
   signal?: AbortSignal;
   onProgress?: (p: ExportProgress) => void;
 }
@@ -196,8 +221,15 @@ async function exportDualPhotoWebCodecs(opts: PcDualExportRequest): Promise<Expo
       : Object.assign(document.createElement("canvas"), { width: outW, height: outH });
   const gpu = new PhotoMotionRenderer(canvas);
   gpu.resize(outW, outH);
-  gpu.setTopImage(opts.topImage, opts.topImage.width, opts.topImage.height);
-  gpu.setBottomImage(opts.bottomImage, opts.bottomImage.width, opts.bottomImage.height);
+  const allPhotos = [opts.topImage, opts.bottomImage, ...(opts.extraImages ?? []).slice(0, 3)];
+  allPhotos.forEach((bmp, i) => gpu.setPhotoImage(i, bmp, bmp.width, bmp.height));
+  if (opts.colorFilter === "custom_cube" && opts.customLutContent) {
+    gpu.setCustomCubeLut(parseCubeLut(opts.customLutContent));
+  }
+
+  const capEnabled = Boolean(opts.captions && opts.captions.length > 0 && opts.fxToggles?.caption !== false);
+  const capRenderer = capEnabled ? new CaptionRenderer(outW, outH) : null;
+  if (!capRenderer) gpu.setCaptionCanvas(null);
 
   const timeline = buildDualPhotoTimeline({
     durationSec,
@@ -215,6 +247,10 @@ async function exportDualPhotoWebCodecs(opts: PcDualExportRequest): Promise<Expo
     vignetteEnabled: opts.vignetteEnabled ?? true,
     transitionStyle: opts.transitionStyle ?? "double_flash",
     photo1MotionStrength: opts.photo1MotionStrength ?? "medium",
+    recipe: opts.recipe,
+    photoCount: opts.photoCount,
+    stutterTimes: opts.stutterTimes,
+    fxToggles: opts.fxToggles,
   });
 
   let encError: Error | null = null;
@@ -239,6 +275,11 @@ async function exportDualPhotoWebCodecs(opts: PcDualExportRequest): Promise<Expo
       }
       const tSec = f / targetFps;
       const frameState = evaluateDualPhotoFrame(timeline, tSec);
+      if (capRenderer && opts.captions) {
+        if (capRenderer.draw(opts.captions, tSec, true)) {
+          gpu.setCaptionCanvas(capRenderer.canvas);
+        }
+      }
       gpu.renderFrame({
         topTransform: opts.topTransform,
         bottomTransform: opts.bottomTransform,
@@ -314,21 +355,30 @@ async function exportDualPhotoWebCodecs(opts: PcDualExportRequest): Promise<Expo
 }
 
 export {
+  ARCHETYPE_LABELS,
   COLOR_PRESETS,
+  CaptionRenderer,
   MAX_FAVORITE_TRACKS,
   PhotoMotionRenderer,
   analyzeBeatsAndDrop,
   analyzeFullTrackForDualPhoto,
+  analyzeMusicTelemetry,
   analyzeMusicWithGemini,
   audioBufferToMono,
+  buildArchetypeRecipe,
   buildBpmBeatGrid,
+  buildCaptionCues,
   buildDualPhotoTimeline,
   buildQuantizedKickGrid,
   buildTimelineSegments,
+  chooseAutoEditRecipe,
   computeCutTimestamps,
   decodeAudioFromFile,
   deleteFavoriteTrack,
+  describeTelemetry,
   detectPureKickTimes,
+  parseCubeLut,
+  directEditRecipe,
   evaluateDoubleFlashTransition,
   evaluateDualPhotoFrame,
   exportDualPhotoWebCodecs,
@@ -337,8 +387,10 @@ export {
   listFavoriteTracks,
   nudgeSegmentEdge,
   pickMusicKeyframes,
+  requestDeepSeekCaptions,
   saveFavoriteTrack,
   sliceDualWindow,
   splitKeepAndBad,
+  testDeepSeekConnection,
   toggleSegmentKeep,
 };
