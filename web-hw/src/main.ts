@@ -24,6 +24,7 @@ import {
   requestDeepSeekCaptions,
   testDeepSeekConnection,
 } from "./engine/deepseekDirector";
+import { resolveLiveFilterState } from "./engine/colorPipelineGuard";
 import {
   analyzeFullTrackForDualPhoto,
   buildQuantizedKickGrid,
@@ -112,6 +113,7 @@ interface AppState {
   gpu: WebGL2ColorProcessor | null;
   splitGpu: PhotoMotionRenderer | null;
   bypassColor: boolean;
+  isBakedPreview: boolean;
   exportAbort: AbortController | null;
   syncStopFn: (() => void) | null;
   musicAudioEl: HTMLAudioElement | null;
@@ -165,6 +167,7 @@ const state: AppState = {
   gpu: null,
   splitGpu: null,
   bypassColor: false,
+  isBakedPreview: false,
   exportAbort: null,
   syncStopFn: null,
   musicAudioEl: null,
@@ -363,12 +366,24 @@ function renderCurrentVideoFrame(): void {
   if (!state.gpu || !state.track || video.readyState < 2) return;
   const { w, h } = getPreviewTargetSize(state.track.width, state.track.height);
   state.gpu.resize(w, h);
+  const preset = $<HTMLSelectElement>("color-filter").value as ColorFilterId;
+  const rawIntensity01 = Number($<HTMLInputElement>("color-intensity").value) / 100;
+  const filterDec = resolveLiveFilterState({
+    isBakedPreview: state.isBakedPreview,
+    bypassColor: state.bypassColor,
+    preset,
+    intensity01: rawIntensity01,
+  });
+  const pCanvas = $<HTMLCanvasElement>("preview-canvas");
+  pCanvas.style.filter = "none";
+  pCanvas.dataset.bakedPreview = filterDec.isBakedPreview ? "1" : "0";
+  pCanvas.dataset.shaderFilterIntensity = String(filterDec.effectiveIntensity);
   state.gpu.render(video, state.track.width, state.track.height, {
-    preset: $<HTMLSelectElement>("color-filter").value as ColorFilterId,
-    intensity: Number($<HTMLInputElement>("color-intensity").value) / 100,
+    preset,
+    intensity: filterDec.effectiveIntensity,
     aspectMode: $<HTMLSelectElement>("aspect-mode").value as AspectMode,
     flipSourceY: true,
-    bypassColor: state.bypassColor,
+    bypassColor: !filterDec.shaderFilterAllowed,
     panX: Number($<HTMLInputElement>("pan-x").value || 0) / 100,
   });
 }
@@ -424,13 +439,26 @@ function renderDualPreviewFrame(tSec?: number): void {
   }
   const effTopTransform = state.topBitmap ? state.topTransform : state.bottomTransform;
   const effBotTransform = state.bottomBitmap ? state.bottomTransform : state.topTransform;
+  const dualPreset = $<HTMLSelectElement>("dual-color-filter").value as ColorFilterId;
+  const rawDualIntensity01 = Number($<HTMLInputElement>("dual-color-intensity").value) / 100;
+  const filterDec = resolveLiveFilterState({
+    isBakedPreview: state.isBakedPreview,
+    bypassColor: state.bypassColor,
+    preset: dualPreset,
+    intensity01: rawDualIntensity01,
+    isDualCanvasLive: true,
+  });
+  const dCanvas = $<HTMLCanvasElement>("dual-preview-canvas");
+  dCanvas.style.filter = "none";
+  dCanvas.dataset.bakedPreview = filterDec.isBakedPreview ? "1" : "0";
+  dCanvas.dataset.shaderFilterIntensity = String(filterDec.effectiveIntensity);
   state.splitGpu.renderFrame({
     topTransform: effTopTransform,
     bottomTransform: effBotTransform,
     frameState: fs,
-    preset: $<HTMLSelectElement>("dual-color-filter").value as ColorFilterId,
-    intensity: Number($<HTMLInputElement>("dual-color-intensity").value) / 100,
-    bypassColor: state.bypassColor,
+    preset: dualPreset,
+    intensity: filterDec.effectiveIntensity,
+    bypassColor: !filterDec.shaderFilterAllowed,
   });
   if (state.activeMode === "dual" && !$("tab-exported").classList.contains("active")) {
     $("timecode-text").textContent = formatTime(t);
@@ -656,18 +684,35 @@ function startDualPreview(): void {
 
 function switchTab(tab: "live" | "exported"): void {
   const isLive = tab === "live";
+  state.isBakedPreview = !isLive;
+  if (!isLive) {
+    state.bypassColor = false;
+    $("compare-badge").classList.add("hidden");
+  }
   $("tab-live").classList.toggle("active", isLive);
   $("tab-exported").classList.toggle("active", !isLive);
-  $("exported-video").classList.toggle("hidden", isLive);
+
+  const expVid = $<HTMLVideoElement>("exported-video");
+  const pCanvas = $<HTMLCanvasElement>("preview-canvas");
+  const dCanvas = $<HTMLCanvasElement>("dual-preview-canvas");
+  expVid.classList.toggle("hidden", isLive);
+  expVid.style.filter = "none";
+  expVid.dataset.bakedPreview = state.isBakedPreview ? "1" : "0";
+  pCanvas.style.filter = "none";
+  dCanvas.style.filter = "none";
+  if (state.isBakedPreview) {
+    pCanvas.dataset.shaderFilterIntensity = "0";
+    dCanvas.dataset.shaderFilterIntensity = "0";
+  }
 
   if (state.activeMode === "highlight") {
-    $("preview-canvas").classList.toggle("hidden", !isLive);
-    $("dual-preview-canvas").classList.add("hidden");
+    pCanvas.classList.toggle("hidden", !isLive);
+    dCanvas.classList.add("hidden");
     $("play-bar").classList.toggle("hidden", !isLive);
     $("dual-play-bar").classList.add("hidden");
   } else {
-    $("preview-canvas").classList.add("hidden");
-    $("dual-preview-canvas").classList.toggle("hidden", !isLive);
+    pCanvas.classList.add("hidden");
+    dCanvas.classList.toggle("hidden", !isLive);
     $("play-bar").classList.add("hidden");
     $("dual-play-bar").classList.toggle("hidden", !isLive);
   }
@@ -1992,6 +2037,7 @@ function wireEvents(): void {
 
   // Hold-to-Compare in Tab 1 (canvas) and Tab 2 (dedicated button)
   const setCompare = (active: boolean) => {
+    if (state.isBakedPreview && active) return;
     state.bypassColor = active;
     $("compare-badge").classList.toggle("hidden", !active);
     if (state.activeMode === "highlight") {

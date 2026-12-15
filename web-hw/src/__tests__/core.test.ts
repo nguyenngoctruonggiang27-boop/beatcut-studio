@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { parseCubeLut } from "../gpu/cubeParser";
 import { COLOR_PRESETS } from "../gpu/colorShader";
 import { buildGopDecodeRanges, resolveTargetFps } from "../engine/demuxer";
+import { resolveLiveFilterState } from "../engine/colorPipelineGuard";
 import { loadAndPrepareVideoTrack } from "../engine/videoDecoderFallback";
 import type { DemuxedVideoTrack } from "../engine/types";
 import {
@@ -1241,5 +1242,55 @@ describe("BeatCut Hardware Edition Core Engine", () => {
       expect(ov.beatTimes.length).toBeGreaterThan(0);
       expect(ov.kickTimes.every((k) => k <= overrideDur)).toBe(true);
     }
+  });
+
+  it("enforces Single-Pass Grading Invariant across live Video Gốc, Dual Canvas, Hold-to-Compare, and baked Preview MP4", () => {
+    // 1) Raw source preview ("Video Gốc") allows live filter (CSS/WebGL)
+    const rawLive = resolveLiveFilterState({
+      isBakedPreview: false,
+      bypassColor: false,
+      preset: "ig_dark_pink",
+      intensity01: 0.75,
+    });
+    expect(rawLive.applyLiveFilter).toBe(true);
+    expect(rawLive.cssFilterAllowed).toBe(true);
+    expect(rawLive.shaderFilterAllowed).toBe(true);
+    expect(rawLive.effectiveIntensity).toBeCloseTo(0.75, 5);
+
+    // 2) Baked Preview MP4 MUST bypass 100% of live CSS and shader filters
+    const baked = resolveLiveFilterState({
+      isBakedPreview: true,
+      bypassColor: false,
+      preset: "ig_dark_pink",
+      intensity01: 0.75,
+    });
+    expect(baked.applyLiveFilter).toBe(false);
+    expect(baked.isBakedPreview).toBe(true);
+    expect(baked.cssFilterAllowed).toBe(false);
+    expect(baked.shaderFilterAllowed).toBe(false);
+    expect(baked.effectiveIntensity).toBe(0);
+
+    // 3) Tab 2 Live WebGL2 canvas applies shader once and disables CSS overlay on top
+    const dualLive = resolveLiveFilterState({
+      isBakedPreview: false,
+      bypassColor: false,
+      preset: "film_vintage_sharp",
+      intensity01: 0.85,
+      isDualCanvasLive: true,
+    });
+    expect(dualLive.applyLiveFilter).toBe(true);
+    expect(dualLive.cssFilterAllowed).toBe(false);
+    expect(dualLive.shaderFilterAllowed).toBe(true);
+    expect(dualLive.effectiveIntensity).toBeCloseTo(0.85, 5);
+
+    // 4) Hold-to-Compare disables both CSS and shader filters cleanly
+    const cmp = resolveLiveFilterState({
+      isBakedPreview: false,
+      bypassColor: true,
+      preset: "ig_plum_rose_matte",
+      intensity01: 0.85,
+    });
+    expect(cmp.applyLiveFilter).toBe(false);
+    expect(cmp.effectiveIntensity).toBe(0);
   });
 });

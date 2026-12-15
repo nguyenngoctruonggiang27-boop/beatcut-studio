@@ -607,6 +607,12 @@ html, body {
   max-width: 100%;
   max-height: 100%;
   object-fit: contain;
+  filter: none !important;
+}
+
+#preview-video[data-baked-preview="1"],
+#dual-preview-canvas[data-baked-preview="1"] {
+  filter: none !important;
 }
 
 .frame-preview-close {

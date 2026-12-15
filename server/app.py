@@ -1312,6 +1312,11 @@ async def api_export_preview(req: ExportPreviewReq, request: Request) -> dict[st
     spec = sess.timeline_spec if sid != "default" else (sess.timeline_spec or state.timeline_spec)
     if spec is None or not spec.segments:
         raise HTTPException(status_code=400, detail="Timeline trống, hãy phân tích và ghép nhịp trước.")
+    if sess.preview_path and Path(spec.video.path).resolve() == Path(sess.preview_path).resolve():
+        raise HTTPException(
+            status_code=400,
+            detail="Không được dùng lại Preview MP4 đã áp bộ lọc làm nguồn xuất mới.",
+        )
     if req.game_audio_offset_ms is not None:
         spec.game_audio_offset_ms = req.game_audio_offset_ms
     if req.game_volume is not None:

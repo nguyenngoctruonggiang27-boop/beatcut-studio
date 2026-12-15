@@ -41,6 +41,7 @@
     deferredPrompt: null,
     framePreviewUrl: null,
     bypassColor: false,
+    isBakedPreview: false,
     // Tab 2 state
     splitGpu: null,
     topFile: null,
@@ -333,12 +334,54 @@
     return data;
   }
 
+  function getLiveFilterDecision(forDualCanvas = false) {
+    const preset = forDualCanvas
+      ? toGpuPreset($("dual-color-filter")?.value || "none")
+      : ($("color-filter")?.value || "none");
+    const rawInt = forDualCanvas
+      ? Number($("dual-color-intensity")?.value || 0) / 100
+      : Number($("color-intensity")?.value || 0) / 100;
+    const isBaked = appState.activeTab === "preview";
+    const isDualLive = appState.activeMode === "dual" && appState.activeTab === "source";
+    const resolver = window.BeatCutDualHW?.resolveLiveFilterState;
+    if (typeof resolver === "function") {
+      return resolver({
+        isBakedPreview: isBaked,
+        bypassColor: Boolean(appState.bypassColor),
+        preset,
+        intensity01: rawInt,
+        isDualCanvasLive: forDualCanvas || isDualLive,
+      });
+    }
+    const clamped = Number.isFinite(rawInt) ? Math.max(0, Math.min(1, rawInt)) : 0;
+    const active = Boolean(!isBaked && !appState.bypassColor && preset !== "none" && clamped > 0.01);
+    return {
+      applyLiveFilter: active,
+      isBakedPreview: isBaked,
+      effectiveIntensity: active ? clamped : 0,
+      cssFilterAllowed: active && !(forDualCanvas || isDualLive),
+      shaderFilterAllowed: active,
+    };
+  }
+
   function applyLiveColorPreview() {
     const video = $("preview-video");
+    const dualCanvas = $("dual-preview-canvas");
     const overlay = $("color-preview-overlay");
     if (!video || !overlay) return;
 
-    if (appState.bypassColor) {
+    const decision = getLiveFilterDecision(false);
+    appState.isBakedPreview = decision.isBakedPreview;
+    video.dataset.bakedPreview = decision.isBakedPreview ? "1" : "0";
+    if (dualCanvas) {
+      dualCanvas.style.filter = "none";
+      dualCanvas.dataset.bakedPreview = decision.isBakedPreview ? "1" : "0";
+      if (decision.isBakedPreview) dualCanvas.dataset.shaderFilterIntensity = "0";
+    }
+
+    // Single-Pass Invariant: bypass 100% CSS filter & overlay on baked Preview MP4,
+    // Tab 2 WebGL2 canvas, Hold-to-Compare bypass, or "none"/<=1% intensity.
+    if (!decision.cssFilterAllowed) {
       video.style.filter = "none";
       overlay.style.opacity = "0";
       overlay.style.background = "none";
@@ -346,14 +389,7 @@
     }
 
     const preset = $("color-filter").value;
-    const a = Math.max(0, Math.min(1, Number($("color-intensity").value) / 100));
-
-    if (preset === "none" || a <= 0.01) {
-      video.style.filter = "none";
-      overlay.style.opacity = "0";
-      overlay.style.background = "none";
-      return;
-    }
+    const a = decision.effectiveIntensity;
 
     if (preset === "ig_plum_rose_matte") {
       const bright = 1 - 0.04 * a;
@@ -363,10 +399,17 @@
       overlay.style.background = `radial-gradient(circle, rgba(212, 130, 168, ${(0.18 * a).toFixed(3)}) 32%, rgba(34, 18, 31, ${(0.45 * a).toFixed(3)}) 100%)`;
       overlay.style.opacity = "1";
     } else if (preset === "film_vintage_sharp") {
-      const contrast = 1 + 0.16 * a;
-      const sat = 1 + 0.06 * a;
+      const contrast = 1 + 0.06 * a;
+      const sat = 1 - 0.10 * a;
       video.style.filter = `contrast(${contrast.toFixed(3)}) saturate(${sat.toFixed(3)}) sepia(${(0.10 * a).toFixed(3)})`;
       overlay.style.background = `radial-gradient(circle, rgba(255, 195, 135, ${(0.08 * a).toFixed(3)}) 40%, rgba(16, 10, 8, ${(0.35 * a).toFixed(3)}) 100%)`;
+      overlay.style.opacity = "1";
+    } else if (preset === "film_cool") {
+      const bright = 1 - 0.01 * a;
+      const contrast = 1 + 0.04 * a;
+      const sat = 1 - 0.12 * a;
+      video.style.filter = `brightness(${bright.toFixed(3)}) contrast(${contrast.toFixed(3)}) saturate(${sat.toFixed(3)}) hue-rotate(${(8 * a).toFixed(1)}deg)`;
+      overlay.style.background = `radial-gradient(circle, rgba(135, 185, 255, ${(0.08 * a).toFixed(3)}) 38%, rgba(10, 18, 30, ${(0.34 * a).toFixed(3)}) 100%)`;
       overlay.style.opacity = "1";
     } else if (preset === "ig_dark_pink") {
       const bright = 1 - 0.09 * a;
@@ -925,13 +968,21 @@
     }
     const effTopXf = appState.topBitmap ? appState.topTransform : appState.bottomTransform;
     const effBotXf = appState.bottomBitmap ? appState.bottomTransform : appState.topTransform;
+    const gpuPreset = toGpuPreset($("dual-color-filter").value);
+    const filterDec = getLiveFilterDecision(true);
+    const dualCanvas = $("dual-preview-canvas");
+    if (dualCanvas) {
+      dualCanvas.style.filter = "none";
+      dualCanvas.dataset.bakedPreview = filterDec.isBakedPreview ? "1" : "0";
+      dualCanvas.dataset.shaderFilterIntensity = String(filterDec.effectiveIntensity);
+    }
     appState.splitGpu.renderFrame({
       topTransform: effTopXf,
       bottomTransform: effBotXf,
       frameState: fs,
-      preset: toGpuPreset($("dual-color-filter").value),
-      intensity: Number($("dual-color-intensity").value) / 100,
-      bypassColor: appState.bypassColor,
+      preset: gpuPreset,
+      intensity: filterDec.effectiveIntensity,
+      bypassColor: !filterDec.shaderFilterAllowed,
     });
     if (appState.activeMode === "dual" && appState.activeTab !== "preview") {
       $("timecode-display").textContent = formatTC(t);
@@ -1227,6 +1278,12 @@
   function switchStageTab(tab, opts = {}) {
     const { forceReload = false, autoPlay = false } = opts;
     appState.activeTab = tab;
+    appState.isBakedPreview = tab === "preview";
+    if (appState.isBakedPreview) {
+      appState.bypassColor = false;
+      $("compare-badge")?.classList.add("hidden");
+      $("frame-preview-box")?.classList.add("hidden");
+    }
     $("tab-source").classList.toggle("active", tab === "source");
     $("tab-preview").classList.toggle("active", tab === "preview");
     const video = $("preview-video");
@@ -1236,7 +1293,11 @@
     dualCanvas.classList.toggle("hidden", !showDualLive);
     video.classList.toggle("hidden", showDualLive);
     $("dual-play-bar").classList.toggle("hidden", !showDualLive);
-    $("compare-hold-zone").classList.toggle("hidden", showDualLive || !appState.videoUrl);
+    $("btn-hold-compare").classList.toggle("hidden", appState.activeMode !== "highlight" || appState.isBakedPreview);
+    $("compare-hold-zone").classList.toggle(
+      "hidden",
+      showDualLive || appState.isBakedPreview || !appState.videoUrl
+    );
 
     if (!showDualLive) {
       const targetUrl = tab === "preview" ? appState.previewUrl : appState.videoUrl;
@@ -1859,8 +1920,9 @@
       savePcSettings();
     });
 
-    // Hold-to-Compare in Tab 1 (button + upper video viewport hold)
+    // Hold-to-Compare in Tab 1 (button + upper video viewport hold — disabled on baked Preview MP4)
     const setCompare = (active) => {
+      if (appState.isBakedPreview && active) return;
       appState.bypassColor = active;
       $("compare-badge").classList.toggle("hidden", !active);
       if (appState.activeMode === "highlight") applyLiveColorPreview();
@@ -1876,7 +1938,7 @@
     let holdDownAt = 0;
     const holdZone = $("compare-hold-zone");
     holdZone.addEventListener("pointerdown", () => {
-      if (appState.activeMode !== "highlight" || !appState.videoUrl) return;
+      if (appState.activeMode !== "highlight" || appState.isBakedPreview || !appState.videoUrl) return;
       holdDownAt = performance.now();
       setCompare(true);
     });
@@ -2462,7 +2524,9 @@
           const blob = await res.blob();
           if (appState.framePreviewUrl) URL.revokeObjectURL(appState.framePreviewUrl);
           appState.framePreviewUrl = URL.createObjectURL(blob);
-          $("frame-preview-img").src = appState.framePreviewUrl;
+          const fpImg = $("frame-preview-img");
+          fpImg.style.filter = "none";
+          fpImg.src = appState.framePreviewUrl;
           $("frame-preview-box").classList.remove("hidden");
         } catch (err) {
           showToast(err.message, true);

@@ -19,6 +19,7 @@ import {
   requestDeepSeekCaptions,
   testDeepSeekConnection,
 } from "./engine/deepseekDirector";
+import { resolveLiveFilterState } from "./engine/colorPipelineGuard";
 import {
   analyzeBeatsAndDrop,
   analyzeFullTrackForDualPhoto,
@@ -389,6 +390,7 @@ export {
   nudgeSegmentEdge,
   pickMusicKeyframes,
   requestDeepSeekCaptions,
+  resolveLiveFilterState,
   resolveSmartDualDuration,
   saveFavoriteTrack,
   sliceDualWindow,
