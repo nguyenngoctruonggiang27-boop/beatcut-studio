@@ -282,22 +282,30 @@
               <div id="dual-vault-list" class="vault-list"></div>
             </div>
 
-            <div class="dual-photo-grid">
-              <div>
-                <label class="field-label" for="dual-duration">Thời lượng</label>
-                <select id="dual-duration" class="input-select">
-                  <option value="15" selected>15 giây</option>
-                  <option value="20">20 giây</option>
-                  <option value="full">Hết nhạc (&le;30s)</option>
-                </select>
-              </div>
-              <div>
-                <label class="field-label" for="dual-quality">Độ nét xuất</label>
-                <select id="dual-quality" class="input-select">
-                  <option value="1080p60" selected>1080p 60fps</option>
-                  <option value="720p30">720p 30fps (Nhanh)</option>
-                </select>
-              </div>
+            <div class="vault-head" style="margin-top:4px">
+              <label class="field-label" style="margin:0">Thời lượng xuất</label>
+              <span id="dual-duration-badge" class="dz-meta">20.0s</span>
+            </div>
+            <div id="dual-duration-bar" class="duration-bar">
+              <button type="button" class="btn btn-ghost btn-xs hidden" id="btn-dur-full" data-dur="full">Hết bài</button>
+              <button type="button" class="btn btn-ghost btn-xs" data-dur="15">15s</button>
+              <button type="button" class="btn btn-ghost btn-xs active" data-dur="20">20s (Mặc định)</button>
+              <button type="button" class="btn btn-ghost btn-xs" data-dur="25">25s</button>
+              <button type="button" class="btn btn-ghost btn-xs" data-dur="30">30s</button>
+              <button type="button" class="btn btn-ghost btn-xs" data-dur="custom">Tùy chỉnh</button>
+            </div>
+            <div id="dual-custom-duration-wrap" class="weight-row hidden">
+              <span>Tùy chỉnh</span>
+              <input type="range" id="dual-custom-duration" min="3" max="60" step="0.5" value="20" style="flex:1" />
+              <span id="dual-custom-duration-val">20.0s</span>
+            </div>
+
+            <div>
+              <label class="field-label" for="dual-quality">Độ nét xuất</label>
+              <select id="dual-quality" class="input-select">
+                <option value="1080p60" selected>1080p 60fps</option>
+                <option value="720p30">720p 30fps (Nhanh)</option>
+              </select>
             </div>
 
             <label class="field-label" for="dual-export-engine">Bộ mã hóa PC</label>

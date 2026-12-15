@@ -33,7 +33,7 @@ export interface PhotoTransform {
   zoom: number; // 1.0 .. 2.2
 }
 
-export type DualPhotoDurationMode = "15" | "20" | "full";
+export type DualPhotoDurationMode = "auto" | "full" | "15" | "20" | "25" | "30" | "custom";
 
 export type DualPhotoQuality = "1080p60" | "720p30";
 
@@ -118,6 +118,7 @@ export interface UserSettings {
   dualColorFilter: ColorFilterId;
   dualColorIntensity: number;
   dualDurationMode: DualPhotoDurationMode;
+  dualCustomDurationSec: number;
   dualQuality: DualPhotoQuality;
   dualPulseStrength: PulseStrength;
   dualMusicStartMode: DualMusicStartMode;

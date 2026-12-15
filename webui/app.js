@@ -50,7 +50,9 @@
     extraBitmaps: [],
     topTransform: { panX: 0, panY: 0, zoom: 1.0 },
     bottomTransform: { panX: 0, panY: 0, zoom: 1.0 },
-    dualDurationSec: 15.0,
+    dualDurationSec: 20.0,
+    dualDurationMode: "20",
+    dualCustomDurationSec: 20.0,
     dualBeatTimes: [],
     dualPhoto1KeyTimes: [],
     dualPhoto2BeatTimes: [],
@@ -136,7 +138,8 @@
         musicStartMode: $("music-start-mode").value,
         gameVolume: $("vol-game").value,
         musicVolume: $("vol-music").value,
-        dualDuration: $("dual-duration").value,
+        dualDurationMode: appState.dualDurationMode,
+        dualCustomDurationSec: appState.dualCustomDurationSec,
         dualQuality: $("dual-quality").value,
         dualEngine: $("dual-export-engine").value,
         dualColorFilter: $("dual-color-filter").value,
@@ -187,7 +190,17 @@
       setIfOpt("vol-game", s.gameVolume);
       setIfOpt("vol-music", s.musicVolume);
       setIfOpt("dual-vol-music", s.musicVolume);
-      setIfOpt("dual-duration", s.dualDuration);
+      if (["auto", "full", "15", "20", "25", "30", "custom"].includes(s.dualDurationMode)) {
+        appState.dualDurationMode = s.dualDurationMode === "auto" ? "20" : s.dualDurationMode;
+      } else if (["15", "20", "full"].includes(s.dualDuration)) {
+        appState.dualDurationMode = s.dualDuration;
+      }
+      if (s.dualCustomDurationSec != null) {
+        const cv = Number(s.dualCustomDurationSec);
+        if (Number.isFinite(cv) && cv >= 3 && cv <= 60) appState.dualCustomDurationSec = cv;
+      }
+      appState.dualDurationSec = resolvePcSelectedDualDurationSec();
+      syncPcDurationBarUI();
       setIfOpt("dual-quality", s.dualQuality);
       setIfOpt("dual-export-engine", s.dualEngine);
       setIfOpt("dual-color-filter", s.dualColorFilter);
@@ -587,12 +600,81 @@
     renderDualPreviewFrame(appState.dualCurrentTimeSec);
   }
 
+  function resolvePcSelectedDualDurationSec() {
+    const hw = window.BeatCutDualHW;
+    const hasMusic = Boolean(appState.musicAudioBuffer);
+    const audioDur = appState.musicAudioBuffer ? appState.musicAudioBuffer.duration : 0;
+    const mode = appState.dualDurationMode;
+
+    if (mode === "auto" || mode === "full") {
+      if (!hasMusic) return 20.0;
+      if (mode === "full") {
+        return Number(Math.max(1.0, Math.min(60.0, audioDur)).toFixed(1));
+      }
+      return hw?.resolveSmartDualDuration ? hw.resolveSmartDualDuration(audioDur).clipDurationSec : (audioDur < 30 ? Number(audioDur.toFixed(1)) : 20.0);
+    }
+    if (mode === "custom") {
+      const maxAllowed = hasMusic ? Math.min(60.0, Math.max(1.0, audioDur)) : 60.0;
+      return Number(Math.max(1.0, Math.min(maxAllowed, appState.dualCustomDurationSec)).toFixed(1));
+    }
+    const fixed = Number(mode);
+    const base = Number.isFinite(fixed) && fixed > 0 ? fixed : 20.0;
+    if (hasMusic && audioDur > 0 && audioDur < base) {
+      return Number(Math.max(1.0, audioDur).toFixed(1));
+    }
+    return base;
+  }
+
+  function syncPcDurationBarUI() {
+    const hasMusic = Boolean(appState.musicAudioBuffer);
+    const audioDur = appState.musicAudioBuffer ? appState.musicAudioBuffer.duration : 0;
+    const isShort = hasMusic && audioDur > 0 && audioDur < 30.0;
+
+    const fullBtn = $("btn-dur-full");
+    if (fullBtn) {
+      if (isShort) {
+        fullBtn.classList.remove("hidden");
+        fullBtn.textContent = `Hết bài (${audioDur.toFixed(1)}s)`;
+      } else {
+        fullBtn.classList.add("hidden");
+      }
+    }
+
+    document.querySelectorAll("#dual-duration-bar button[data-dur]").forEach((btn) => {
+      const val = btn.dataset.dur;
+      if (val === "15" || val === "20" || val === "25" || val === "30") {
+        const presetSec = Number(val);
+        const hidePreset = isShort && presetSec > audioDur + 0.05;
+        btn.classList.toggle("hidden", hidePreset);
+      }
+      const isActive =
+        val === appState.dualDurationMode ||
+        (appState.dualDurationMode === "auto" && ((isShort && val === "full") || (!isShort && val === "20")));
+      btn.classList.toggle("active", isActive);
+    });
+
+    const customWrap = $("dual-custom-duration-wrap");
+    const customInput = $("dual-custom-duration");
+    const customVal = $("dual-custom-duration-val");
+    const badge = $("dual-duration-badge");
+    const isCustom = appState.dualDurationMode === "custom";
+    if (customWrap) customWrap.classList.toggle("hidden", !isCustom);
+    if (customInput) {
+      const maxCustom = hasMusic ? Math.min(60, Math.max(3, Number(audioDur.toFixed(1)))) : 60;
+      customInput.max = String(maxCustom);
+      const clamped = Math.max(3, Math.min(maxCustom, appState.dualCustomDurationSec));
+      customInput.value = String(clamped);
+      if (customVal) customVal.textContent = `${clamped.toFixed(1)}s`;
+    }
+    if (badge) badge.textContent = `${appState.dualDurationSec.toFixed(1)}s`;
+  }
+
   function recomputeDualBeats() {
     const hw = window.BeatCutDualHW;
-    const mode = $("dual-duration").value;
-    const audioDur = appState.musicAudioBuffer ? appState.musicAudioBuffer.duration : 15;
-    const dur = mode === "15" ? 15 : mode === "20" ? 20 : Math.min(30, Math.max(1.0, Number(audioDur.toFixed(2))));
+    const audioDur = appState.musicAudioBuffer ? appState.musicAudioBuffer.duration : 20;
+    const dur = resolvePcSelectedDualDurationSec();
     appState.dualDurationSec = dur;
+    syncPcDurationBarUI();
 
     const seek = $("dual-seek-bar");
     seek.max = String(dur);
@@ -611,7 +693,11 @@
       const startMode = $("dual-music-mode").value;
       if (startMode === "auto_drop") {
         const c0 = analysis.dropCandidates[0];
-        applyDualWindowFromOffset(c0.musicStartOffset, c0.globalDropTime);
+        const useOffset =
+          appState.musicAudioBuffer.duration < 30.0 && appState.dualDurationMode === "full"
+            ? 0
+            : c0.musicStartOffset;
+        applyDualWindowFromOffset(useOffset, c0.globalDropTime);
       } else {
         applyDualWindowFromOffset(0);
       }
@@ -972,11 +1058,23 @@
       appState.musicFilename = file.name;
       appState.musicMimeType = file.type || "audio/mpeg";
       appState.musicAudioBuffer = await hw.decodeAudioFromFile(file);
+      const dur = appState.musicAudioBuffer ? appState.musicAudioBuffer.duration : 20.0;
+      const smart = hw.resolveSmartDualDuration
+        ? hw.resolveSmartDualDuration(dur)
+        : dur < 30.0
+          ? { mode: "full", clipDurationSec: Number(dur.toFixed(1)), forceStartZero: true }
+          : { mode: "20", clipDurationSec: 20.0, forceStartZero: false };
+      appState.dualDurationMode = smart.mode;
+      appState.dualCustomDurationSec = smart.clipDurationSec;
       $("btn-save-vault").classList.remove("hidden");
       $("btn-dual-save-vault").classList.remove("hidden");
       $("dual-audio-dropzone").classList.add("loaded");
       $("dual-audio-label").textContent = file.name;
-      $("dual-audio-meta").textContent = `Đã giải mã (${appState.musicAudioBuffer ? appState.musicAudioBuffer.duration.toFixed(1) : "--"}s)`;
+      $("dual-audio-meta").textContent =
+        dur < 30.0
+          ? `Hết bài ${dur.toFixed(1)}s (<30s) · Tự chạy từ 0:00`
+          : `Dài ${dur.toFixed(1)}s · Mặc định 20s + dạo trước Drop`;
+      savePcSettings();
       recomputeDualBeats();
     } catch (err) {
       showToast(`Lưu ý Tab 2 giải mã nhạc: ${err.message}`, true);
@@ -2103,7 +2201,31 @@
     dualCanvas.addEventListener("pointerup", endDrag);
     dualCanvas.addEventListener("pointercancel", endDrag);
 
-    $("dual-duration").addEventListener("change", () => { savePcSettings(); recomputeDualBeats(); });
+    document.querySelectorAll("#dual-duration-bar button[data-dur]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        stopDualPreview();
+        const mode = btn.dataset.dur || "20";
+        appState.dualDurationMode = mode;
+        if (
+          mode === "custom" &&
+          appState.musicAudioBuffer &&
+          appState.dualCustomDurationSec > appState.musicAudioBuffer.duration
+        ) {
+          appState.dualCustomDurationSec = Number(Math.max(3, appState.musicAudioBuffer.duration).toFixed(1));
+        }
+        savePcSettings();
+        recomputeDualBeats();
+      });
+    });
+    if ($("dual-custom-duration")) {
+      $("dual-custom-duration").addEventListener("input", () => {
+        stopDualPreview();
+        appState.dualDurationMode = "custom";
+        appState.dualCustomDurationSec = Number($("dual-custom-duration").value) || 20;
+        savePcSettings();
+        recomputeDualBeats();
+      });
+    }
     $("dual-quality").addEventListener("change", savePcSettings);
     $("dual-pulse-strength").addEventListener("change", () => { savePcSettings(); renderDualPreviewFrame(); });
     document.querySelectorAll("#dual-density-group button[data-density]").forEach((btn) => {

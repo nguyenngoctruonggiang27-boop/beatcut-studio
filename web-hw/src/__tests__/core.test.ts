@@ -26,6 +26,7 @@ import {
   formatMinSec,
   nudgeSegmentEdge,
   pickMusicKeyframes,
+  resolveSmartDualDuration,
   sliceDualWindow,
   splitKeepAndBad,
   toggleSegmentKeep,
@@ -1185,5 +1186,60 @@ describe("BeatCut Hardware Edition Core Engine", () => {
         },
       })
     ).rejects.toThrow(/hvc1\.1\.6\.L93\.B0.*HEVC unsupported.*SRC_NOT_SUPPORTED.*WASM load blocked/);
+  });
+
+  it("applies smart duration rule: 21.5s track uses 100% from 0:00, 180s track defaults to 20s with build-up + drop offset", () => {
+    // Direct decision checks
+    expect(resolveSmartDualDuration(21.5)).toEqual({
+      mode: "full",
+      clipDurationSec: 21.5,
+      forceStartZero: true,
+    });
+    expect(resolveSmartDualDuration(180)).toEqual({
+      mode: "20",
+      clipDurationSec: 20,
+      forceStartZero: false,
+    });
+
+    const sr = 8000;
+    const addKick = (buf: Float32Array, sec: number, amp: number) => {
+      const i0 = Math.floor(sec * sr);
+      const len = Math.floor(0.14 * sr);
+      for (let i = 0; i < len && i0 + i < buf.length; i++) {
+        buf[i0 + i] += amp * Math.sin(2 * Math.PI * 62 * (i / sr)) * Math.exp(-i / 350);
+      }
+    };
+
+    // 1) 21.5s audio (<30s): clipDuration === 21.5 & musicStartOffset === 0
+    const pcm21 = new Float32Array(Math.round(21.5 * sr));
+    for (let t = 0.5; t < 21.0; t += 0.5) {
+      addKick(pcm21, t, t >= 5.5 ? 0.9 : 0.22);
+    }
+    const resShort = analyzeFullTrackForDualPhoto(pcm21, sr);
+    expect(resShort.clipDurationSec).toBe(21.5);
+    expect(resShort.musicStartOffset).toBe(0);
+
+    // 2) 180s audio (>=30s) with strongest build-up -> drop at 60.0s: clipDuration === 20 & musicStartOffset > 0
+    const pcm180 = new Float32Array(180 * sr);
+    for (let t = 54.0; t < 60.0; t += 0.5) {
+      addKick(pcm180, t, 0.24);
+    }
+    for (let t = 60.0; t < 85.0; t += 0.5) {
+      addKick(pcm180, t, 0.95);
+    }
+    const resLong = analyzeFullTrackForDualPhoto(pcm180, sr);
+    expect(resLong.clipDurationSec).toBe(20);
+    expect(resLong.musicStartOffset).toBeGreaterThan(0);
+    expect(resLong.musicStartOffset + resLong.clipDurationSec).toBeLessThanOrEqual(180);
+    expect(resLong.dropTime).toBeGreaterThanOrEqual(4.5);
+    expect(resLong.dropTime).toBeLessThanOrEqual(6.8);
+
+    // Quick-select overrides recalculate beatTimes & kickTimes cleanly
+    for (const overrideDur of [15, 25, 30, 12.5]) {
+      const ov = analyzeFullTrackForDualPhoto(pcm180, sr, overrideDur);
+      expect(ov.clipDurationSec).toBe(overrideDur);
+      expect(ov.beatTimes.length).toBeGreaterThan(0);
+      expect(ov.kickTimes.every((k) => k <= overrideDur)).toBe(true);
+    }
   });
 });

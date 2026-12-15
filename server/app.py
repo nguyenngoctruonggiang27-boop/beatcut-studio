@@ -1714,7 +1714,7 @@ async def api_dual_photo_export(
     audio_id: str | None = Form(None),
     top_transform: str = Form('{"panX":0,"panY":0,"zoom":1}'),
     bottom_transform: str = Form('{"panX":0,"panY":0,"zoom":1}'),
-    duration_sec: float = Form(15.0),
+    duration_sec: float = Form(20.0),
     beat_times: str = Form("[]"),
     photo1_key_times: str = Form("[]"),
     photo2_beat_times: str = Form("[]"),

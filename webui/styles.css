@@ -731,6 +731,27 @@ html, body {
   gap: 4px;
 }
 
+.duration-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-bottom: 6px;
+}
+
+.duration-bar .btn {
+  flex: 1 1 auto;
+  min-height: 36px;
+  padding: 5px 8px;
+  font-size: 11.5px;
+  white-space: nowrap;
+}
+
+.duration-bar .btn.active {
+  background: var(--accent-pink, #ff3b5c);
+  border-color: var(--accent-pink, #ff3b5c);
+  color: #fff;
+}
+
 .audio-diag {
   margin-top: 8px;
   font-family: Consolas, monospace;

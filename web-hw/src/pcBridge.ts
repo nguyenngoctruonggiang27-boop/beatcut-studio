@@ -30,6 +30,7 @@ import {
   formatMinSec,
   nudgeSegmentEdge,
   pickMusicKeyframes,
+  resolveSmartDualDuration,
   sliceDualWindow,
   splitKeepAndBad,
   toggleSegmentKeep,
@@ -164,7 +165,7 @@ async function exportDualPhotoWebCodecs(opts: PcDualExportRequest): Promise<Expo
   const targetFps = is1080 ? 60 : 30;
   const bitrate = is1080 ? 9_500_000 : 4_500_000;
   const frameStepUs = Math.round(1_000_000 / targetFps);
-  const durationSec = Math.min(30, Math.max(1.0, opts.durationSec));
+  const durationSec = Math.min(60, Math.max(1.0, opts.durationSec));
   const totalFrames = Math.max(targetFps, Math.round(durationSec * targetFps));
 
   const { config: vEncConfig, codecLabel } = await selectPcVideoEncoderConfig(outW, outH, targetFps, bitrate);
@@ -388,6 +389,7 @@ export {
   nudgeSegmentEdge,
   pickMusicKeyframes,
   requestDeepSeekCaptions,
+  resolveSmartDualDuration,
   saveFavoriteTrack,
   sliceDualWindow,
   splitKeepAndBad,

@@ -35,7 +35,8 @@ export const DEFAULT_USER_SETTINGS: UserSettings = {
   aspectMode: "original",
   dualColorFilter: "film_vintage_sharp",
   dualColorIntensity: 85,
-  dualDurationMode: "15",
+  dualDurationMode: "auto",
+  dualCustomDurationSec: 20,
   dualQuality: "1080p60",
   dualPulseStrength: "medium",
   dualMusicStartMode: "auto_drop",
@@ -68,7 +69,7 @@ const VALID_FILTERS = new Set<ColorFilterId>([
 const VALID_ASPECTS = new Set<AspectMode>(["original", "9_16_tiktok", "9_16_blur_bg"]);
 const VALID_QUALITIES = new Set<QualityPreset>(["720p_fast", "1080p_original"]);
 const VALID_IMPACTS = new Set<ImpactMode>(["none", "zoom_punch", "soft_flash"]);
-const VALID_DUAL_DURS = new Set<DualPhotoDurationMode>(["15", "20", "full"]);
+const VALID_DUAL_DURS = new Set<DualPhotoDurationMode>(["auto", "full", "15", "20", "25", "30", "custom"]);
 const VALID_DUAL_QUALS = new Set<DualPhotoQuality>(["1080p60", "720p30"]);
 const VALID_PULSE_STRENGTHS = new Set<PulseStrength>(["light", "medium", "strong"]);
 const VALID_MUSIC_START_MODES = new Set<DualMusicStartMode>(["auto_drop", "start_zero"]);
@@ -123,6 +124,7 @@ export function sanitizeUserSettings(raw: Partial<UserSettings> | null | undefin
     dualDurationMode: VALID_DUAL_DURS.has(raw.dualDurationMode as DualPhotoDurationMode)
       ? (raw.dualDurationMode as DualPhotoDurationMode)
       : d.dualDurationMode,
+    dualCustomDurationSec: Number(clampNum(raw.dualCustomDurationSec, 3, 60, d.dualCustomDurationSec).toFixed(1)),
     dualQuality: VALID_DUAL_QUALS.has(raw.dualQuality as DualPhotoQuality)
       ? (raw.dualQuality as DualPhotoQuality)
       : d.dualQuality,

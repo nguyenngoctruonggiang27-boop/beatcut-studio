@@ -901,20 +901,52 @@ export function sliceDualWindow(
   };
 }
 
+export interface SmartDurationDecision {
+  mode: "full" | "20";
+  clipDurationSec: number;
+  forceStartZero: boolean;
+}
+
+/**
+ * Smart default duration rule for Tab Edit Ảnh:
+ * - Audio < 30s: use 100% of track length (0.1s precision), start at 0:00.
+ * - Audio >= 30s: default 20.0s window with 5.0-6.5s build-up before Drop.
+ */
+export function resolveSmartDualDuration(audioDurationSec: number): SmartDurationDecision {
+  const dur = Number.isFinite(audioDurationSec) && audioDurationSec > 0 ? audioDurationSec : 20.0;
+  if (dur < 30.0) {
+    return {
+      mode: "full",
+      clipDurationSec: Number(Math.max(1.0, dur).toFixed(1)),
+      forceStartZero: true,
+    };
+  }
+  return {
+    mode: "20",
+    clipDurationSec: 20.0,
+    forceStartZero: false,
+  };
+}
+
 /**
  * Scan the ENTIRE AudioBuffer to find up to 3 top structural "Build-Up -> Drop" candidates:
  * 1) Strongest bass/RMS contrast vs preceding 1.5s-4.5s build-up (and optional 0.1-0.6s pre-drop breath)
  * 2) Sustained post-drop energy >= 4s-6s (rejects lone intro hits)
- * 3) Auto-computes lead-in musicStartOffset (4.0s-6.5s before Drop, beat-snapped) or 0s for short tracks
+ * 3) Auto-computes lead-in musicStartOffset (5.0s-6.5s before Drop for >=18s clips, beat-snapped) or 0s for <30s full tracks
  */
 export function analyzeFullTrackForDualPhoto(
   mono: Float32Array,
   sampleRate: number,
-  clipDurationSec = 15
+  clipDurationSec?: number
 ): FullTrackDualAnalysis {
   const sr = Math.max(8000, sampleRate);
   const trackDurationSec = Number(Math.max(0.5, mono.length / sr).toFixed(3));
-  const clipDur = Math.min(30, Math.max(1.0, clipDurationSec > 0 ? Math.min(trackDurationSec, clipDurationSec) : 15));
+  const smart = resolveSmartDualDuration(trackDurationSec);
+  const requestedDur =
+    typeof clipDurationSec === "number" && clipDurationSec > 0 ? clipDurationSec : smart.clipDurationSec;
+  const clipDur = Number(
+    Math.min(60.0, Math.max(1.0, Math.min(trackDurationSec, requestedDur))).toFixed(1)
+  );
 
   if (mono.length < 512) {
     const fallbackDrop = Number((clipDur * 0.42).toFixed(3));
@@ -1075,7 +1107,10 @@ export function analyzeFullTrackForDualPhoto(
   };
 
   const minDropSec = Math.min(2.0, Math.max(0.8, trackDurationSec * 0.25));
-  const maxDropSec = Math.max(minDropSec + 0.2, trackDurationSec - Math.min(clipDur * 0.35, 4.0));
+  const maxDropSec = Math.max(
+    minDropSec + 0.2,
+    trackDurationSec - Math.min(clipDur * 0.35, Math.max(4.0, clipDur - 6.5))
+  );
   const minIdx = Math.max(2, Math.floor(minDropSec / frameDt));
   const maxIdx = Math.min(nFrames - 3, Math.ceil(maxDropSec / frameDt));
 
@@ -1210,14 +1245,19 @@ export function analyzeFullTrackForDualPhoto(
 
   const dropCandidates: DualDropCandidate[] = chosenGlobals.map((c, idx) => {
     const gDrop = c.globalDropTime;
+    const isShortFull = trackDurationSec < 30.0 && clipDur >= trackDurationSec - 0.15;
     const keepFromZero =
-      trackDurationSec <= clipDur + 3.0 || (gDrop >= 2.5 && gDrop <= 7.5 && trackDurationSec <= 24.0);
+      isShortFull ||
+      trackDurationSec <= clipDur + 2.0 ||
+      (gDrop >= 2.5 && gDrop <= 7.5 && trackDurationSec <= 24.0);
 
     let offset = 0;
     if (!keepFromZero) {
-      const targetLead = clipDur <= 12 ? 4.5 : 5.0;
-      const minStart = Math.max(0, gDrop - 6.5);
-      const maxStart = Math.max(minStart, gDrop - 4.0);
+      const targetLead = clipDur <= 12 ? 4.5 : clipDur >= 18 ? 5.6 : 5.0;
+      const minLead = clipDur >= 18 ? 5.0 : 4.0;
+      const maxLead = 6.5;
+      const minStart = Math.max(0, gDrop - maxLead);
+      const maxStart = Math.max(minStart, gDrop - minLead);
       const idealStart = Math.max(minStart, Math.min(maxStart, gDrop - targetLead));
 
       let bestBeat: number | null = null;
@@ -1231,7 +1271,8 @@ export function analyzeFullTrackForDualPhoto(
           }
         }
       }
-      offset = Number((bestBeat ?? idealStart).toFixed(2));
+      const maxValidOffset = Math.max(0, trackDurationSec - clipDur);
+      offset = Number(Math.max(0, Math.min(maxValidOffset, bestBeat ?? idealStart)).toFixed(2));
     }
 
     const relDrop = Number(Math.max(0.5, Math.min(clipDur - 0.5, gDrop - offset)).toFixed(3));

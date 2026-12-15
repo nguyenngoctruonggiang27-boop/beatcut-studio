@@ -175,11 +175,11 @@ def detect_pure_kick_times(mono: np.ndarray, sample_rate: int, min_spacing_sec: 
     return kicks
 
 
-def analyze_beats_and_drop_audio(audio_path: str | Path, max_duration_sec: float = 15.0) -> tuple[list[float], float]:
+def analyze_beats_and_drop_audio(audio_path: str | Path, max_duration_sec: float = 20.0) -> tuple[list[float], float]:
     """40-150Hz bass-kick onset detector matching beatChoreographer.ts."""
     ffmpeg = find_ffmpeg()
     sr = 16000
-    dur_lim = min(30.0, max(1.0, float(max_duration_sec)))
+    dur_lim = min(60.0, max(1.0, float(max_duration_sec)))
     proc = subprocess.run(
         [ffmpeg, "-hide_banner", "-loglevel", "error", "-t", f"{dur_lim:.3f}", "-i", str(audio_path), "-vn", "-ac", "1", "-ar", str(sr), "-f", "f32le", "pipe:1"],
         capture_output=True,
@@ -1168,7 +1168,7 @@ def render_dual_photo_mp4(
     output_path: str | Path,
     top_transform: dict[str, float] | None = None,
     bottom_transform: dict[str, float] | None = None,
-    duration_sec: float = 15.0,
+    duration_sec: float = 20.0,
     beat_times: list[float] | None = None,
     photo1_key_times: list[float] | None = None,
     photo2_beat_times: list[float] | None = None,
@@ -1200,7 +1200,7 @@ def render_dual_photo_mp4(
     is_1080 = quality == "1080p60"
     w, h = (1080, 1920) if is_1080 else (720, 1280)
     fps = 60 if is_1080 else 30
-    dur = min(30.0, max(1.0, float(duration_sec)))
+    dur = min(60.0, max(1.0, float(duration_sec)))
     total_frames = max(fps, int(round(dur * fps)))
 
     if (beat_times is None or len(beat_times) == 0) and audio_path and Path(audio_path).is_file():

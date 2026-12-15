@@ -32,6 +32,7 @@ import {
   formatMinSec,
   nudgeSegmentEdge,
   pickMusicKeyframes,
+  resolveSmartDualDuration,
   sliceDualWindow,
   splitKeepAndBad,
   toggleSegmentKeep,
@@ -129,6 +130,8 @@ interface AppState {
   dualBpm: number;
   dualDropTime: number;
   dualDurationSec: number;
+  dualDurationMode: DualPhotoDurationMode;
+  dualCustomDurationSec: number;
   dualCurrentTimeSec: number;
   dualMusicStartOffset: number;
   dualBeatDensity: BeatDensity;
@@ -178,7 +181,9 @@ const state: AppState = {
   dualKickTimes: [],
   dualBpm: 124,
   dualDropTime: 6.0,
-  dualDurationSec: 15.0,
+  dualDurationSec: 20.0,
+  dualDurationMode: "20",
+  dualCustomDurationSec: 20.0,
   dualCurrentTimeSec: 0,
   dualMusicStartOffset: 0,
   dualBeatDensity: "1x",
@@ -829,16 +834,74 @@ function applyDualWindowFromOffset(offsetSec: number, preferredGlobalDrop?: numb
   renderDualPreviewFrame(state.dualCurrentTimeSec);
 }
 
+function resolveSelectedDualDurationSec(): number {
+  const hasMusic = Boolean(state.musicAudio);
+  const audioDur = state.musicAudio?.duration ?? 0;
+  const mode = state.dualDurationMode;
+
+  if (mode === "auto" || mode === "full") {
+    if (!hasMusic) return 20.0;
+    const smart = resolveSmartDualDuration(audioDur);
+    if (mode === "full") {
+      return Number(Math.max(1.0, Math.min(60.0, audioDur)).toFixed(1));
+    }
+    return smart.clipDurationSec;
+  }
+  if (mode === "custom") {
+    const maxAllowed = hasMusic ? Math.min(60.0, Math.max(1.0, audioDur)) : 60.0;
+    return Number(Math.max(1.0, Math.min(maxAllowed, state.dualCustomDurationSec)).toFixed(1));
+  }
+  const fixed = Number(mode);
+  const base = Number.isFinite(fixed) && fixed > 0 ? fixed : 20.0;
+  if (hasMusic && audioDur > 0 && audioDur < base) {
+    return Number(Math.max(1.0, audioDur).toFixed(1));
+  }
+  return base;
+}
+
+function syncDualDurationBarUI(): void {
+  const hasMusic = Boolean(state.musicAudio);
+  const audioDur = state.musicAudio?.duration ?? 0;
+  const isShort = hasMusic && audioDur > 0 && audioDur < 30.0;
+
+  const fullBtn = $<HTMLButtonElement>("btn-dur-full");
+  if (isShort) {
+    fullBtn.classList.remove("hidden");
+    fullBtn.textContent = `Hết bài (${audioDur.toFixed(1)}s)`;
+  } else {
+    fullBtn.classList.add("hidden");
+  }
+
+  document.querySelectorAll<HTMLButtonElement>("#dual-duration-bar button[data-dur]").forEach((btn) => {
+    const val = btn.dataset.dur as DualPhotoDurationMode;
+    if (val === "15" || val === "20" || val === "25" || val === "30") {
+      const presetSec = Number(val);
+      const hidePreset = isShort && presetSec > audioDur + 0.05;
+      btn.classList.toggle("hidden", hidePreset);
+    }
+    const isActive =
+      val === state.dualDurationMode ||
+      (state.dualDurationMode === "auto" && ((isShort && val === "full") || (!isShort && val === "20")));
+    btn.classList.toggle("active", isActive);
+  });
+
+  const customWrap = $("dual-custom-duration-wrap");
+  const isCustom = state.dualDurationMode === "custom";
+  customWrap.classList.toggle("hidden", !isCustom);
+  const customInput = $<HTMLInputElement>("dual-custom-duration");
+  const maxCustom = hasMusic ? Math.min(60, Math.max(3, Number(audioDur.toFixed(1)))) : 60;
+  customInput.max = String(maxCustom);
+  const clampedCustom = Math.max(3, Math.min(maxCustom, state.dualCustomDurationSec));
+  customInput.value = String(clampedCustom);
+  $("dual-custom-duration-val").textContent = `${clampedCustom.toFixed(1)}s`;
+  $("dual-duration-badge").textContent = `${state.dualDurationSec.toFixed(1)}s`;
+}
+
 function recomputeDualDurationAndBeats(): void {
-  const mode = $<HTMLSelectElement>("dual-duration").value as DualPhotoDurationMode;
-  const audioDur = state.musicAudio?.duration ?? 15;
-  const dur =
-    mode === "15"
-      ? 15
-      : mode === "20"
-        ? 20
-        : Math.min(30, Math.max(1.0, Number(audioDur.toFixed(2))));
+  const audioDur = state.musicAudio?.duration ?? 20;
+  const dur = resolveSelectedDualDurationSec();
   state.dualDurationSec = dur;
+  syncDualDurationBarUI();
 
   const seek = $<HTMLInputElement>("dual-seek-bar");
   seek.max = String(dur);
@@ -857,7 +920,9 @@ function recomputeDualDurationAndBeats(): void {
     const startMode = $<HTMLSelectElement>("dual-music-mode").value as DualMusicStartMode;
     if (startMode === "auto_drop") {
       const c0 = analysis.dropCandidates[0];
-      applyDualWindowFromOffset(c0.musicStartOffset, c0.globalDropTime);
+      const useOffset =
+        state.musicAudio.duration < 30.0 && state.dualDurationMode === "full" ? 0 : c0.musicStartOffset;
+      applyDualWindowFromOffset(useOffset, c0.globalDropTime);
     } else {
       applyDualWindowFromOffset(0);
     }
@@ -1040,16 +1105,23 @@ async function runAiMusicDirectorScan(silent = false): Promise<void> {
 
 function syncAudioLoadedUI(name: string): void {
   const dur = state.musicAudio?.duration ?? 0;
+  const smart = resolveSmartDualDuration(dur);
+  state.dualDurationMode = smart.mode;
+  state.dualCustomDurationSec = smart.clipDurationSec;
   $("audio-dropzone").classList.add("loaded");
   $("audio-label").textContent = name;
   $("audio-meta").textContent = `Đã bắt đoạn sung tại ${state.musicStartSec.toFixed(1)}s (${dur.toFixed(1)}s)`;
   $("dual-audio-dropzone").classList.add("loaded");
   $("dual-audio-label").textContent = name;
-  $("dual-audio-meta").textContent = `Sẵn sàng (${dur.toFixed(1)}s) · Đã đồng bộ sang Kho & Tab 2`;
+  $("dual-audio-meta").textContent =
+    dur < 30
+      ? `Hết bài ${dur.toFixed(1)}s (<30s) · Tự chạy từ 0:00`
+      : `Dài ${dur.toFixed(1)}s · Mặc định 20s + dạo trước Drop`;
   $("btn-save-vault").classList.toggle("hidden", !state.musicRawFile);
   $("btn-dual-save-vault").classList.toggle("hidden", !state.musicRawFile);
   $("music-box").classList.remove("hidden");
   drawMusicWaveform();
+  persistCurrentSettings();
   recomputeDualDurationAndBeats();
 }
 
@@ -1323,7 +1395,10 @@ function applyPersistedSettings(): void {
   $<HTMLSelectElement>("dual-color-filter").value = s.dualColorFilter;
   $<HTMLInputElement>("dual-color-intensity").value = String(s.dualColorIntensity);
   $("dual-color-intensity-val").textContent = `${s.dualColorIntensity}%`;
-  $<HTMLSelectElement>("dual-duration").value = s.dualDurationMode;
+  state.dualDurationMode = s.dualDurationMode === "auto" ? "20" : s.dualDurationMode;
+  state.dualCustomDurationSec = s.dualCustomDurationSec;
+  state.dualDurationSec = resolveSelectedDualDurationSec();
+  syncDualDurationBarUI();
   $<HTMLSelectElement>("dual-quality").value = s.dualQuality;
   $<HTMLSelectElement>("dual-pulse-strength").value = s.dualPulseStrength;
   $<HTMLSelectElement>("dual-music-mode").value = s.dualMusicStartMode;
@@ -1368,7 +1443,8 @@ function persistCurrentSettings(): void {
     aspectMode: $<HTMLSelectElement>("aspect-mode").value as AspectMode,
     dualColorFilter: $<HTMLSelectElement>("dual-color-filter").value as ColorFilterId,
     dualColorIntensity: Number($<HTMLInputElement>("dual-color-intensity").value),
-    dualDurationMode: $<HTMLSelectElement>("dual-duration").value as DualPhotoDurationMode,
+    dualDurationMode: state.dualDurationMode,
+    dualCustomDurationSec: state.dualCustomDurationSec,
     dualQuality: $<HTMLSelectElement>("dual-quality").value as DualPhotoQuality,
     dualPulseStrength: $<HTMLSelectElement>("dual-pulse-strength").value as PulseStrength,
     dualMusicStartMode: $<HTMLSelectElement>("dual-music-mode").value as DualMusicStartMode,
@@ -1699,7 +1775,22 @@ function wireEvents(): void {
     renderDualPreviewFrame();
   });
 
-  $("dual-duration").addEventListener("change", () => {
+  document.querySelectorAll<HTMLButtonElement>("#dual-duration-bar button[data-dur]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      stopDualPreview();
+      const mode = (btn.dataset.dur as DualPhotoDurationMode) || "20";
+      state.dualDurationMode = mode;
+      if (mode === "custom" && state.musicAudio && state.dualCustomDurationSec > state.musicAudio.duration) {
+        state.dualCustomDurationSec = Number(Math.max(3, state.musicAudio.duration).toFixed(1));
+      }
+      persistCurrentSettings();
+      recomputeDualDurationAndBeats();
+    });
+  });
+  $("dual-custom-duration").addEventListener("input", () => {
+    stopDualPreview();
+    state.dualDurationMode = "custom";
+    state.dualCustomDurationSec = Number($<HTMLInputElement>("dual-custom-duration").value) || 20;
     persistCurrentSettings();
     recomputeDualDurationAndBeats();
   });
