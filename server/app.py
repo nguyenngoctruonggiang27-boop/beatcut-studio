@@ -1593,37 +1593,64 @@ async def api_deepseek_chat(request: Request, body: dict[str, Any]) -> Any:
 @app.post("/api/lyrics/whisper")
 async def api_lyrics_whisper(
     request: Request,
-    audio_file: UploadFile = File(...),
+    audio_file: UploadFile | None = File(None),
+    audio_id: str | None = Form(None),
 ) -> dict[str, Any]:
     _require_local_request(request)
-    if importlib.util.find_spec("faster_whisper") is None:
+    has_faster = importlib.util.find_spec("faster_whisper") is not None
+    has_openai_whisper = importlib.util.find_spec("whisper") is not None
+    if not has_faster and not has_openai_whisper:
         raise HTTPException(
             status_code=501,
-            detail="Chưa cài faster-whisper. Chạy: .venv\\Scripts\\pip install faster-whisper",
+            detail="Chưa cài faster-whisper. Chạy: .venv\\Scripts\\pip install faster-whisper (hoặc dán lời / .lrc trực tiếp).",
         )
     sess = _get_session(request)
     tmp_dir = (sess.uploads_dir if sess.session_id != "default" else UPLOADS_DIR) / f"wsp_{uuid.uuid4().hex[:8]}"
-    ensure_dir(tmp_dir)
-    tmp_audio = tmp_dir / _safe_filename(audio_file.filename or "audio.mp3")
+    tmp_audio: Path | None = None
+    created_tmp = False
     try:
-        with open(tmp_audio, "wb") as f:
-            f.write(await audio_file.read())
+        if audio_file is not None:
+            ensure_dir(tmp_dir)
+            tmp_audio = tmp_dir / _safe_filename(audio_file.filename or "audio.mp3")
+            with open(tmp_audio, "wb") as f:
+                f.write(await audio_file.read())
+            created_tmp = True
+        else:
+            lookup_id = audio_id or sess.audio_id or (state.audio_id if sess.session_id == "default" else None)
+            reg_path = sess.media_registry.get(lookup_id or "") if lookup_id else None
+            if reg_path is None and sess.session_id == "default" and lookup_id:
+                reg_path = state.media_registry.get(lookup_id)
+            if reg_path is None or not reg_path.is_file():
+                raise HTTPException(status_code=400, detail="Chưa có file nhạc để tách lời Whisper.")
+            tmp_audio = reg_path
 
         def _transcribe() -> list[dict[str, Any]]:
-            from faster_whisper import WhisperModel  # type: ignore
+            assert tmp_audio is not None
+            if has_faster:
+                from faster_whisper import WhisperModel  # type: ignore
 
-            model = WhisperModel("base", device="cpu", compute_type="int8")
-            segs, _ = model.transcribe(str(tmp_audio), beam_size=3)
+                model = WhisperModel("base", device="cpu", compute_type="int8")
+                segs, _ = model.transcribe(str(tmp_audio), beam_size=3)
+                return [
+                    {"start": round(float(s.start), 3), "end": round(float(s.end), 3), "text": str(s.text).strip()}
+                    for s in segs
+                    if str(s.text).strip()
+                ]
+            import whisper  # type: ignore
+
+            model = whisper.load_model("base", device="cpu")
+            res = model.transcribe(str(tmp_audio), fp16=False)
             return [
-                {"start": round(float(s.start), 3), "end": round(float(s.end), 3), "text": str(s.text).strip()}
-                for s in segs
-                if str(s.text).strip()
+                {"start": round(float(s["start"]), 3), "end": round(float(s["end"]), 3), "text": str(s["text"]).strip()}
+                for s in res.get("segments", [])
+                if str(s.get("text", "")).strip()
             ]
 
         segments = await asyncio.to_thread(_transcribe)
         return {"segments": segments}
     finally:
-        safe_delete_temp(tmp_dir)
+        if created_tmp and tmp_dir.exists():
+            safe_delete_temp(tmp_dir)
 
 
 @app.get("/api/capcut/luts")

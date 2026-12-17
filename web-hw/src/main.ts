@@ -18,13 +18,18 @@ import {
 import { analyzeMusicWithGemini } from "./engine/aiMusicDirector";
 import { analyzeMusicTelemetry } from "./engine/musicTelemetry";
 import { chooseAutoEditRecipe, describeTelemetry } from "./engine/autoDirector";
+import { buildArchetypeRecipe } from "./engine/autoDirector";
 import { buildCaptionCues } from "./engine/captionEngine";
 import {
   directEditRecipe,
   requestDeepSeekCaptions,
   testDeepSeekConnection,
 } from "./engine/deepseekDirector";
-import { resolveLiveFilterState } from "./engine/colorPipelineGuard";
+import {
+  PREVIEW_PROXY_HEIGHT,
+  PREVIEW_PROXY_WIDTH,
+  resolveLiveFilterState,
+} from "./engine/colorPipelineGuard";
 import {
   analyzeFullTrackForDualPhoto,
   buildQuantizedKickGrid,
@@ -148,7 +153,7 @@ interface AppState {
 }
 
 const state: AppState = {
-  activeMode: "highlight",
+  activeMode: "dual",
   track: null,
   sourceUrl: null,
   exportedBlob: null,
@@ -213,10 +218,34 @@ function showToast(msg: string, isError = false): void {
 }
 
 function setProgress(pct: number, msg: string, speedX = 0): void {
-  $("progress-fill").style.width = `${Math.max(0, Math.min(100, pct))}%`;
+  const clamped = Math.max(0, Math.min(100, pct));
+  const fill = document.getElementById("progress-fill");
+  if (fill) fill.style.width = `${clamped}%`;
+  const dualFill = document.getElementById("dual-btn-prog-fill");
+  const hlFill = document.getElementById("hl-btn-prog-fill");
+  const dualLbl = document.getElementById("dual-btn-label");
+  const hlLbl = document.getElementById("hl-btn-label");
+  if (state.exportAbort && clamped > 0 && clamped < 100) {
+    if (dualFill) dualFill.style.width = `${clamped}%`;
+    if (hlFill) hlFill.style.width = `${clamped}%`;
+    if (dualLbl) dualLbl.textContent = `Đang xuất 1080p... ${Math.round(clamped)}%`;
+    if (hlLbl) hlLbl.textContent = `Đang xuất 1080p... ${Math.round(clamped)}%`;
+  } else {
+    if (dualFill) dualFill.style.width = "0%";
+    if (hlFill) hlFill.style.width = "0%";
+    if (dualLbl) dualLbl.textContent = "Xuất MP4 1080p";
+    if (hlLbl) hlLbl.textContent = "Xuất MP4 1080p";
+  }
   $("progress-msg").textContent = msg;
   $("progress-stat").textContent =
     speedX > 0.1 ? `${Math.round(pct)}% · ${speedX.toFixed(1)}x` : `${Math.round(pct)}%`;
+}
+
+function formatShortMMSS(sec: number): string {
+  const total = Math.max(0, Math.floor(sec));
+  const m = Math.floor(total / 60);
+  const s = total % 60;
+  return `${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
 }
 
 function formatTime(sec: number): string {
@@ -331,8 +360,8 @@ function initGpuProcessors(): void {
     state.gpu = new WebGL2ColorProcessor(canvas);
     state.gpu.resize(640, 360);
     state.splitGpu = new PhotoMotionRenderer(dualCanvas);
-    state.splitGpu.resize(540, 960);
-    state.captionRenderer = new CaptionRenderer(540, 960);
+    state.splitGpu.resize(PREVIEW_PROXY_WIDTH, PREVIEW_PROXY_HEIGHT);
+    state.captionRenderer = new CaptionRenderer(PREVIEW_PROXY_WIDTH, PREVIEW_PROXY_HEIGHT);
 
     if (typeof VideoEncoder === "undefined") {
       $("gpu-badge").textContent = "WebGL2 OK (Thiếu WebCodecs)";
@@ -461,7 +490,7 @@ function renderDualPreviewFrame(tSec?: number): void {
     bypassColor: !filterDec.shaderFilterAllowed,
   });
   if (state.activeMode === "dual" && !$("tab-exported").classList.contains("active")) {
-    $("timecode-text").textContent = formatTime(t);
+    $("timecode-text").textContent = `${formatShortMMSS(t)} / ${formatShortMMSS(state.dualDurationSec)}`;
     $<HTMLInputElement>("dual-seek-bar").value = String(t);
     drawDualKeyframeTimeline();
   }
@@ -710,11 +739,15 @@ function switchTab(tab: "live" | "exported"): void {
     dCanvas.classList.add("hidden");
     $("play-bar").classList.toggle("hidden", !isLive);
     $("dual-play-bar").classList.add("hidden");
+    $("hl-track-wrap")?.classList.toggle("hidden", !isLive);
+    $("dual-track-wrap")?.classList.add("hidden");
   } else {
     pCanvas.classList.add("hidden");
     dCanvas.classList.toggle("hidden", !isLive);
     $("play-bar").classList.add("hidden");
     $("dual-play-bar").classList.toggle("hidden", !isLive);
+    $("hl-track-wrap")?.classList.add("hidden");
+    $("dual-track-wrap")?.classList.toggle("hidden", !isLive);
   }
   updateSafeZoneVisibility();
 }
@@ -732,8 +765,6 @@ function switchMode(mode: AppMode): void {
   $("panel-highlight").classList.toggle("hidden", !isHighlight);
   $("panel-dual").classList.toggle("hidden", isHighlight);
   $("cutmap-card").classList.toggle("hidden", !isHighlight);
-  $("btn-export").classList.toggle("hidden", !isHighlight);
-  $("btn-dual-export").classList.toggle("hidden", isHighlight);
 
   switchTab("live");
   updateEmptyHint();
@@ -987,16 +1018,41 @@ function recomputeDualDurationAndBeats(): void {
   }
 }
 
-function applyRecipeToControls(recipe: EditRecipe, telemetryText?: string): void {
+function syncVibeTilesUI(activeVibeId: string, autoSuggestedId?: string | null): void {
+  document.querySelectorAll<HTMLButtonElement>("#vibe-grid button[data-vibe]").forEach((btn) => {
+    const vid = btn.dataset.vibe || "";
+    btn.classList.toggle("active", vid === activeVibeId);
+    if (autoSuggestedId !== undefined) {
+      btn.classList.toggle("is-auto", Boolean(autoSuggestedId && vid === autoSuggestedId));
+    }
+  });
+}
+
+function buildFallbackTelemetry(): MusicTelemetry {
+  return {
+    bpm: state.dualBpm || 124,
+    introDuration: state.dualDropTime || 6.0,
+    dropTime: state.dualDropTime || 6.0,
+    clipDurationSec: state.dualDurationSec || 20.0,
+    dropContrastDb: 6.5,
+    hasStrongDrop: true,
+    hasStutterIntro: false,
+    stutterTimes: [],
+    kickCoverageRatio: 0.75,
+    energyTimeline: [],
+    preDropEnergy: 0.3,
+    postDropEnergy: 0.75,
+  };
+}
+
+function applyRecipeToControls(recipe: EditRecipe, telemetryText?: string, autoSuggestedId?: string | null): void {
   state.dualRecipe = recipe;
   const card = $("auto-director-card");
   card.setAttribute("data-archetype", recipe.archetypeId);
-  $("auto-director-text").textContent = telemetryText
-    ? `AI nhận diện: ${telemetryText} → Đề xuất: ${recipe.label}`
-    : `Đang chọn: ${recipe.label}`;
-  $("auto-director-reason").textContent = recipe.reasoning;
+  $("auto-director-text").textContent = recipe.label;
   $("auto-director-source").textContent =
-    recipe.source === "deepseek" ? "DeepSeek AI Director" : "Offline Director";
+    recipe.source === "deepseek" ? "DeepSeek AI" : telemetryText || "Offline";
+  syncVibeTilesUI(recipe.archetypeId, autoSuggestedId);
 
   const trSel = $<HTMLSelectElement>("dual-transition-style");
   if (Array.from(trSel.options).some((o) => o.value === recipe.transitionStyle)) {
@@ -1011,15 +1067,14 @@ function applyRecipeToControls(recipe: EditRecipe, telemetryText?: string): void
 }
 
 function runAutoDirector(): void {
-  const card = $("auto-director-card");
+  const choice = $<HTMLSelectElement>("dual-archetype").value as ArchetypeChoice;
+  const photoCount = Math.max(1, getDualPhotoCount() || 2);
   if (!state.musicAudio || !state.dualFullAnalysis) {
     state.dualTelemetry = null;
-    state.dualRecipe = null;
-    card.setAttribute("data-archetype", "radial_rgb_drop");
-    $("auto-director-text").textContent = "AI nhận diện: Chưa nạp nhạc → Mặc định: Nháy Đúp RGB";
-    $("auto-director-reason").textContent =
-      "Nạp nhạc để Auto-Director tự phân tích năng lượng & chọn phương án tối ưu.";
-    $("auto-director-source").textContent = "Offline Director";
+    const baseTel = buildFallbackTelemetry();
+    const fallbackVibe = choice === "auto" ? "radial_rgb_drop" : choice;
+    const recipe = buildArchetypeRecipe(fallbackVibe, baseTel);
+    applyRecipeToControls(recipe, "Mặc định", null);
     renderDualPreviewFrame(state.dualCurrentTimeSec);
     return;
   }
@@ -1033,10 +1088,9 @@ function runAutoDirector(): void {
   const mono = audioBufferToMono(state.musicAudio);
   const telemetry = analyzeMusicTelemetry(mono, state.musicAudio.sampleRate, analysis);
   state.dualTelemetry = telemetry;
-  const choice = $<HTMLSelectElement>("dual-archetype").value as ArchetypeChoice;
-  const photoCount = Math.max(1, getDualPhotoCount() || 2);
-  const recipe = chooseAutoEditRecipe(telemetry, photoCount, choice);
-  applyRecipeToControls(recipe, describeTelemetry(telemetry));
+  const autoProposal = chooseAutoEditRecipe(telemetry, photoCount, "auto");
+  const recipe = choice === "auto" ? autoProposal : chooseAutoEditRecipe(telemetry, photoCount, choice);
+  applyRecipeToControls(recipe, describeTelemetry(telemetry), autoProposal.archetypeId);
   renderDualPreviewFrame(state.dualCurrentTimeSec);
 }
 
@@ -1354,6 +1408,7 @@ async function handleAudioFile(file: File): Promise<void> {
 async function handleDualPhotoFile(slot: "top" | "bottom", file: File): Promise<void> {
   try {
     const bmp = await createImageBitmap(file);
+    const thumbUrl = URL.createObjectURL(file);
     if (slot === "top") {
       state.topBitmap?.close();
       state.topBitmap = bmp;
@@ -1361,6 +1416,13 @@ async function handleDualPhotoFile(slot: "top" | "bottom", file: File): Promise<
       state.splitGpu?.setTopImage(bmp, bmp.width, bmp.height);
       if (!state.bottomBitmap) {
         state.splitGpu?.setBottomImage(bmp, bmp.width, bmp.height);
+      }
+      const t1 = document.getElementById("thumb-photo-1") as HTMLImageElement | null;
+      if (t1) {
+        if (t1.dataset.blobUrl) URL.revokeObjectURL(t1.dataset.blobUrl);
+        t1.dataset.blobUrl = thumbUrl;
+        t1.src = thumbUrl;
+        t1.classList.remove("hidden");
       }
       $("photo-top-dropzone").classList.add("loaded");
       $("photo-top-label").textContent = file.name;
@@ -1372,6 +1434,13 @@ async function handleDualPhotoFile(slot: "top" | "bottom", file: File): Promise<
       state.splitGpu?.setBottomImage(bmp, bmp.width, bmp.height);
       if (!state.topBitmap) {
         state.splitGpu?.setTopImage(bmp, bmp.width, bmp.height);
+      }
+      const t2 = document.getElementById("thumb-photo-2") as HTMLImageElement | null;
+      if (t2) {
+        if (t2.dataset.blobUrl) URL.revokeObjectURL(t2.dataset.blobUrl);
+        t2.dataset.blobUrl = thumbUrl;
+        t2.src = thumbUrl;
+        t2.classList.remove("hidden");
       }
       $("photo-bottom-dropzone").classList.add("loaded");
       $("photo-bottom-label").textContent = file.name;
@@ -1694,6 +1763,42 @@ function wireEvents(): void {
   $("dual-archetype").addEventListener("change", () => {
     persistCurrentSettings();
     runAutoDirector();
+  });
+  document.querySelectorAll<HTMLButtonElement>("#vibe-grid button[data-vibe]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const vibe = btn.dataset.vibe as ArchetypeChoice;
+      $<HTMLSelectElement>("dual-archetype").value = vibe;
+      persistCurrentSettings();
+      runAutoDirector();
+    });
+  });
+
+  // Closed-by-default Advanced Drawer & Caption Modal wiring
+  const advDrawer = $("advanced-drawer");
+  const capModal = $("caption-modal");
+  const openAdvanced = () => advDrawer.classList.remove("hidden");
+  const closeAdvanced = () => advDrawer.classList.add("hidden");
+  const openCapModal = () => capModal.classList.remove("hidden");
+  const closeCapModal = () => capModal.classList.add("hidden");
+
+  $("btn-open-advanced").addEventListener("click", openAdvanced);
+  $("btn-open-advanced-hl").addEventListener("click", openAdvanced);
+  $("btn-top-ai-settings").addEventListener("click", openAdvanced);
+  $("btn-close-advanced").addEventListener("click", closeAdvanced);
+  advDrawer.addEventListener("click", (e) => {
+    if (e.target === advDrawer) closeAdvanced();
+  });
+
+  $("btn-open-caption-modal").addEventListener("click", openCapModal);
+  $("btn-close-caption-modal").addEventListener("click", closeCapModal);
+  capModal.addEventListener("click", (e) => {
+    if (e.target === capModal) closeCapModal();
+  });
+  window.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") {
+      closeAdvanced();
+      closeCapModal();
+    }
   });
   ["fx-light-leak", "fx-dust", "fx-caption"].forEach((id) => {
     $(id).addEventListener("change", () => {
@@ -2426,5 +2531,6 @@ function wireEvents(): void {
 setupEnvironmentAndPWA();
 initGpuProcessors();
 wireEvents();
+runAutoDirector();
 drawCutMap();
 void refreshVaultUI();

@@ -2,7 +2,15 @@ import { describe, expect, it } from "vitest";
 import { parseCubeLut } from "../gpu/cubeParser";
 import { COLOR_PRESETS } from "../gpu/colorShader";
 import { buildGopDecodeRanges, resolveTargetFps } from "../engine/demuxer";
-import { resolveLiveFilterState } from "../engine/colorPipelineGuard";
+import {
+  EXPORT_FULL_HEIGHT,
+  EXPORT_FULL_WIDTH,
+  PREVIEW_MAX_DPR,
+  PREVIEW_PROXY_HEIGHT,
+  PREVIEW_PROXY_WIDTH,
+  VIBE_CATALOG,
+  resolveLiveFilterState,
+} from "../engine/colorPipelineGuard";
 import { loadAndPrepareVideoTrack } from "../engine/videoDecoderFallback";
 import type { DemuxedVideoTrack } from "../engine/types";
 import {
@@ -1292,5 +1300,74 @@ describe("BeatCut Hardware Edition Core Engine", () => {
     });
     expect(cmp.applyLiveFilter).toBe(false);
     expect(cmp.effectiveIntensity).toBe(0);
+  });
+
+  it("atomically resets Vibe effect channels across all 5 Vibes and enforces 540x960 proxy vs 1080x1920 export constants", () => {
+    expect(PREVIEW_PROXY_WIDTH).toBe(540);
+    expect(PREVIEW_PROXY_HEIGHT).toBe(960);
+    expect(PREVIEW_MAX_DPR).toBe(1.0);
+    expect(EXPORT_FULL_WIDTH).toBe(1080);
+    expect(EXPORT_FULL_HEIGHT).toBe(1920);
+    expect(VIBE_CATALOG.map((v) => v.id)).toEqual([
+      "chill_intro",
+      "bw_drop_reveal",
+      "stutter_bass",
+      "radial_rgb_drop",
+      "multi_glitch_grid",
+    ]);
+
+    const tel = {
+      bpm: 128,
+      introDuration: 5.0,
+      dropTime: 5.0,
+      clipDurationSec: 15.0,
+      dropContrastDb: 8.5,
+      hasStrongDrop: true,
+      hasStutterIntro: true,
+      stutterTimes: [4.4, 4.55, 4.7, 4.85],
+      kickCoverageRatio: 0.85,
+      energyTimeline: [0.3, 0.4, 0.8],
+      preDropEnergy: 0.35,
+      postDropEnergy: 0.82,
+    };
+
+    const evalForVibe = (id: (typeof VIBE_CATALOG)[number]["id"], t: number) => {
+      const recipe = buildArchetypeRecipe(id, tel);
+      const tl = buildDualPhotoTimeline({
+        durationSec: 15,
+        dropTime: 5.0,
+        beatTimes: [0.5, 1.0, 5.0, 5.5, 6.0],
+        recipe,
+        photoCount: 4,
+        stutterTimes: tel.stutterTimes,
+      });
+      return evaluateDualPhotoFrame(tl, t);
+    };
+
+    // Switch through all 5 Vibes and back to chill_intro: verify zero uniform leakage
+    const sBw = evalForVibe("bw_drop_reveal", 3.0);
+    expect(sBw.bwAmount).toBe(1);
+    expect(sBw.gridMode).toBe(0);
+
+    const sGrid = evalForVibe("multi_glitch_grid", 5.6);
+    expect(sGrid.gridMode).toBeGreaterThan(0.5);
+    expect(sGrid.bwAmount).toBe(0);
+    expect(sGrid.stutterFlash).toBe(0);
+
+    const sStutter = evalForVibe("stutter_bass", 4.42);
+    expect(sStutter.stutterFlash).not.toBe(0);
+    expect(sStutter.gridMode).toBe(0);
+
+    const sRgb = evalForVibe("radial_rgb_drop", 5.02);
+    expect(sRgb.bwAmount).toBe(0);
+    expect(sRgb.gridMode).toBe(0);
+    expect(sRgb.stutterFlash).toBe(0);
+
+    const sChill = evalForVibe("chill_intro", 0.3);
+    expect(sChill.bwAmount).toBe(0);
+    expect(sChill.gridMode).toBe(0);
+    expect(sChill.glitchAmount).toBe(0);
+    expect(sChill.stutterFlash).toBe(0);
+    expect(sChill.lightLeak).toBeGreaterThan(0);
   });
 });

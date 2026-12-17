@@ -19,7 +19,15 @@ import {
   requestDeepSeekCaptions,
   testDeepSeekConnection,
 } from "./engine/deepseekDirector";
-import { resolveLiveFilterState } from "./engine/colorPipelineGuard";
+import {
+  EXPORT_FULL_HEIGHT,
+  EXPORT_FULL_WIDTH,
+  PREVIEW_MAX_DPR,
+  PREVIEW_PROXY_HEIGHT,
+  PREVIEW_PROXY_WIDTH,
+  VIBE_CATALOG,
+  resolveLiveFilterState,
+} from "./engine/colorPipelineGuard";
 import {
   analyzeBeatsAndDrop,
   analyzeFullTrackForDualPhoto,
@@ -390,6 +398,12 @@ export {
   nudgeSegmentEdge,
   pickMusicKeyframes,
   requestDeepSeekCaptions,
+  EXPORT_FULL_HEIGHT,
+  EXPORT_FULL_WIDTH,
+  PREVIEW_MAX_DPR,
+  PREVIEW_PROXY_HEIGHT,
+  PREVIEW_PROXY_WIDTH,
+  VIBE_CATALOG,
   resolveLiveFilterState,
   resolveSmartDualDuration,
   saveFavoriteTrack,

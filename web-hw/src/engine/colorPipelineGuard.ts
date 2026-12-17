@@ -1,3 +1,23 @@
+export const PREVIEW_PROXY_WIDTH = 540;
+export const PREVIEW_PROXY_HEIGHT = 960;
+export const PREVIEW_MAX_DPR = 1.0;
+export const EXPORT_FULL_WIDTH = 1080;
+export const EXPORT_FULL_HEIGHT = 1920;
+
+export interface VibeCatalogItem {
+  id: "chill_intro" | "bw_drop_reveal" | "stutter_bass" | "radial_rgb_drop" | "multi_glitch_grid";
+  label: string;
+  icon: string;
+}
+
+export const VIBE_CATALOG: readonly VibeCatalogItem[] = [
+  { id: "chill_intro", label: "Chill Cháy Phim", icon: "🌅" },
+  { id: "bw_drop_reveal", label: "Lột Màu B&W", icon: "🎞️" },
+  { id: "stutter_bass", label: "Stutter Bass", icon: "⚡" },
+  { id: "radial_rgb_drop", label: "Nháy Đúp RGB", icon: "💥" },
+  { id: "multi_glitch_grid", label: "Glitch 9 Ô", icon: "🎛️" },
+];
+
 export interface LiveFilterInput {
   isBakedPreview: boolean;
   bypassColor: boolean;
