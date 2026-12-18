@@ -433,3 +433,36 @@ export interface FxToggles {
   dust: boolean;
   caption: boolean;
 }
+
+export interface ExtractedAudioTrackMeta {
+  index: number;
+  relativeIndex: number;
+  codec: string;
+  channels: number;
+  sampleRate: number;
+  startTimeSec: number;
+  title: string;
+  meanVolumeDb: number;
+  maxVolumeDb: number;
+  isSilent: boolean;
+}
+
+export interface AudioExtractionResult {
+  audioBuffer: AudioBuffer;
+  tracks: ExtractedAudioTrackMeta[];
+  selectedTrackIndex: number | "mix";
+  audibleTrackIndices: number[];
+  sourceEngine: "pc_ffmpeg" | "mediabunny" | "legacy_web_audio";
+  sourceMediaId?: string;
+  serverMediaId?: string;
+  serverMediaUrl?: string;
+  serverMusicScan?: {
+    duration_sec?: number;
+    silence_end_sec?: number;
+    vocal_or_beat_in_sec?: number;
+    hype_drop_start_sec?: number;
+    hype_zone_start_sec?: number;
+    hype_zone_end_sec?: number;
+    waveform_peaks?: number[];
+  } | null;
+}

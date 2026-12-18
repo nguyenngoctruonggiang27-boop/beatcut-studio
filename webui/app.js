@@ -25,6 +25,10 @@
     videoDuration: 10,
     audioId: null,
     audioUrl: null,
+    audioSourceMediaId: null,
+    audioTracks: [],
+    audioAudibleIndices: [],
+    selectedAudioTrack: 0,
     musicAudioBuffer: null,
     musicRawBuffer: null,
     musicFilename: "",
@@ -1101,11 +1105,16 @@
   function uploadFileWithProgress(file, kind) {
     return new Promise((resolve, reject) => {
       const fd = new FormData();
-      fd.append("kind", kind);
-      fd.append("file", file);
+      if (kind === "audio") {
+        fd.append("file", file);
+        fd.append("track_index", "auto");
+      } else {
+        fd.append("kind", kind);
+        fd.append("file", file);
+      }
 
       const xhr = new XMLHttpRequest();
-      xhr.open("POST", "/api/upload", true);
+      xhr.open("POST", kind === "audio" ? "/api/extract-audio" : "/api/upload", true);
       xhr.setRequestHeader("X-Session-ID", appState.sessionId);
 
       xhr.upload.onprogress = (evt) => {
@@ -1131,15 +1140,31 @@
     });
   }
 
-  async function decodeLocalMusicForDualTab(file) {
+  async function applyExtractedAudioToDualTab(mediaUrl, displayName, rawLocalFile = null) {
     const hw = window.BeatCutDualHW;
     if (!hw) return;
     try {
-      const raw = await file.arrayBuffer();
-      appState.musicRawBuffer = raw.slice(0);
-      appState.musicFilename = file.name;
-      appState.musicMimeType = file.type || "audio/mpeg";
-      appState.musicAudioBuffer = await hw.decodeAudioFromFile(file);
+      let cleanArrayBuf = null;
+      if (mediaUrl) {
+        const wavResp = await fetch(mediaUrl, {
+          headers: { "X-Session-ID": appState.sessionId },
+        });
+        if (!wavResp.ok) {
+          throw new Error(`Không tải được WAV đã tách (${wavResp.status}).`);
+        }
+        cleanArrayBuf = await wavResp.arrayBuffer();
+      } else if (rawLocalFile) {
+        cleanArrayBuf = await rawLocalFile.arrayBuffer();
+      }
+      if (!cleanArrayBuf) return;
+
+      appState.musicRawBuffer = cleanArrayBuf.slice(0);
+      appState.musicFilename = displayName;
+      appState.musicMimeType = "audio/wav";
+      const wavFile = new File([cleanArrayBuf.slice(0)], displayName.endsWith(".wav") ? displayName : `${displayName}.wav`, {
+        type: "audio/wav",
+      });
+      appState.musicAudioBuffer = await hw.decodeAudioFromFile(wavFile);
       const dur = appState.musicAudioBuffer ? appState.musicAudioBuffer.duration : 20.0;
       const smart = hw.resolveSmartDualDuration
         ? hw.resolveSmartDualDuration(dur)
@@ -1151,7 +1176,7 @@
       $("btn-save-vault").classList.remove("hidden");
       $("btn-dual-save-vault").classList.remove("hidden");
       $("dual-audio-dropzone").classList.add("loaded");
-      $("dual-audio-label").textContent = file.name;
+      $("dual-audio-label").textContent = displayName;
       $("dual-audio-meta").textContent =
         dur < 30.0
           ? `Hết bài ${dur.toFixed(1)}s (<30s) · Tự chạy từ 0:00`
@@ -1163,10 +1188,84 @@
     }
   }
 
-  async function uploadFile(file, kind) {
-    if (kind === "audio") {
-      void decodeLocalMusicForDualTab(file);
+  function renderPcAudioTrackPills() {
+    const indices = Array.isArray(appState.audioAudibleIndices) ? appState.audioAudibleIndices : [];
+    const show = indices.length >= 2 && Boolean(appState.audioSourceMediaId);
+    for (const cid of ["dual-audio-track-pills", "audio-track-pills"]) {
+      const box = $(cid);
+      if (!box) continue;
+      box.innerHTML = "";
+      box.classList.toggle("hidden", !show);
+      if (!show) continue;
+      for (const idx of indices) {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = `track-pill${appState.selectedAudioTrack === idx ? " active" : ""}`;
+        btn.textContent = `Track ${idx + 1}`;
+        btn.addEventListener("click", () => void switchPcAudioTrack(idx));
+        box.appendChild(btn);
+      }
+      const mixBtn = document.createElement("button");
+      mixBtn.type = "button";
+      mixBtn.className = `track-pill${appState.selectedAudioTrack === "mix" ? " active" : ""}`;
+      mixBtn.textContent = "Gộp";
+      mixBtn.addEventListener("click", () => void switchPcAudioTrack("mix"));
+      box.appendChild(mixBtn);
     }
+  }
+
+  async function applyServerAudioResponse(data, fallbackDisplayName = "") {
+    appState.audioId = data.media_id;
+    appState.audioUrl = data.media_url;
+    appState.audioSourceMediaId = data.source_media_id || appState.audioSourceMediaId || null;
+    appState.audioTracks = Array.isArray(data.audio_tracks) ? data.audio_tracks : [];
+    appState.audioAudibleIndices = Array.isArray(data.audible_track_indices) ? data.audible_track_indices : [];
+    appState.selectedAudioTrack =
+      data.selected_track_index === "mix" ? "mix" : Number(data.selected_track_index ?? 0);
+    appState.musicScan = data.music_scan || null;
+    if (appState.musicScan) {
+      updateMusicStartFromMode();
+      $("music-scan-box").classList.remove("hidden");
+      drawMusicScanner();
+    }
+    const displayName = data.filename || fallbackDisplayName || "audio.wav";
+    $("audio-dropzone").classList.add("loaded");
+    $("audio-label").textContent = displayName;
+    const trackNote =
+      appState.audioTracks.length > 1
+        ? ` · ${appState.selectedAudioTrack === "mix" ? "Gộp" : `Track ${Number(appState.selectedAudioTrack) + 1}`}`
+        : "";
+    $("audio-meta").textContent = data.extracted_from_video
+      ? `Đã tách WAV 48kHz${trackNote} • ${Number(data.info.duration_sec).toFixed(1)}s`
+      : `Thời lượng: ${Number(data.info.duration_sec).toFixed(1)}s${trackNote}`;
+    renderPcAudioTrackPills();
+    await applyExtractedAudioToDualTab(data.media_url, displayName);
+  }
+
+  async function switchPcAudioTrack(trackChoice) {
+    if (!appState.audioSourceMediaId) return;
+    try {
+      setStatus("progress", trackChoice === "mix" ? "Đang gộp các track..." : `Đang tách Track ${Number(trackChoice) + 1}...`);
+      const fd = new FormData();
+      fd.append("source_media_id", appState.audioSourceMediaId);
+      fd.append("track_index", String(trackChoice));
+      const resp = await fetch("/api/extract-audio", {
+        method: "POST",
+        headers: { "X-Session-ID": appState.sessionId },
+        body: fd,
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok) throw new Error(data.detail || "Không thể chuyển track âm thanh.");
+      await applyServerAudioResponse(data);
+      setStatus("ready", "Sẵn sàng");
+      showToast(trackChoice === "mix" ? "Đã gộp các track âm thanh!" : `Đã chuyển sang Track ${Number(trackChoice) + 1}`);
+    } catch (err) {
+      setStatus("error", "Lỗi đổi track");
+      showToast(err.message || String(err), true);
+    }
+  }
+
+  async function uploadFile(file, kind) {
     const data = await uploadFileWithProgress(file, kind);
     $("progress-msg").textContent = "Tải lên hoàn tất!";
     $("progress-pct").textContent = "100%";
@@ -1185,19 +1284,7 @@
       window.BeatCutTimeline.setCutMap({ durationSec: appState.videoDuration, keep: [], bad: [] });
       switchStageTab("source", { forceReload: true, autoPlay: false });
     } else {
-      appState.audioId = data.media_id;
-      appState.audioUrl = data.media_url;
-      appState.musicScan = data.music_scan || null;
-      if (appState.musicScan) {
-        updateMusicStartFromMode();
-        $("music-scan-box").classList.remove("hidden");
-        drawMusicScanner();
-      }
-      $("audio-dropzone").classList.add("loaded");
-      $("audio-label").textContent = data.filename;
-      $("audio-meta").textContent = data.extracted_from_video
-        ? `Đã tách WAV từ video • ${Number(data.info.duration_sec).toFixed(1)}s`
-        : `Thời lượng: ${Number(data.info.duration_sec).toFixed(1)}s`;
+      await applyServerAudioResponse(data, file.name);
     }
     showToast(
       data.extracted_from_video

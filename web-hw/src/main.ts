@@ -12,6 +12,7 @@ import {
   audioBufferToMono,
   decodeAudioFromFile,
   estimateAutoSyncHardware,
+  extractAudioFromMediaFile,
   playSyncTest5s,
   scanMusicPCM,
 } from "./engine/audioEngine";
@@ -68,6 +69,7 @@ import type {
   DualPhotoDurationMode,
   DualPhotoQuality,
   EditRecipe,
+  ExtractedAudioTrackMeta,
   FavoriteTrackMeta,
   FullTrackDualAnalysis,
   FxToggles,
@@ -112,6 +114,10 @@ interface AppState {
   gameAudio: AudioBuffer | null;
   musicAudio: AudioBuffer | null;
   musicRawFile: { name: string; buffer: ArrayBuffer; mimeType: string } | null;
+  musicSourceFile: File | null;
+  musicTracks: ExtractedAudioTrackMeta[];
+  musicAudibleIndices: number[];
+  musicSelectedTrack: number | "mix";
   musicScan: MusicScanResult | null;
   musicStartSec: number;
   customLutContent: string | null;
@@ -166,6 +172,10 @@ const state: AppState = {
   gameAudio: null,
   musicAudio: null,
   musicRawFile: null,
+  musicSourceFile: null,
+  musicTracks: [],
+  musicAudibleIndices: [],
+  musicSelectedTrack: 0,
   musicScan: null,
   musicStartSec: 0,
   customLutContent: null,
@@ -1224,17 +1234,72 @@ function syncAudioLoadedUI(name: string): void {
   recomputeDualDurationAndBeats();
 }
 
-async function decodeAndLoadMusicBuffer(name: string, rawArrayBuffer: ArrayBuffer, mimeType: string): Promise<void> {
+async function decodeAndLoadMusicBuffer(
+  name: string,
+  rawArrayBuffer: ArrayBuffer,
+  mimeType: string,
+  preferredTrack?: number | "mix"
+): Promise<void> {
   const file = new File([rawArrayBuffer.slice(0)], name, { type: mimeType || "audio/mpeg" });
-  const buf = await decodeAudioFromFile(file);
+  const extRes = await extractAudioFromMediaFile(file, preferredTrack, { skipPcApi: true });
+  const buf = extRes.audioBuffer;
   if (!buf) throw new Error("Không tìm thấy track âm thanh hợp lệ.");
   state.musicAudio = buf;
+  state.musicSourceFile = file;
+  state.musicTracks = extRes.tracks;
+  state.musicAudibleIndices = extRes.audibleTrackIndices;
+  state.musicSelectedTrack = extRes.selectedTrackIndex;
   state.musicRawFile = { name, buffer: rawArrayBuffer.slice(0), mimeType: mimeType || "audio/mpeg" };
   const mono = audioBufferToMono(buf);
   const targetDur = state.track?.durationSec || 0;
   state.musicScan = scanMusicPCM(mono, buf.sampleRate, targetDur);
   state.musicStartSec = state.musicScan.hypeDropStartSec;
   syncAudioLoadedUI(name);
+  renderMusicTrackPills();
+}
+
+function renderMusicTrackPills(): void {
+  const containers = ["dual-audio-track-pills", "audio-track-pills"];
+  const show = state.musicAudibleIndices.length >= 2 && Boolean(state.musicSourceFile);
+  for (const id of containers) {
+    const el = document.getElementById(id);
+    if (!el) continue;
+    el.innerHTML = "";
+    el.classList.toggle("hidden", !show);
+    if (!show) continue;
+
+    for (const idx of state.musicAudibleIndices) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = `track-pill${state.musicSelectedTrack === idx ? " active" : ""}`;
+      btn.textContent = `Track ${idx + 1}`;
+      btn.addEventListener("click", () => void switchMusicTrack(idx));
+      el.appendChild(btn);
+    }
+    const mixBtn = document.createElement("button");
+    mixBtn.type = "button";
+    mixBtn.className = `track-pill${state.musicSelectedTrack === "mix" ? " active" : ""}`;
+    mixBtn.textContent = "Gộp";
+    mixBtn.addEventListener("click", () => void switchMusicTrack("mix"));
+    el.appendChild(mixBtn);
+  }
+}
+
+async function switchMusicTrack(trackChoice: number | "mix"): Promise<void> {
+  if (!state.musicRawFile) return;
+  try {
+    setProgress(25, trackChoice === "mix" ? "Đang gộp các track có tiếng..." : `Đang tách Track ${Number(trackChoice) + 1}...`);
+    await decodeAndLoadMusicBuffer(
+      state.musicRawFile.name,
+      state.musicRawFile.buffer,
+      state.musicRawFile.mimeType,
+      trackChoice
+    );
+    setProgress(100, trackChoice === "mix" ? "Đã gộp âm thanh!" : `Đã chuyển sang Track ${Number(trackChoice) + 1}!`);
+  } catch (err) {
+    setProgress(0, "Lỗi đổi track");
+    showToast((err as Error).message, true);
+  }
 }
 
 async function refreshVaultUI(): Promise<void> {
@@ -1301,6 +1366,15 @@ async function refreshVaultUI(): Promise<void> {
 }
 
 async function decodeGameAudioSafely(file: File): Promise<{ buffer: AudioBuffer | null; note?: string }> {
+  try {
+    const extracted = await extractAudioFromMediaFile(file, undefined, { skipPcApi: true });
+    if (extracted.audioBuffer && extracted.audioBuffer.length > 0) {
+      return { buffer: extracted.audioBuffer };
+    }
+  } catch (err) {
+    console.warn("Mediabunny/WebAudio không giải mã được tiếng game, thử FFmpeg.wasm:", err);
+  }
+
   try {
     const direct = await decodeAudioFromFile(file);
     if (direct && direct.length > 0) {
@@ -1398,7 +1472,14 @@ async function handleAudioFile(file: File): Promise<void> {
   try {
     const raw = await file.arrayBuffer();
     await decodeAndLoadMusicBuffer(file.name, raw, file.type || "audio/mpeg");
-    setProgress(100, "Đã quét nhạc Smart Music Scanner & Beat xong!");
+    const extraTrackNote =
+      state.musicTracks.length > 1
+        ? ` (Tự chọn Track ${typeof state.musicSelectedTrack === "number" ? state.musicSelectedTrack + 1 : "Gộp"})`
+        : "";
+    setProgress(100, `Đã quét nhạc & tách tiếng${extraTrackNote}!`);
+    if (state.musicTracks.length > 1) {
+      showToast(`Đã nhận ${state.musicTracks.length} track âm thanh — tự chọn Track ${typeof state.musicSelectedTrack === "number" ? state.musicSelectedTrack + 1 : "Gộp"}`);
+    }
   } catch (err) {
     setProgress(0, "Lỗi đọc nhạc");
     showToast((err as Error).message, true);

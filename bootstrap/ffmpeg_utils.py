@@ -2,12 +2,10 @@
 
 from __future__ import annotations
 
-import functools
 import json
 import os
 import shutil
 import subprocess
-import tempfile
 import threading
 import time
 from contextlib import contextmanager
@@ -21,7 +19,9 @@ LOCAL_BIN_DIR = PROJECT_ROOT / "bin"
 
 def _windows_creationflags() -> int:
     if os.name == "nt":
-        return getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+        create_no_window = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+        below_normal = getattr(subprocess, "BELOW_NORMAL_PRIORITY_CLASS", 0x00004000)
+        return create_no_window | below_normal
     return 0
 
 
@@ -292,96 +292,26 @@ def get_safe_ffmpeg_threads() -> int:
 
 
 def get_software_h264_args() -> list[str]:
-    """Mobile/Cloud-compatible fast x264 baseline encoding flags."""
-    return [
-        "-c:v",
-        "libx264",
-        "-profile:v",
-        "main",
-        "-level",
-        "4.1",
-        "-preset",
-        "superfast",
-        "-crf",
-        "23",
-        "-pix_fmt",
-        "yuv420p",
-    ]
+    """Mobile/Cloud-compatible fast x264 encoding flags."""
+    from assembler.encoder import get_production_h264_args
+
+    return get_production_h264_args(include_movflags=False)
 
 
-@functools.lru_cache(maxsize=1)
 def detect_best_video_encoder() -> tuple[str, list[str]]:
     """Use hardware H.264 encoder on Windows PC if working, else libx264 superfast."""
-    is_cloud = os.environ.get("BEATCUT_MODE", "").strip().lower() == "cloud"
-    disable_hw = os.environ.get("BEATCUT_DISABLE_HWENC", "").strip() in ("1", "true", "yes")
-    if os.name != "nt" or is_cloud or disable_hw:
-        return "libx264", get_software_h264_args()
+    from assembler.encoder import select_video_encoder
 
-    ffmpeg_bin = find_ffmpeg()
-    candidates: list[tuple[str, list[str]]] = [
-        (
-            "h264_qsv",
-            [
-                "-c:v",
-                "h264_qsv",
-                "-profile:v",
-                "main",
-                "-global_quality",
-                "23",
-                "-preset",
-                "veryfast",
-                "-look_ahead",
-                "0",
-                "-pix_fmt",
-                "nv12",
-            ],
-        ),
-        (
-            "h264_mf",
-            [
-                "-c:v",
-                "h264_mf",
-                "-rate_control",
-                "quality",
-                "-quality",
-                "75",
-                "-pix_fmt",
-                "yuv420p",
-            ],
-        ),
-    ]
-    for name, enc_args in candidates:
-        try:
-            with tempfile.TemporaryDirectory() as td:
-                probe_mp4 = Path(td) / "hw_probe.mp4"
-                cmd = [
-                    ffmpeg_bin,
-                    "-hide_banner",
-                    "-nostdin",
-                    "-y",
-                    "-f",
-                    "lavfi",
-                    "-i",
-                    "color=c=black:s=320x240:r=30:d=0.2",
-                    *enc_args,
-                    "-movflags",
-                    "+faststart",
-                    str(probe_mp4),
-                ]
-                res = subprocess.run(
-                    cmd,
-                    stdin=subprocess.DEVNULL,
-                    capture_output=True,
-                    shell=False,
-                    creationflags=_windows_creationflags(),
-                    timeout=10,
-                )
-                if res.returncode == 0 and probe_mp4.is_file() and probe_mp4.stat().st_size > 0:
-                    return name, list(enc_args)
-        except Exception:
-            continue
+    return select_video_encoder("draft", include_movflags=False)
 
-    return "libx264", get_software_h264_args()
+
+def _clear_detect_encoder_cache() -> None:
+    from assembler.encoder import reset_encoder_cache
+
+    reset_encoder_cache()
+
+
+detect_best_video_encoder.cache_clear = _clear_detect_encoder_cache  # type: ignore[attr-defined]
 
 
 def _parse_rate(rate_str: str | None) -> float:

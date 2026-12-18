@@ -1,6 +1,8 @@
 import type {
   AVSyncResult,
+  AudioExtractionResult,
   DemuxedVideoTrack,
+  ExtractedAudioTrackMeta,
   MixedAudioPCM,
   MusicScanResult,
   StereoPCM,
@@ -505,6 +507,464 @@ export async function decodeAudioFromFile(file: File): Promise<AudioBuffer | nul
   } finally {
     await ctx.close().catch(() => {});
   }
+}
+
+export async function decodeAudioBufferFromArrayBuffer(rawBuf: ArrayBuffer): Promise<AudioBuffer> {
+  const OfflineCtx =
+    window.OfflineAudioContext ||
+    (window as unknown as { webkitOfflineAudioContext: typeof OfflineAudioContext }).webkitOfflineAudioContext;
+  const AudioCtx =
+    window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+
+  const copy = rawBuf.slice(0);
+  if (OfflineCtx) {
+    try {
+      const off = new OfflineCtx(2, 48000, 48000);
+      return await off.decodeAudioData(copy.slice(0));
+    } catch {
+      // Fallback to AudioContext
+    }
+  }
+  if (!AudioCtx) throw new Error("Trình duyệt không hỗ trợ Web Audio API.");
+  const ctx = new AudioCtx();
+  try {
+    return await ctx.decodeAudioData(copy);
+  } finally {
+    await ctx.close().catch(() => {});
+  }
+}
+
+/**
+ * Compute mean & peak dBFS across stereo channels and apply the shared OBS silence threshold:
+ * `max_volume <= -60.0 dB` or `mean_volume <= -75.0 dB`.
+ */
+export function computeStereoRmsAndPeakDb(
+  left: Float32Array,
+  right?: Float32Array
+): { meanVolumeDb: number; maxVolumeDb: number; isSilent: boolean } {
+  const len = left.length;
+  if (len === 0) {
+    return { meanVolumeDb: -91.0, maxVolumeDb: -91.0, isSilent: true };
+  }
+  const hasR = right && right.length === len;
+  let sumSq = 0;
+  let count = 0;
+  let peak = 0;
+  for (let i = 0; i < len; i++) {
+    const l = sanitizeSample(left[i]);
+    const al = Math.abs(l);
+    if (al > peak) peak = al;
+    sumSq += l * l;
+    count++;
+    if (hasR) {
+      const r = sanitizeSample(right[i]);
+      const ar = Math.abs(r);
+      if (ar > peak) peak = ar;
+      sumSq += r * r;
+      count++;
+    }
+  }
+  const rms = Math.sqrt(sumSq / Math.max(1, count));
+  const meanDb = Math.max(-91.0, 20 * Math.log10(Math.max(1e-5, rms)));
+  const maxDb = Math.max(-91.0, 20 * Math.log10(Math.max(1e-5, peak)));
+  const isSilent = maxDb <= -60.0 || meanDb <= -75.0;
+  return {
+    meanVolumeDb: Number(meanDb.toFixed(2)),
+    maxVolumeDb: Number(maxDb.toFixed(2)),
+    isSilent,
+  };
+}
+
+export interface RawAudioPcmChunk {
+  left: Float32Array;
+  right: Float32Array;
+  sampleRate: number;
+  timestampSec: number;
+  durationSec?: number;
+}
+
+/**
+ * Stitch decoded audio chunks onto a clean 48kHz stereo timeline while dropping negative-CTS
+ * pre-roll samples (`timestamp < 0`) so OBS Hybrid MP4 `use_negative_cts=1` never desyncs.
+ */
+export function stitchAudioChunksToStereo48kPCM(chunks: RawAudioPcmChunk[]): StereoPCM {
+  const targetRate = 48000;
+  const placed: Array<{ startFrame: number; left: Float32Array; right: Float32Array }> = [];
+  let cursorFrame = 0;
+  let maxEndFrame = 0;
+
+  for (const ch of chunks) {
+    const sr = Math.max(8000, Math.round(ch.sampleRate || targetRate));
+    const srcLen = Math.min(ch.left.length, ch.right.length);
+    if (srcLen <= 0) continue;
+
+    const rawDur = ch.durationSec && ch.durationSec > 0 ? ch.durationSec : srcLen / sr;
+    const rawTs = Number.isFinite(ch.timestampSec) ? ch.timestampSec : 0;
+    if (rawTs + rawDur <= 0) continue;
+
+    let trimStartSamples = 0;
+    let effectiveStartSec = rawTs;
+    if (rawTs < 0) {
+      trimStartSamples = Math.min(srcLen, Math.round(-rawTs * sr));
+      effectiveStartSec = 0;
+    }
+    const availSrc = srcLen - trimStartSamples;
+    if (availSrc <= 0) continue;
+
+    const dstLen = Math.max(1, Math.round((availSrc / sr) * targetRate));
+    const outL = new Float32Array(dstLen);
+    const outR = new Float32Array(dstLen);
+
+    if (sr === targetRate) {
+      for (let i = 0; i < dstLen; i++) {
+        const sIdx = Math.min(srcLen - 1, trimStartSamples + i);
+        outL[i] = sanitizeSample(ch.left[sIdx]);
+        outR[i] = sanitizeSample(ch.right[sIdx]);
+      }
+    } else {
+      const ratio = sr / targetRate;
+      for (let i = 0; i < dstLen; i++) {
+        const exact = trimStartSamples + i * ratio;
+        outL[i] = sampleLinear(ch.left, exact);
+        outR[i] = sampleLinear(ch.right, exact);
+      }
+    }
+
+    let dstStart = Math.max(0, Math.round(effectiveStartSec * targetRate));
+    if (Math.abs(dstStart - cursorFrame) <= 16) {
+      dstStart = cursorFrame;
+    }
+    cursorFrame = dstStart + dstLen;
+    if (cursorFrame > maxEndFrame) maxEndFrame = cursorFrame;
+    placed.push({ startFrame: dstStart, left: outL, right: outR });
+  }
+
+  const totalFrames = Math.max(1, maxEndFrame);
+  const left = new Float32Array(totalFrames);
+  const right = new Float32Array(totalFrames);
+  for (const p of placed) {
+    left.set(p.left, p.startFrame);
+    right.set(p.right, p.startFrame);
+  }
+  return { left, right, sampleRate: targetRate };
+}
+
+export function stereoPcmToAudioBuffer(pcm: StereoPCM): AudioBuffer {
+  const sr = Math.max(8000, Math.round(pcm.sampleRate || 48000));
+  const len = Math.max(1, pcm.left.length);
+  const OfflineCtx =
+    typeof window !== "undefined"
+      ? window.OfflineAudioContext ||
+        (window as unknown as { webkitOfflineAudioContext: typeof OfflineAudioContext }).webkitOfflineAudioContext
+      : undefined;
+  const AudioCtx =
+    typeof window !== "undefined"
+      ? window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext
+      : undefined;
+
+  let buf: AudioBuffer;
+  if (OfflineCtx) {
+    const off = new OfflineCtx(2, len, sr);
+    buf = off.createBuffer(2, len, sr);
+  } else if (AudioCtx) {
+    const ctx = new AudioCtx();
+    try {
+      buf = ctx.createBuffer(2, len, sr);
+    } finally {
+      ctx.close().catch(() => {});
+    }
+  } else {
+    throw new Error("Trình duyệt không hỗ trợ tạo AudioBuffer.");
+  }
+  buf.getChannelData(0).set(pcm.left.subarray(0, len));
+  buf.getChannelData(1).set(pcm.right.subarray(0, len));
+  return buf;
+}
+
+function buildTrackMetaFallback(buf: AudioBuffer): ExtractedAudioTrackMeta[] {
+  const pcm = audioBufferToStereoPCM(buf);
+  const stats = computeStereoRmsAndPeakDb(pcm.left, pcm.right);
+  return [
+    {
+      index: 0,
+      relativeIndex: 0,
+      codec: "audio",
+      channels: buf.numberOfChannels,
+      sampleRate: buf.sampleRate,
+      startTimeSec: 0,
+      title: "Track 1",
+      meanVolumeDb: stats.meanVolumeDb,
+      maxVolumeDb: stats.maxVolumeDb,
+      isSilent: stats.isSilent,
+    },
+  ];
+}
+
+async function decodeSingleMediabunnyTrackPCM(
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  track: any,
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  AudioBufferSinkCtor: any,
+  maxEndSec?: number
+): Promise<StereoPCM> {
+  const sink = new AudioBufferSinkCtor(track);
+  const chunks: RawAudioPcmChunk[] = [];
+  const iterator = maxEndSec !== undefined ? sink.buffers(0, maxEndSec) : sink.buffers(0);
+  for await (const wrapped of iterator) {
+    const b: AudioBuffer = wrapped.buffer;
+    const c0 = b.getChannelData(0);
+    const c1 = b.numberOfChannels > 1 ? b.getChannelData(1) : c0;
+    chunks.push({
+      left: c0.slice(),
+      right: c1.slice(),
+      sampleRate: b.sampleRate,
+      timestampSec: wrapped.timestamp,
+      durationSec: wrapped.duration,
+    });
+  }
+  return stitchAudioChunksToStereo48kPCM(chunks);
+}
+
+/**
+ * Bulletproof 3-tier OBS / multi-track audio ingest:
+ * - Tier 1 (App PC): calls FastAPI `/api/extract-audio` (FFprobe + volumedetect + FFmpeg clean 48kHz WAV).
+ * - Tier 2 (Web/Mobile): uses `mediabunny` (`ALL_FORMATS` incl. MKV/MP4/MOV/WebM/FLAC/Opus/PCM) to inspect
+ *   all audio tracks in the first 10s, skip silent Track 1, trim `timestamp < 0` (`use_negative_cts`), and
+ *   stitch or mix to clean 48kHz Stereo `AudioBuffer`.
+ * - Tier 3 (Legacy Safari fallback): `decodeAudioFromFile` with explicit error on unsupported MKV containers.
+ */
+export async function extractAudioFromMediaFile(
+  file: File,
+  preferredTrackIndex?: number | "mix",
+  options?: {
+    pcApiBase?: string;
+    sourceMediaId?: string;
+    skipPcApi?: boolean;
+  }
+): Promise<AudioExtractionResult> {
+  const pcModeGlobal =
+    typeof window !== "undefined" && Boolean((window as unknown as { __BEATCUT_PC_MODE__?: boolean }).__BEATCUT_PC_MODE__);
+  const usePcBackend = !options?.skipPcApi && (options?.pcApiBase !== undefined || pcModeGlobal);
+
+  if (usePcBackend) {
+    const base = options?.pcApiBase ?? "";
+    const fd = new FormData();
+    if (options?.sourceMediaId) {
+      fd.append("source_media_id", options.sourceMediaId);
+    } else {
+      fd.append("file", file);
+    }
+    fd.append(
+      "track_index",
+      preferredTrackIndex === undefined ? "auto" : String(preferredTrackIndex)
+    );
+    const resp = await fetch(`${base}/api/extract-audio`, { method: "POST", body: fd });
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) {
+      throw new Error(data?.detail || `Lỗi server tách âm thanh (${resp.status}).`);
+    }
+    const wavResp = await fetch(`${base}${data.media_url}`);
+    if (!wavResp.ok) {
+      throw new Error(`Không tải được file WAV đã tách (${wavResp.status}).`);
+    }
+    const wavBuf = await wavResp.arrayBuffer();
+    const audioBuffer = await decodeAudioBufferFromArrayBuffer(wavBuf);
+    const rawTracks = Array.isArray(data.audio_tracks) ? data.audio_tracks : [];
+    const tracks: ExtractedAudioTrackMeta[] = rawTracks.map((t: Record<string, unknown>, idx: number) => ({
+      index: Number(t.relative_index ?? t.index ?? idx),
+      relativeIndex: Number(t.relative_index ?? t.index ?? idx),
+      codec: String(t.codec_name || "pcm"),
+      channels: Number(t.channels || 2),
+      sampleRate: Number(t.sample_rate || 48000),
+      startTimeSec: Number(t.start_time || 0),
+      title: String(t.title || `Track ${idx + 1}`),
+      meanVolumeDb: Number(t.mean_volume_db ?? -91),
+      maxVolumeDb: Number(t.max_volume_db ?? -91),
+      isSilent: Boolean(t.is_silent),
+    }));
+    const audibleTrackIndices: number[] = Array.isArray(data.audible_track_indices)
+      ? data.audible_track_indices.map((n: unknown) => Number(n))
+      : tracks.filter((t) => !t.isSilent).map((t) => t.index);
+    const selectedTrackIndex: number | "mix" =
+      data.selected_track_index === "mix"
+        ? "mix"
+        : Number(data.selected_track_index ?? (audibleTrackIndices[0] ?? 0));
+
+    return {
+      audioBuffer,
+      tracks,
+      selectedTrackIndex,
+      audibleTrackIndices,
+      sourceEngine: "pc_ffmpeg",
+      sourceMediaId: typeof data.source_media_id === "string" ? data.source_media_id : undefined,
+      serverMediaId: typeof data.media_id === "string" ? data.media_id : undefined,
+      serverMediaUrl: typeof data.media_url === "string" ? data.media_url : undefined,
+      serverMusicScan: data.music_scan || null,
+    };
+  }
+
+  let mbFailureReason = "";
+  try {
+    const mb = await import("mediabunny");
+    const input = new mb.Input({
+      formats: mb.ALL_FORMATS,
+      source: new mb.BlobSource(file),
+    });
+    try {
+      const tracks = await input.getAudioTracks();
+      if (!tracks || tracks.length === 0) {
+        throw new Error("File không có track âm thanh (silent/no audio). Vui lòng chọn file có tiếng!");
+      }
+
+      const decodableMask: boolean[] = [];
+      for (const tr of tracks) {
+        decodableMask.push(await tr.canDecode().catch(() => false));
+      }
+      if (!decodableMask.some(Boolean)) {
+        throw new Error("Trình duyệt chưa hỗ trợ giải mã codec âm thanh trong file này.");
+      }
+
+      const metas: ExtractedAudioTrackMeta[] = [];
+      for (let i = 0; i < tracks.length; i++) {
+        const tr = tracks[i];
+        const codec = (await tr.getCodec().catch(() => null)) || "unknown";
+        const channels = await tr.getNumberOfChannels().catch(() => 2);
+        const sampleRate = await tr.getSampleRate().catch(() => 48000);
+        const startTimeSec = await tr.getFirstTimestamp().catch(() => 0);
+        const title = (await tr.getName().catch(() => null)) || `Track ${i + 1}`;
+        let meanVolumeDb = -91.0;
+        let maxVolumeDb = -91.0;
+        let isSilent = true;
+
+        if (decodableMask[i]) {
+          try {
+            const samplePcm = await decodeSingleMediabunnyTrackPCM(tr, mb.AudioBufferSink, 10.0);
+            const stats = computeStereoRmsAndPeakDb(samplePcm.left, samplePcm.right);
+            meanVolumeDb = stats.meanVolumeDb;
+            maxVolumeDb = stats.maxVolumeDb;
+            isSilent = stats.isSilent;
+          } catch {
+            isSilent = true;
+          }
+        }
+        metas.push({
+          index: i,
+          relativeIndex: i,
+          codec: String(codec),
+          channels,
+          sampleRate,
+          startTimeSec,
+          title,
+          meanVolumeDb,
+          maxVolumeDb,
+          isSilent,
+        });
+      }
+
+      const audibleTrackIndices = metas
+        .filter((m, idx) => decodableMask[idx] && !m.isSilent)
+        .map((m) => m.index);
+
+      let chosen: number | "mix" = 0;
+      if (preferredTrackIndex === "mix" && audibleTrackIndices.length >= 2) {
+        chosen = "mix";
+      } else if (
+        typeof preferredTrackIndex === "number" &&
+        preferredTrackIndex >= 0 &&
+        preferredTrackIndex < tracks.length &&
+        decodableMask[preferredTrackIndex]
+      ) {
+        chosen = preferredTrackIndex;
+      } else if (audibleTrackIndices.length > 0) {
+        let bestIdx = audibleTrackIndices[0];
+        let bestDb = -999;
+        for (const idx of audibleTrackIndices) {
+          if (metas[idx].meanVolumeDb > bestDb) {
+            bestDb = metas[idx].meanVolumeDb;
+            bestIdx = idx;
+          }
+        }
+        chosen = bestIdx;
+      } else {
+        const firstDec = decodableMask.findIndex(Boolean);
+        chosen = firstDec >= 0 ? firstDec : 0;
+      }
+
+      let finalPcm: StereoPCM;
+      if (chosen === "mix") {
+        const pcms: StereoPCM[] = [];
+        let maxLen = 1;
+        for (const idx of audibleTrackIndices) {
+          const p = await decodeSingleMediabunnyTrackPCM(tracks[idx], mb.AudioBufferSink);
+          if (p.left.length > maxLen) maxLen = p.left.length;
+          pcms.push(p);
+        }
+        const mixL = new Float32Array(maxLen);
+        const mixR = new Float32Array(maxLen);
+        const invGain = 1 / Math.max(1, Math.sqrt(pcms.length));
+        for (const p of pcms) {
+          for (let i = 0; i < p.left.length; i++) {
+            mixL[i] += p.left[i] * invGain;
+            mixR[i] += p.right[i] * invGain;
+          }
+        }
+        for (let i = 0; i < maxLen; i++) {
+          mixL[i] = sanitizeSample(mixL[i]);
+          mixR[i] = sanitizeSample(mixR[i]);
+        }
+        finalPcm = { left: mixL, right: mixR, sampleRate: 48000 };
+      } else {
+        finalPcm = await decodeSingleMediabunnyTrackPCM(tracks[chosen], mb.AudioBufferSink);
+      }
+
+      if (finalPcm.left.length <= 16) {
+        throw new Error("Track âm thanh giải mã ra rỗng.");
+      }
+      const audioBuffer = stereoPcmToAudioBuffer(finalPcm);
+      return {
+        audioBuffer,
+        tracks: metas,
+        selectedTrackIndex: chosen,
+        audibleTrackIndices,
+        sourceEngine: "mediabunny",
+      };
+    } finally {
+      input.dispose();
+    }
+  } catch (err) {
+    mbFailureReason = err instanceof Error ? err.message : String(err);
+    // Do not swallow an explicit "no audio track" container finding unless WebAudio somehow works
+  }
+
+  // Tier 3: Legacy Safari / missing AudioDecoder fallback
+  try {
+    const legacyBuf = await decodeAudioFromFile(file);
+    if (legacyBuf && legacyBuf.length > 0) {
+      const pcm = audioBufferToStereoPCM(legacyBuf);
+      const stereoBuf = stereoPcmToAudioBuffer(pcm);
+      const tracks = buildTrackMetaFallback(stereoBuf);
+      const audibleTrackIndices = tracks.filter((t) => !t.isSilent).map((t) => t.index);
+      return {
+        audioBuffer: stereoBuf,
+        tracks,
+        selectedTrackIndex: 0,
+        audibleTrackIndices,
+        sourceEngine: "legacy_web_audio",
+      };
+    }
+  } catch (legacyErr) {
+    const legacyMsg = legacyErr instanceof Error ? legacyErr.message : String(legacyErr);
+    const ext = file.name.split(".").pop()?.toLowerCase() || "";
+    if (ext === "mkv" || ext === "webm" || ext === "flv") {
+      throw new Error(
+        `Không đọc được file .${ext} trên trình duyệt này (thiếu AudioDecoder WebCodecs hoặc track rỗng). Hãy dùng Chrome/Safari 16.4+ hoặc bản BeatCut PC. (${mbFailureReason || legacyMsg})`
+      );
+    }
+    throw new Error(
+      `Không tách được âm thanh từ ${file.name}: ${mbFailureReason || legacyMsg}`
+    );
+  }
+  throw new Error(mbFailureReason || `Không tìm thấy track âm thanh hợp lệ trong ${file.name}.`);
 }
 
 /** Hardware Auto-Sync using decoded game audio + VideoDecoder flash/motion correlation on 100Hz grid. */

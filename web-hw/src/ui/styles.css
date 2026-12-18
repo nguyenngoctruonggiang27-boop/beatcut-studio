@@ -522,6 +522,37 @@ body {
   color: #fecaca;
 }
 
+.audio-track-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  align-items: center;
+}
+
+.track-pill {
+  min-height: 24px;
+  padding: 0 9px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--bg-root);
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: border-color 0.14s ease, color 0.14s ease, background 0.14s ease;
+}
+
+.track-pill:hover {
+  border-color: var(--border-strong);
+  color: var(--text);
+}
+
+.track-pill.active {
+  background: var(--bg-elev);
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
 .btn-xs {
   min-height: 26px;
   padding: 0 8px;

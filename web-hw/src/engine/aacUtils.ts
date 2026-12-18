@@ -21,16 +21,23 @@ export {
 
 let wasmAacRegistered = false;
 
+export async function ensureMediabunnyAacReady(forceFallback = false): Promise<boolean> {
+  const mb = await import("mediabunny");
+  const nativeSupported = forceFallback ? false : await mb.canEncodeAudio("aac").catch(() => false);
+  if (!nativeSupported && !wasmAacRegistered) {
+    const { registerAacEncoder } = await import("@mediabunny/aac-encoder");
+    registerAacEncoder();
+    wasmAacRegistered = true;
+  }
+  return nativeSupported;
+}
+
 async function encodeWithWasmAacFallback(
   pcm: MixedAudioPCM,
   signal?: AbortSignal
 ): Promise<AacEncodeOutput> {
   const mb = await import("mediabunny");
-  if (!wasmAacRegistered) {
-    const { registerAacEncoder } = await import("@mediabunny/aac-encoder");
-    registerAacEncoder();
-    wasmAacRegistered = true;
-  }
+  await ensureMediabunnyAacReady(true);
 
   const sr = pcm.sampleRate === 44100 || pcm.sampleRate === 48000 ? pcm.sampleRate : 48000;
   const ready = resampleStereoPcm(pcm, sr);

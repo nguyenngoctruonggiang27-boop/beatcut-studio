@@ -8,11 +8,10 @@ from pathlib import Path
 from typing import Callable
 
 from assembler.color_filters import build_color_filter_chain
+from assembler.encoder import get_production_h264_args, select_video_encoder
 from bootstrap.ffmpeg_utils import (
-    detect_best_video_encoder,
     find_ffmpeg,
     get_safe_ffmpeg_threads,
-    get_software_h264_args,
     probe_media,
     run_ffmpeg,
 )
@@ -324,8 +323,11 @@ def build_instant_ffmpeg_command(
     else:
         args.append("-an")
 
+    enc_mode = "production" if resolution in ("1080p", "original") else "draft"
     _, enc_args = (
-        ("libx264", get_software_h264_args()) if force_software else detect_best_video_encoder()
+        ("libx264", get_production_h264_args(include_movflags=False))
+        if force_software
+        else select_video_encoder(enc_mode, include_movflags=False)
     )
     args.extend(
         [
@@ -358,7 +360,8 @@ def render_instant_clean_mp4(
         target_fps=target_fps,
         progress_cb=progress_cb,
     )
-    enc_name, _ = detect_best_video_encoder()
+    enc_mode = "production" if resolution in ("1080p", "original") else "draft"
+    enc_name, _ = select_video_encoder(enc_mode, include_movflags=False)
     args = build_instant_ffmpeg_command(
         spec,
         out_file,

@@ -58,8 +58,9 @@
 
             <div class="dropzone" id="dual-audio-dropzone">
               <div class="dz-text" id="dual-audio-label">&#9835; Chọn file nhạc</div>
-              <div class="dz-meta" id="dual-audio-meta">MP3 / WAV / MP4</div>
+              <div class="dz-meta" id="dual-audio-meta">MP3 / WAV / MP4 / MKV</div>
             </div>
+            <div id="dual-audio-track-pills" class="audio-track-pills hidden"></div>
 
             <div class="vault-bar">
               <div class="vault-head">
@@ -189,10 +190,11 @@
             </div>
 
             <div class="dropzone" id="audio-dropzone">
-              <input type="file" id="audio-input" accept="audio/*,.mp3,.wav,.flac,.m4a,.aac,.mp4,.mov,.mkv,.webm" hidden />
+              <input type="file" id="audio-input" accept="audio/*,.mp3,.wav,.flac,.ogg,.opus,.m4a,.mp4,.mov,.mkv,.webm,.flv,.ts" hidden />
               <div class="dz-text" id="audio-label">&#9835; Chọn Nhạc nền</div>
-              <div class="dz-meta" id="audio-meta">MP3 / WAV / MP4</div>
+              <div class="dz-meta" id="audio-meta">MP3 / WAV / MP4 / MKV</div>
             </div>
+            <div id="audio-track-pills" class="audio-track-pills hidden"></div>
 
             <div class="vault-head">
               <div id="music-vault-list" class="vault-list"></div>

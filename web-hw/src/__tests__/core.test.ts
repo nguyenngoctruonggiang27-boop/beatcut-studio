@@ -48,10 +48,12 @@ import {
 import { DEFAULT_USER_SETTINGS, loadUserSettings, saveUserSettings } from "../engine/storage";
 import {
   computeGameAudioTrimWindow,
+  computeStereoRmsAndPeakDb,
   estimateAVOffsetFromSignals,
   mixStereoAudioPCM,
   sanitizeSample,
   scanMusicPCM,
+  stitchAudioChunksToStereo48kPCM,
 } from "../engine/audioEngine";
 
 describe("BeatCut Hardware Edition Core Engine", () => {
@@ -1369,5 +1371,36 @@ describe("BeatCut Hardware Edition Core Engine", () => {
     expect(sChill.glitchAmount).toBe(0);
     expect(sChill.stutterFlash).toBe(0);
     expect(sChill.lightLeak).toBeGreaterThan(0);
+  });
+
+  it("Sprint 1: OBS silence thresholds (-60dB max / -75dB mean) and negative-CTS trimming at 48kHz", () => {
+    const silentL = new Float32Array(4800); // all zeros
+    const silentR = new Float32Array(4800);
+    const quietL = new Float32Array(4800).fill(0.00015); // ~ -76 dBFS
+    const quietR = new Float32Array(4800).fill(0.00015);
+    const loudL = new Float32Array(4800);
+    const loudR = new Float32Array(4800);
+    for (let i = 0; i < 4800; i++) {
+      const v = 0.25 * Math.sin((2 * Math.PI * 100 * i) / 48000);
+      loudL[i] = v;
+      loudR[i] = v;
+    }
+    expect(computeStereoRmsAndPeakDb(silentL, silentR).isSilent).toBe(true);
+    expect(computeStereoRmsAndPeakDb(quietL, quietR).isSilent).toBe(true);
+    const loudStats = computeStereoRmsAndPeakDb(loudL, loudR);
+    expect(loudStats.isSilent).toBe(false);
+    expect(loudStats.meanVolumeDb).toBeGreaterThan(-40);
+
+    // Negative CTS chunks (timestampSec = -0.25, duration = 0.5 at 48kHz) should trim leading 0.25s cleanly
+    const negChunkL = new Float32Array(24000).fill(0.5);
+    const negChunkR = new Float32Array(24000).fill(0.5);
+    negChunkL.fill(0.0, 0, 12000); // pre-roll zeros
+    negChunkR.fill(0.0, 0, 12000);
+    const stitched = stitchAudioChunksToStereo48kPCM([
+      { left: negChunkL, right: negChunkR, sampleRate: 48000, timestampSec: -0.25, durationSec: 0.5 },
+    ]);
+    expect(stitched.sampleRate).toBe(48000);
+    expect(stitched.left.length).toBe(12000);
+    expect(stitched.left[0]).toBeCloseTo(0.5, 2);
   });
 });

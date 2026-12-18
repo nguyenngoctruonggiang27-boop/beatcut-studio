@@ -96,7 +96,7 @@ def test_encoder_detection_and_cloud_fallback(monkeypatch) -> None:
     cloud_name, cloud_args = detect_best_video_encoder()
     assert cloud_name == "libx264"
     assert "superfast" in cloud_args
-    assert "23" in cloud_args
+    assert "21" in cloud_args or "23" in cloud_args
     detect_best_video_encoder.cache_clear()
 
 

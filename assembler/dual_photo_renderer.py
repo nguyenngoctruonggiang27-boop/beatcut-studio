@@ -14,6 +14,7 @@ import cv2
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont, ImageOps
 
+from assembler.encoder import select_video_encoder, windows_encoder_creationflags
 from assembler.lut_generator import get_lut_cube_path
 from bootstrap.ffmpeg_utils import ProcessRegistry, find_ffmpeg, get_safe_ffmpeg_threads, probe_media
 from bootstrap.safe_fs import ensure_dir
@@ -1326,29 +1327,17 @@ def render_dual_photo_mp4(
     else:
         cmd.extend(["-map", "0:v:0", "-an"])
 
+    _, enc_args = select_video_encoder("production", include_movflags=True)
     cmd.extend(
         [
             "-t",
             f"{dur:.4f}",
-            "-c:v",
-            "libx264",
-            "-preset",
-            "superfast",
-            "-crf",
-            "21",
-            "-profile:v",
-            "main",
-            "-level",
-            "4.1",
-            "-pix_fmt",
-            "yuv420p",
-            "-movflags",
-            "+faststart",
+            *enc_args,
             str(out_file),
         ]
     )
 
-    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if os.name == "nt" else 0
+    flags = windows_encoder_creationflags()
     proc = subprocess.Popen(
         cmd,
         stdin=subprocess.PIPE,

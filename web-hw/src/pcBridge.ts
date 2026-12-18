@@ -2,7 +2,9 @@ import { ArrayBufferTarget, Muxer } from "mp4-muxer";
 import {
   audioBufferToMono,
   audioBufferToStereoPCM,
+  computeStereoRmsAndPeakDb,
   decodeAudioFromFile,
+  extractAudioFromMediaFile,
   mixStereoAudioPCM,
 } from "./engine/audioEngine";
 import { analyzeMusicWithGemini } from "./engine/aiMusicDirector";
@@ -383,10 +385,12 @@ export {
   buildTimelineSegments,
   chooseAutoEditRecipe,
   computeCutTimestamps,
+  computeStereoRmsAndPeakDb,
   decodeAudioFromFile,
   deleteFavoriteTrack,
   describeTelemetry,
   detectPureKickTimes,
+  extractAudioFromMediaFile,
   parseCubeLut,
   directEditRecipe,
   evaluateDoubleFlashTransition,

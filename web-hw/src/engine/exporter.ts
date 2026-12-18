@@ -3,7 +3,7 @@ import { parseCubeLut } from "../gpu/cubeParser";
 import { CaptionRenderer } from "../gpu/captionRenderer";
 import { WebGL2ColorProcessor } from "../gpu/colorShader";
 import { PhotoMotionRenderer } from "../gpu/photoMotionShader";
-import { encodePcmToAacLC, type AacEncodeOutput } from "./aacUtils";
+import { encodePcmToAacLC, ensureMediabunnyAacReady, type AacEncodeOutput } from "./aacUtils";
 import { buildGopDecodeRanges, resolveTargetFps } from "./demuxer";
 import { audioBufferToStereoPCM, mixStereoAudioPCM, renderMixedAudioPCM } from "./audioEngine";
 import { computeCutTimestamps } from "./beatChoreographer";
@@ -199,6 +199,7 @@ export async function exportHardwareMp4(opts: ExportOptions): Promise<ExportResu
   let aacOut: AacEncodeOutput | null = null;
   if (hasAnyAudio) {
     onProgress?.({ percent: 2, speedX: 0, message: "Đang trộn PCM 48kHz chống NaN..." });
+    await ensureMediabunnyAacReady(Boolean(opts.forceFallbackAudio));
     const mixedPcm = await renderMixedAudioPCM({
       keepSegments,
       gameAudio: opts.gameAudio,
@@ -216,6 +217,9 @@ export async function exportHardwareMp4(opts: ExportOptions): Promise<ExportResu
       aacOut = await encodePcmToAacLC(mixedPcm, signal, {
         forceFallbackAudio: opts.forceFallbackAudio,
       });
+    }
+    if (!aacOut || aacOut.packets.length === 0) {
+      throw new Error("Lỗi mã hóa âm thanh: Track AAC tạo ra 0 gói audio. Hủy xuất để chống mất tiếng!");
     }
   }
 
@@ -494,8 +498,10 @@ export async function exportDualPhotoVideo(opts: DualPhotoExportOptions): Promis
   const { config: vEncConfig, codecLabel } = await selectVideoEncoderConfig(outW, outH, targetFps, bitrate);
 
   let aacOut: AacEncodeOutput | null = null;
-  if (opts.musicAudio && opts.musicVolume > 0.001) {
+  const hasMusicAudio = Boolean(opts.musicAudio && opts.musicVolume > 0.001);
+  if (hasMusicAudio && opts.musicAudio) {
     onProgress?.({ percent: 3, speedX: 0, message: "Đang trộn nhạc nền 48kHz..." });
+    await ensureMediabunnyAacReady(Boolean(opts.forceFallbackAudio));
     const musicPCM = audioBufferToStereoPCM(opts.musicAudio);
     const mixed = mixStereoAudioPCM({
       keepSegments: [{ start: 0, end: durationSec, label: "clean" }],
@@ -517,6 +523,9 @@ export async function exportDualPhotoVideo(opts: DualPhotoExportOptions): Promis
       aacOut = await encodePcmToAacLC(mixed, signal, {
         forceFallbackAudio: opts.forceFallbackAudio,
       });
+    }
+    if (!aacOut || aacOut.packets.length === 0) {
+      throw new Error("Lỗi mã hóa âm thanh: Track AAC tạo ra 0 gói audio. Hủy xuất để chống mất tiếng!");
     }
   }
   if (signal?.aborted) throw new Error("Đã hủy xuất video.");

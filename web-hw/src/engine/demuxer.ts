@@ -161,27 +161,35 @@ export async function demuxMp4File(
     throw new Error("Không trích xuất được mẫu khung hình nào từ video.");
   }
 
-  // Normalize CTS baseline so timeline always begins cleanly at 0 without losing VFR spacing
+  // Normalize CTS baseline so timeline always begins cleanly at 0 even for OBS Hybrid MP4 with negative CTS
   let minCts = Infinity;
-  let maxCtsEnd = 0;
-  const tsScale = collected[0].timescale || 90000;
+  let maxCtsEnd = -Infinity;
+  const firstScale = collected[0]?.timescale;
+  const tsScale = Number.isFinite(firstScale) && firstScale > 0 ? firstScale : 90000;
   for (const s of collected) {
+    if (!Number.isFinite(s.cts)) continue;
     if (s.cts < minCts) minCts = s.cts;
-    if (s.cts + s.duration > maxCtsEnd) maxCtsEnd = s.cts + s.duration;
+    const dur = Number.isFinite(s.duration) ? s.duration : 0;
+    if (s.cts + dur > maxCtsEnd) maxCtsEnd = s.cts + dur;
   }
+  if (!Number.isFinite(minCts)) minCts = 0;
+  if (!Number.isFinite(maxCtsEnd) || maxCtsEnd < minCts) maxCtsEnd = minCts;
 
   const samples: DemuxedSample[] = collected.map((s) => {
-    const scale = s.timescale || tsScale;
+    const scale = Number.isFinite(s.timescale) && s.timescale > 0 ? s.timescale : tsScale;
+    const rawCts = Number.isFinite(s.cts) ? s.cts : minCts;
+    const rawDur = Number.isFinite(s.duration) && s.duration > 0 ? s.duration : Math.round(scale / 30);
     return {
       data: s.data,
-      timestampUs: Math.max(0, Math.round(((s.cts - minCts) / scale) * 1_000_000)),
-      durationUs: Math.max(1, Math.round((s.duration / scale) * 1_000_000)),
+      timestampUs: Math.max(0, Math.round(((rawCts - minCts) / scale) * 1_000_000)),
+      durationUs: Math.max(1, Math.round((rawDur / scale) * 1_000_000)),
       isKeyframe: Boolean(s.is_sync),
     };
   });
 
   const computedDur = (maxCtsEnd - minCts) / tsScale;
-  const durationSec = computedDur > 0.1 ? computedDur : meta.durationSec;
+  const safeMetaDur = Number.isFinite(meta.durationSec) && meta.durationSec > 0 ? meta.durationSec : 0;
+  const durationSec = computedDur > 0.1 ? computedDur : safeMetaDur;
   const realFps = durationSec > 0 ? Math.min(240, Math.max(1, samples.length / durationSec)) : 30;
 
   onProgress?.(100, `Đã nạp track ${meta.width}x${meta.height} @ ${realFps.toFixed(1)}fps (${samples.length} frames)`);

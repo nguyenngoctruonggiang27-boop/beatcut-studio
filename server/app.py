@@ -47,7 +47,7 @@ from assembler.styles import STYLE_PRESETS
 from bootstrap.ffmpeg_utils import ProcessRegistry, ProbeResult, find_ffmpeg, probe_media, run_ffmpeg
 from bootstrap.safe_fs import PROJECT_ROOT, ensure_dir, safe_delete_temp
 from bootstrap.shortcut import create_desktop_shortcut
-from beat_engine.analyzer import analyze_beats, extract_audio_to_wav
+from beat_engine.analyzer import analyze_beats
 from beat_engine.music_scanner import scan_music_smart
 from core.models import (
     AspectMode,
@@ -71,6 +71,7 @@ from detector.banner_cutter import (
     invert_bad_to_keep_segments,
 )
 from detector.fusion import detect_highlights
+from detector.obs_audio_ingest import ObsAudioProbeReport, extract_clean_wav, probe_audio_tracks
 from detector.template_grabber import grab_frame_jpeg, list_presets, load_preset, save_roi_preset
 from server.sessions import JobQueue, SessionData, SessionManager
 from server.tunnel import TunnelManager, get_lan_ip, make_qr_svg
@@ -81,7 +82,7 @@ UPLOADS_DIR = PROJECT_ROOT / "temp_work" / "uploads"
 WEB_PROXY_DIR = PROJECT_ROOT / "temp_work" / "web_proxies"
 EXPORTS_DIR = PROJECT_ROOT / "exports"
 EXTRACTED_AUDIO_DIR = EXPORTS_DIR / "extracted_audio"
-VIDEO_CONTAINER_EXTS = {".mp4", ".mov", ".mkv", ".webm", ".avi"}
+VIDEO_CONTAINER_EXTS = {".mp4", ".mov", ".mkv", ".webm", ".avi", ".flv", ".ts", ".m4v"}
 BROWSER_SAFE_VCODECS = {"h264", "avc1", "vp8", "vp9"}
 BROWSER_SAFE_ACODECS = {"aac", "mp3", "opus", "vorbis", "pcm_s16le"}
 MAX_UPLOAD_BYTES = int(os.environ.get("MAX_UPLOAD_MB", "250")) * 1024 * 1024
@@ -692,34 +693,45 @@ def _prepare_audio_source(
     display_name: str,
     *,
     cleanup_src_on_extract: bool,
-) -> tuple[Path, MediaInfo, bool]:
-    """Validate audio stream and extract clean 44.1kHz stereo WAV if source is a video container."""
+    track_index: int | str = "auto",
+) -> tuple[Path, MediaInfo, bool, ObsAudioProbeReport, int | str]:
+    """Probe all audio tracks and extract clean 48kHz stereo WAV for video/multi-track sources."""
     probe = probe_media(src_path)
-    if not probe.has_audio:
+    try:
+        report = probe_audio_tracks(src_path)
+    except ValueError:
         if cleanup_src_on_extract:
             safe_delete_temp(src_path)
-        raise ValueError("File không có track âm thanh (silent/no audio). Vui lòng chọn file có tiếng!")
+        raise
 
     is_video_source = src_path.suffix.lower() in VIDEO_CONTAINER_EXTS or probe.has_video
-    if is_video_source:
+    is_multi_track = len(report.tracks) >= 2
+    explicit_track = str(track_index).strip().lower() not in ("", "auto")
+    if is_video_source or is_multi_track or explicit_track:
         ensure_dir(EXTRACTED_AUDIO_DIR)
         wav_name = f"{uuid.uuid4().hex[:8]}_{Path(display_name).stem}_extracted.wav"
         wav_path = EXTRACTED_AUDIO_DIR / wav_name
-        extract_audio_to_wav(src_path, wav_path)
-        if cleanup_src_on_extract:
+        out_wav, report, selected_track = extract_clean_wav(
+            src_path,
+            wav_path,
+            track_index=track_index,
+            probe_report=report,
+        )
+        # Keep source container alive when >=2 audible tracks (or >=2 tracks) so /api/extract-audio can switch tracks
+        if cleanup_src_on_extract and len(report.audible_track_indices) < 2 and len(report.tracks) < 2:
             safe_delete_temp(src_path)
-        wprobe = probe_media(wav_path)
+        wprobe = probe_media(out_wav)
         info = MediaInfo(
-            path=str(wav_path),
+            path=str(out_wav),
             duration_sec=wprobe.duration_sec or probe.duration_sec,
             width=0,
             height=0,
             fps=0.0,
             is_vfr=False,
             has_audio=True,
-            sample_rate=wprobe.sample_rate or 44100,
+            sample_rate=wprobe.sample_rate or 48000,
         )
-        return wav_path, info, True
+        return out_wav, info, True, report, selected_track
 
     info = MediaInfo(
         path=str(src_path),
@@ -731,23 +743,11 @@ def _prepare_audio_source(
         has_audio=True,
         sample_rate=probe.sample_rate or 44100,
     )
-    return src_path, info, False
+    return src_path, info, False, report, report.selected_track_index
 
 
-@app.post("/api/upload")
-async def upload_media(
-    request: Request,
-    kind: str = Form(...),
-    file: UploadFile = File(...),
-) -> dict[str, Any]:
-    if kind not in ("video", "audio"):
-        raise HTTPException(status_code=400, detail="kind phải là 'video' hoặc 'audio'")
-    sess = _get_session(request)
-    sid = sess.session_id
-    ensure_dir(sess.uploads_dir)
-    safe_name = _safe_filename(file.filename or "upload.bin")
-    dest = sess.uploads_dir / f"{uuid.uuid4().hex[:8]}_{safe_name}"
-
+async def _save_upload_file_to_dest(file: UploadFile, dest: Path) -> None:
+    """Stream an UploadFile to disk while enforcing MAX_UPLOAD_BYTES."""
     written = 0
     try:
         with open(dest, "wb") as out:
@@ -767,6 +767,83 @@ async def upload_media(
         await file.close()
         raise
     await file.close()
+
+
+async def _finalize_audio_ingest(
+    sess: SessionData,
+    *,
+    audio_path: Path,
+    info: MediaInfo,
+    extracted: bool,
+    report: ObsAudioProbeReport,
+    selected_track: int | str,
+    display_name: str,
+    source_path: Path | None,
+    source_media_id: str | None = None,
+) -> dict[str, Any]:
+    """Register ingested/extracted audio, run smart music scan, and build unified API response."""
+    sid = sess.session_id
+    mid = state.register_media(audio_path, sid=sid)
+    src_mid = source_media_id
+    if src_mid is None:
+        if extracted:
+            if source_path is not None and source_path.is_file():
+                src_mid = state.register_media(source_path, sid=sid)
+        else:
+            src_mid = mid
+
+    sess.audio_id = mid
+    sess.audio_info = info
+    scan = await asyncio.to_thread(scan_music_smart, audio_path)
+    sess.music_scan = scan
+    if sid == "default":
+        state.audio_id = mid
+        state.audio_info = info
+        state.music_scan = scan
+
+    track_label = "gộp (mix)" if selected_track == "mix" else f"Track {int(selected_track) + 1}"
+    if extracted:
+        state.add_log(
+            f"Đã tách nhạc WAV 48kHz ({track_label}) từ '{display_name}' -> hết im lặng {scan.silence_end_sec:.1f}s, đoạn sung {scan.hype_drop_start_sec:.1f}s.",
+            sid=sid,
+        )
+    else:
+        state.add_log(
+            f"Đã nạp nhạc: {display_name} -> hết im lặng {scan.silence_end_sec:.1f}s, đoạn sung {scan.hype_drop_start_sec:.1f}s.",
+            sid=sid,
+        )
+
+    return {
+        "media_id": mid,
+        "source_media_id": src_mid,
+        "filename": audio_path.name if extracted else display_name,
+        "media_url": f"/api/media/{mid}",
+        "extracted_from_video": extracted,
+        "audio_tracks": [t.to_dict() for t in report.tracks],
+        "audible_track_indices": list(report.audible_track_indices),
+        "selected_track_index": selected_track,
+        "all_silent": report.all_silent,
+        "session_id": sid,
+        "music_scan": scan.model_dump(),
+        "info": info.model_dump(),
+    }
+
+
+@app.post("/api/upload")
+async def upload_media(
+    request: Request,
+    kind: str = Form(...),
+    file: UploadFile = File(...),
+) -> dict[str, Any]:
+    if kind not in ("video", "audio"):
+        raise HTTPException(status_code=400, detail="kind phải là 'video' hoặc 'audio'")
+    sess = _get_session(request)
+    sid = sess.session_id
+    ensure_dir(sess.uploads_dir)
+    safe_name = _safe_filename(file.filename or "upload.bin")
+    dest = sess.uploads_dir / f"{uuid.uuid4().hex[:8]}_{safe_name}"
+
+    await _save_upload_file_to_dest(file, dest)
 
     if kind == "video":
         try:
@@ -821,7 +898,7 @@ async def upload_media(
         }
 
     try:
-        audio_path, info, extracted = await asyncio.to_thread(
+        audio_path, info, extracted, report, selected_track = await asyncio.to_thread(
             _prepare_audio_source,
             dest,
             safe_name,
@@ -833,35 +910,112 @@ async def upload_media(
         safe_delete_temp(dest)
         raise HTTPException(status_code=400, detail=f"Không thể nạp/tách âm thanh từ file: {exc}") from exc
 
-    mid = state.register_media(audio_path, sid=sid)
-    sess.audio_id = mid
-    sess.audio_info = info
-    scan = await asyncio.to_thread(scan_music_smart, audio_path)
-    sess.music_scan = scan
-    if sid == "default":
-        state.audio_id = mid
-        state.audio_info = info
-        state.music_scan = scan
-    if extracted:
-        state.add_log(
-            f"Đã tách nhạc WAV từ '{safe_name}' -> hết im lặng {scan.silence_end_sec:.1f}s, đoạn sung {scan.hype_drop_start_sec:.1f}s.",
-            sid=sid,
-        )
+    payload = await _finalize_audio_ingest(
+        sess,
+        audio_path=audio_path,
+        info=info,
+        extracted=extracted,
+        report=report,
+        selected_track=selected_track,
+        display_name=safe_name,
+        source_path=dest,
+    )
+    payload["kind"] = kind
+    return payload
+
+
+@app.post("/api/extract-audio")
+async def extract_audio_endpoint(request: Request) -> dict[str, Any]:
+    """Extract clean 48kHz stereo WAV from uploaded file or existing source_media_id, with track selection."""
+    sess = _get_session(request)
+    content_type = (request.headers.get("content-type") or "").lower()
+    upload_file: UploadFile | None = None
+    source_media_id: str | None = request.query_params.get("source_media_id")
+    track_index: int | str = request.query_params.get("track_index") or "auto"
+
+    if "application/json" in content_type:
+        try:
+            body = await request.json()
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"JSON không hợp lệ: {exc}") from exc
+        if not isinstance(body, dict):
+            raise HTTPException(status_code=400, detail="Payload JSON phải là object.")
+        if body.get("source_media_id"):
+            source_media_id = str(body["source_media_id"])
+        if body.get("track_index") is not None:
+            track_index = body["track_index"]
     else:
-        state.add_log(
-            f"Đã nạp nhạc: {safe_name} -> hết im lặng {scan.silence_end_sec:.1f}s, đoạn sung {scan.hype_drop_start_sec:.1f}s.",
-            sid=sid,
+        form = await request.form()
+        raw_file = form.get("file")
+        if raw_file is not None and hasattr(raw_file, "read") and getattr(raw_file, "filename", ""):
+            upload_file = raw_file  # type: ignore[assignment]
+        if form.get("source_media_id"):
+            source_media_id = str(form.get("source_media_id"))
+        if form.get("track_index") is not None and str(form.get("track_index")).strip() != "":
+            track_index = str(form.get("track_index"))
+
+    if upload_file is not None:
+        ensure_dir(sess.uploads_dir)
+        safe_name = _safe_filename(upload_file.filename or "upload.bin")
+        dest = sess.uploads_dir / f"{uuid.uuid4().hex[:8]}_{safe_name}"
+        await _save_upload_file_to_dest(upload_file, dest)
+        try:
+            audio_path, info, extracted, report, selected_track = await asyncio.to_thread(
+                _prepare_audio_source,
+                dest,
+                safe_name,
+                cleanup_src_on_extract=False,
+                track_index=track_index,
+            )
+        except ValueError as exc:
+            safe_delete_temp(dest)
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except Exception as exc:
+            safe_delete_temp(dest)
+            raise HTTPException(status_code=400, detail=f"Không thể tách âm thanh từ file: {exc}") from exc
+
+        return await _finalize_audio_ingest(
+            sess,
+            audio_path=audio_path,
+            info=info,
+            extracted=extracted,
+            report=report,
+            selected_track=selected_track,
+            display_name=safe_name,
+            source_path=dest,
         )
-    return {
-        "media_id": mid,
-        "kind": kind,
-        "filename": audio_path.name if extracted else safe_name,
-        "media_url": f"/api/media/{mid}",
-        "extracted_from_video": extracted,
-        "session_id": sid,
-        "music_scan": scan.model_dump(),
-        "info": info.model_dump(),
-    }
+
+    if source_media_id:
+        src_path = _resolve_media_path(sess, source_media_id)
+        if src_path is None or not src_path.is_file():
+            raise HTTPException(status_code=404, detail="Không tìm thấy file nguồn để tách/đổi track âm thanh.")
+        safe_name = src_path.name
+        try:
+            audio_path, info, extracted, report, selected_track = await asyncio.to_thread(
+                _prepare_audio_source,
+                src_path,
+                safe_name,
+                cleanup_src_on_extract=False,
+                track_index=track_index,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Không thể tách track âm thanh: {exc}") from exc
+
+        return await _finalize_audio_ingest(
+            sess,
+            audio_path=audio_path,
+            info=info,
+            extracted=extracted,
+            report=report,
+            selected_track=selected_track,
+            display_name=safe_name,
+            source_path=src_path,
+            source_media_id=source_media_id,
+        )
+
+    raise HTTPException(status_code=400, detail="Cần gửi file upload hoặc source_media_id.")
 
 
 @app.post("/api/load-local")
@@ -900,7 +1054,7 @@ async def load_local(req: LocalLoadReq) -> dict[str, Any]:
         }
 
     try:
-        audio_path, info, extracted = await asyncio.to_thread(
+        audio_path, info, extracted, report, selected_track = await asyncio.to_thread(
             _prepare_audio_source,
             p,
             p.name,
@@ -912,16 +1066,22 @@ async def load_local(req: LocalLoadReq) -> dict[str, Any]:
         raise HTTPException(status_code=400, detail=f"Không thể nạp/tách âm thanh từ file: {exc}") from exc
 
     mid = state.register_media(audio_path)
+    src_mid = state.register_media(p) if extracted else mid
     state.audio_id = mid
     state.audio_info = info
     scan = await asyncio.to_thread(scan_music_smart, audio_path)
     state.music_scan = scan
     return {
         "media_id": mid,
+        "source_media_id": src_mid,
         "kind": req.kind,
         "filename": audio_path.name if extracted else p.name,
         "media_url": f"/api/media/{mid}",
         "extracted_from_video": extracted,
+        "audio_tracks": [t.to_dict() for t in report.tracks],
+        "audible_track_indices": list(report.audible_track_indices),
+        "selected_track_index": selected_track,
+        "all_silent": report.all_silent,
         "music_scan": scan.model_dump(),
         "info": info.model_dump(),
     }
@@ -1794,7 +1954,7 @@ async def api_dual_photo_export(
             raw_aud = job_dir / _safe_filename(audio_file.filename or "music.wav")
             with open(raw_aud, "wb") as f:
                 f.write(await audio_file.read())
-            audio_p, _, _ = await asyncio.to_thread(
+            audio_p, _, _, _, _ = await asyncio.to_thread(
                 _prepare_audio_source, raw_aud, raw_aud.name, cleanup_src_on_extract=True
             )
         elif audio_id:
