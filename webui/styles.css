@@ -542,6 +542,13 @@ body.mobile-client .pc-only {
   color: var(--accent);
 }
 
+.pc-capcut-config {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 4px;
+}
+
 .btn-export-primary {
   position: relative;
   overflow: hidden;

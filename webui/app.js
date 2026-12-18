@@ -1836,6 +1836,83 @@
     }
   }
 
+  async function exportDualToCapCutDraft() {
+    const effTopFile = appState.topFile || appState.bottomFile;
+    const effBotFile = appState.bottomFile || appState.topFile;
+    if (!effTopFile || !effBotFile) {
+      showToast("Hãy chọn ít nhất 1 ảnh trước khi xuất sang CapCut PC!", true);
+      return;
+    }
+    const btn = $("btn-dual-export-capcut");
+    const origText = btn ? btn.textContent : "Xuất sang CapCut PC";
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = "Đang bơm nháp CapCut PC...";
+    }
+    const diagEl = $("dual-export-diag");
+    if (diagEl) {
+      diagEl.classList.remove("hidden", "error");
+      diagEl.textContent = "Đang đóng gói keyframe Cubic Out & Cap UTF-16 cho CapCut PC...";
+    }
+    try {
+      const fd = new FormData();
+      fd.append("mode", "dual");
+      fd.append("top_image", effTopFile);
+      fd.append("bottom_image", effBotFile);
+      if (appState.audioId) {
+        fd.append("audio_id", appState.audioId);
+      } else if (appState.musicRawBuffer) {
+        fd.append(
+          "audio_file",
+          new File([appState.musicRawBuffer.slice(0)], appState.musicFilename || "music.mp3", {
+            type: appState.musicMimeType || "audio/mpeg",
+          })
+        );
+      }
+      fd.append("music_start_offset", String(Number(appState.dualMusicStartOffset || 0)));
+      fd.append("clip_duration", String(Number(appState.dualDurationSec || 20)));
+      fd.append("drop_time", String(Number(appState.dualDropTime || 6)));
+      fd.append("kick_times_json", JSON.stringify(appState.dualKickTimes || []));
+      if (appState.dualRecipe) {
+        fd.append("recipe_json", JSON.stringify(appState.dualRecipe));
+      }
+      if (appState.dualCaptions.length > 0 && getPcFxToggles().caption) {
+        fd.append("captions_json", JSON.stringify(appState.dualCaptions));
+      }
+      const rootOverride = ($("pc-capcut-root")?.value || "").trim();
+      if (rootOverride) fd.append("capcut_root", rootOverride);
+
+      const resp = await fetch("/api/export-capcut-draft", {
+        method: "POST",
+        headers: { "X-Session-ID": appState.sessionId },
+        body: fd,
+      });
+      const res = await resp.json().catch(() => ({}));
+      if (!resp.ok) {
+        throw new Error(res.detail || `Lỗi bơm CapCut PC HTTP ${resp.status}`);
+      }
+      const st = res.stats || {};
+      const msg = `CapCut PC "${res.draft_name}" · ${st.keyframe_count || 0} KF · ${st.overlay_count || 0} Overlay/FX · ${st.caption_count || 0} Cap`;
+      if (diagEl) diagEl.textContent = msg;
+      showToast(`Đã bơm nháp CapCut PC: "${res.draft_name}"`);
+      if (res.warning) {
+        showToast(res.warning, true);
+      }
+    } catch (err) {
+      const m = err?.message || String(err);
+      if (diagEl) {
+        diagEl.textContent = `Lỗi xuất CapCut PC: ${m}`;
+        diagEl.classList.add("error");
+      }
+      showToast(m, true);
+    } finally {
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = origText;
+      }
+    }
+  }
+
   async function exportCapCut() {
     if (!appState.timeline || !appState.timeline.segments.length) {
       showToast("Chưa quét cắt banner để xuất sang CapCut PC!", true);
@@ -1951,6 +2028,20 @@
         showToast(`Lỗi WebGL2 2 Ảnh: ${err.message}`, true);
       }
     }
+    apiJson("/api/capcut/env")
+      .then((ccEnv) => {
+        if ($("pc-capcut-root") && ccEnv.capcut_root && !$("pc-capcut-root").value) {
+          $("pc-capcut-root").value = ccEnv.capcut_root;
+        }
+        if ($("pc-capcut-harvest-status") && ccEnv.catalog_summary) {
+          const cs = ccEnv.catalog_summary;
+          if (cs.free_effects > 0 || cs.free_transitions > 0) {
+            $("pc-capcut-harvest-status").textContent = `Catalog cục bộ: ${cs.free_effects} FX + ${cs.free_transitions} chuyển cảnh Free`;
+          }
+        }
+      })
+      .catch(() => {});
+
     apiJson("/api/ai/config")
       .then((dsCfg) => {
         if ($("ds-base-url") && dsCfg.baseUrl) $("ds-base-url").value = dsCfg.baseUrl;
@@ -2971,6 +3062,32 @@
     $("btn-save-video").addEventListener("click", saveVideoToDevice);
     $("btn-mobile-save").addEventListener("click", saveVideoToDevice);
     $("btn-export-capcut").addEventListener("click", exportCapCut);
+    $("btn-dual-export-capcut")?.addEventListener("click", exportDualToCapCutDraft);
+    $("btn-capcut-harvest")?.addEventListener("click", async () => {
+      const btn = $("btn-capcut-harvest");
+      btn.disabled = true;
+      btn.textContent = "Đang quét dự án mẫu CapCut...";
+      try {
+        const res = await apiJson("/api/capcut/harvest-template", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ capcut_root: ($("pc-capcut-root")?.value || "").trim() || null }),
+        });
+        const statusMsg =
+          res.status === "ok"
+            ? `Đã thu hoạch ${res.free_effects_count || 0} FX + ${res.free_transitions_count || 0} chuyển cảnh Free từ "${res.template_name || "mẫu"}"`
+            : res.detail || "Không tìm thấy dự án mẫu CapCut hợp lệ (hoặc đã mã hóa).";
+        if ($("pc-capcut-harvest-status")) $("pc-capcut-harvest-status").textContent = statusMsg;
+        showToast(statusMsg, res.status !== "ok");
+      } catch (err) {
+        const msg = err.message || String(err);
+        if ($("pc-capcut-harvest-status")) $("pc-capcut-harvest-status").textContent = msg;
+        showToast(msg, true);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "Quét hiệu ứng từ 1 dự án mẫu CapCut";
+      }
+    });
     $("btn-open-capcut").addEventListener("click", async () => {
       try {
         await apiJson("/api/capcut/open", { method: "POST" });

@@ -172,6 +172,7 @@
               <span class="btn-prog-fill" id="dual-btn-prog-fill"></span>
               <span class="btn-prog-label" id="dual-btn-label">Xuất MP4 1080p</span>
             </button>
+            <button class="btn btn-secondary btn-sm btn-full pc-only" id="btn-dual-export-capcut" type="button">Xuất sang CapCut PC</button>
             <div class="audio-diag hidden" id="dual-export-diag"></div>
           </section>
         </div>
@@ -494,6 +495,12 @@
           <div class="vault-head">
             <button class="btn btn-ghost btn-xs" id="btn-capcut-luts" type="button">Quét LUT CapCut PC</button>
             <select id="capcut-lut-select" class="input-select hidden" style="flex:1"></select>
+          </div>
+          <div class="pc-only pc-capcut-config">
+            <label class="field-label" for="pc-capcut-root">Thư mục nháp CapCut PC</label>
+            <input type="text" id="pc-capcut-root" class="input-select" placeholder="%LOCALAPPDATA%\CapCut\User Data\Projects\com.lveditor.draft" />
+            <button class="btn btn-ghost btn-xs" id="btn-capcut-harvest" type="button">Quét hiệu ứng từ 1 dự án mẫu CapCut</button>
+            <span class="dz-meta" id="pc-capcut-harvest-status">Chưa quét mẫu (mặc định dùng Overlay đen miễn phí)</span>
           </div>
           <div class="weight-row">
             <span>Độ đậm màu</span>

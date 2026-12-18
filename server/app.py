@@ -33,7 +33,13 @@ from assembler.capcut_injector import (
     detect_capcut_draft_root,
     detect_capcut_exe,
     inject_capcut_draft,
+    inject_dual_photo_capcut_draft,
     open_capcut_pc,
+)
+from assembler.capcut_schema import (
+    detect_capcut_environment,
+    inspect_local_capcut_template,
+    load_capcut_free_catalog,
 )
 from assembler.color_filters import build_color_filter_chain
 from assembler.dual_photo_renderer import (
@@ -2266,6 +2272,175 @@ async def api_dual_photo_export(
         "output_path": str(out_path),
         "engine": "ffmpeg_pc",
     }
+
+
+@app.get("/api/capcut/env")
+async def api_capcut_env(request: Request, capcut_root: str | None = None) -> dict[str, Any]:
+    _require_local_request(request)
+    env = await asyncio.to_thread(detect_capcut_environment, capcut_root or None)
+    cat = await asyncio.to_thread(load_capcut_free_catalog)
+    return {
+        "capcut_root": env.get("root", ""),
+        "capcut_running": bool(env.get("capcut_running")),
+        "warning": env.get("warning", ""),
+        "exe_path": env.get("exe_path", ""),
+        "uses_draft_info": bool(env.get("uses_draft_info")),
+        "draft_count": len(env.get("draft_folders") or []),
+        "catalog_summary": {
+            "free_effects": len(cat.get("free_effects") or []),
+            "free_transitions": len(cat.get("free_transitions") or []),
+        },
+    }
+
+
+@app.post("/api/capcut/harvest-template")
+async def api_capcut_harvest_template(
+    request: Request,
+    body: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    _require_local_request(request)
+    payload = body or {}
+    raw_tpl = str(payload.get("template_path") or "").strip()
+    raw_root = str(payload.get("capcut_root") or "").strip() or None
+
+    if raw_tpl:
+        target = Path(raw_tpl)
+        res = await asyncio.to_thread(inspect_local_capcut_template, target)
+        res["template_name"] = target.name
+        return res
+
+    env = await asyncio.to_thread(detect_capcut_environment, raw_root)
+    folders = list(env.get("draft_folders") or [])
+    if not folders:
+        return {
+            "status": "missing",
+            "encrypted": False,
+            "detail": f"Chưa có dự án mẫu nào trong {env.get('root', '')}.",
+        }
+
+    # Prefer healthy templates with newest mtime
+    valid_candidates = [f for f in folders if f.get("health") == "ok" and Path(f["path"]).is_dir()]
+    if not valid_candidates:
+        first_health = folders[0]
+        res = await asyncio.to_thread(inspect_local_capcut_template, first_health["path"])
+        res["template_name"] = first_health["name"]
+        return res
+
+    valid_candidates.sort(key=lambda f: Path(f["path"]).stat().st_mtime, reverse=True)
+    chosen = valid_candidates[0]
+    res = await asyncio.to_thread(inspect_local_capcut_template, chosen["path"])
+    res["template_name"] = chosen["name"]
+    return res
+
+
+@app.post("/api/export-capcut-draft")
+async def api_export_capcut_draft(
+    request: Request,
+    mode: str = Form("dual"),
+    project_name: str = Form(""),
+    capcut_root: str = Form(""),
+    top_image: UploadFile | None = File(None),
+    bottom_image: UploadFile | None = File(None),
+    extra_images: list[UploadFile] | None = File(None),
+    audio_file: UploadFile | None = File(None),
+    audio_id: str = Form(""),
+    music_start_offset: float = Form(0.0),
+    clip_duration: float = Form(20.0),
+    drop_time: float = Form(6.0),
+    kick_times_json: str = Form("[]"),
+    recipe_json: str = Form(""),
+    captions_json: str = Form(""),
+) -> dict[str, Any]:
+    _require_local_request(request)
+    root_override = capcut_root.strip() or None
+
+    if mode.strip().lower() == "highlight":
+        sess = _get_session(request)
+        sid = sess.session_id
+        spec = sess.timeline_spec if sid != "default" else (sess.timeline_spec or state.timeline_spec)
+        if spec is None or not spec.segments:
+            raise HTTPException(status_code=400, detail="Timeline Highlight trống, hãy phân tích trước khi xuất CapCut PC.")
+        try:
+            result = await asyncio.to_thread(
+                inject_capcut_draft,
+                spec,
+                capcut_root=root_override,
+                project_name=project_name.strip() or spec.project_name,
+            )
+            return result
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+    sess = _get_session(request)
+    sid = sess.session_id
+    job_dir = (sess.uploads_dir if sid != "default" else UPLOADS_DIR) / f"ccdual_{uuid.uuid4().hex[:8]}"
+    ensure_dir(job_dir)
+    try:
+        photo_paths: list[Path] = []
+        for idx, up in enumerate([top_image, bottom_image, *(extra_images or [])[:3]]):
+            if up is None:
+                continue
+            raw_bytes = await up.read()
+            if not raw_bytes:
+                continue
+            ext = Path(up.filename or f"photo_{idx}.png").suffix or ".png"
+            dst_img = job_dir / f"src_photo_{idx:02d}{ext}"
+            dst_img.write_bytes(raw_bytes)
+            photo_paths.append(dst_img)
+        if not photo_paths:
+            raise HTTPException(status_code=400, detail="Cần ít nhất 1 ảnh để xuất nháp CapCut PC.")
+
+        resolved_audio: Path | None = None
+        if audio_file is not None:
+            raw_aud = await audio_file.read()
+            if raw_aud:
+                ext = Path(audio_file.filename or "music.wav").suffix or ".wav"
+                dst_aud = job_dir / f"src_audio{ext}"
+                dst_aud.write_bytes(raw_aud)
+                resolved_audio = dst_aud
+        elif audio_id.strip():
+            reg = _resolve_media_path(sess, audio_id.strip())
+            if reg is not None and reg.is_file():
+                resolved_audio = reg
+
+        try:
+            parsed_kicks = [float(x) for x in json.loads(kick_times_json or "[]")]
+        except Exception:
+            parsed_kicks = []
+        try:
+            parsed_recipe = json.loads(recipe_json) if recipe_json.strip() else None
+        except Exception:
+            parsed_recipe = None
+        try:
+            parsed_captions = json.loads(captions_json) if captions_json.strip() else None
+        except Exception:
+            parsed_captions = None
+
+        result = await asyncio.to_thread(
+            inject_dual_photo_capcut_draft,
+            photo_paths=photo_paths,
+            audio_path=resolved_audio,
+            music_start_offset=float(music_start_offset),
+            clip_duration_sec=float(clip_duration),
+            drop_time=float(drop_time),
+            kick_times=parsed_kicks,
+            recipe=parsed_recipe,
+            captions=parsed_captions,
+            capcut_root=root_override,
+            project_name=project_name.strip() or "BeatCut_2Anh",
+        )
+        state.add_log(
+            f"Đã bơm nháp CapCut PC '{result['draft_name']}' ({result['stats']['keyframe_count']} KF, Free only).",
+            sid=sid,
+        )
+        return result
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Lỗi bơm nháp CapCut PC: {exc}") from exc
+    finally:
+        if job_dir.exists():
+            safe_delete_temp(job_dir)
 
 
 @app.post("/api/export/capcut")
