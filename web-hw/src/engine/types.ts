@@ -415,10 +415,11 @@ export interface EditRecipe {
   mainMotionStyle: "plus_drift" | "slow_float" | "kick_pulse" | "tilt_zoom" | "grid_cycle";
   photo1Filter: ColorFilterId;
   photo2Filter: Photo2FilterMode;
+  exposureEv?: number;
   overlays: EditRecipeOverlays;
   motionParams: EditRecipeMotion;
   captionStyle: "two_line_tilde" | "none";
-  source?: "offline" | "deepseek";
+  source?: "offline" | "deepseek" | "qwen";
 }
 
 export interface CaptionCue {

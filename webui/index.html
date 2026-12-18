@@ -573,15 +573,40 @@
         </div>
 
         <div class="adv-section">
-          <span class="step-title">AI Director (DeepSeek / Gemini) &amp; Nhật ký</span>
-          <input type="password" id="ds-api-key" class="input-select" placeholder="DeepSeek API Key (.env.local / localStorage)" autocomplete="off" />
-          <input type="text" id="ds-base-url" class="input-select" placeholder="https://api.deepseek.com/v1" value="https://api.deepseek.com/v1" />
-          <input type="text" id="ds-model" class="input-select" placeholder="deepseek-chat" value="deepseek-chat" />
+          <span class="step-title">AI Director (Qwen / Router) &amp; Neural PC</span>
+          <div id="ai-preset-bar" class="ai-preset-bar">
+            <button type="button" class="btn btn-ghost btn-xs active" data-ai-preset="flash">Qwen Flash</button>
+            <button type="button" class="btn btn-ghost btn-xs" data-ai-preset="max">Qwen Max</button>
+            <button type="button" class="btn btn-ghost btn-xs" data-ai-preset="max_preview">Max Preview</button>
+            <button type="button" class="btn btn-ghost btn-xs" data-ai-preset="custom">Tùy chỉnh</button>
+          </div>
+          <input type="text" id="ds-base-url" class="input-select" placeholder="https://dashscope-intl.aliyuncs.com/compatible-mode/v1" value="https://dashscope-intl.aliyuncs.com/compatible-mode/v1" />
+          <input type="password" id="ds-api-key" class="input-select" placeholder="API Key (.env.local / Router Free)" autocomplete="off" />
+          <input type="text" id="ds-model" class="input-select" placeholder="qwen-flash" value="qwen-flash" />
+          <label class="toggle-line" for="ds-vision-enabled"><input type="checkbox" id="ds-vision-enabled" checked /><span>Gửi ảnh mẫu cho AI (Vision)</span></label>
           <div class="vault-head">
             <button class="btn btn-ghost btn-xs" id="btn-ds-test" type="button">Test kết nối</button>
             <button class="btn btn-primary btn-xs" id="btn-ds-direct" type="button">AI Chọn Vibe</button>
           </div>
-          <span class="dz-meta" id="ds-status">Chưa cấu hình</span>
+          <span class="dz-meta" id="ds-status">Chưa cấu hình (Mặc định: qwen-flash)</span>
+
+          <div class="field-grid pc-only" style="margin-top:6px;">
+            <div>
+              <label class="field-label" for="pc-beat-model">Beat This ONNX</label>
+              <select id="pc-beat-model" class="input-select">
+                <option value="small0" selected>small0 (10.5MB)</option>
+                <option value="final0">final0 (Chính xác)</option>
+              </select>
+            </div>
+            <div>
+              <label class="field-label" for="pc-whisper-model">Whisper Model</label>
+              <select id="pc-whisper-model" class="input-select">
+                <option value="base" selected>base (int8)</option>
+                <option value="small">small (int8)</option>
+              </select>
+            </div>
+          </div>
+          <button class="btn btn-secondary btn-xs pc-only" id="btn-pc-neural-analyze" type="button">Phân tích Nhịp Neural PC (ONNX)</button>
 
           <div class="vault-head" style="margin-top:6px;">
             <label class="toggle-line" for="dual-ai-enabled"><input type="checkbox" id="dual-ai-enabled" /><span>Gemini Beat</span></label>

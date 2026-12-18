@@ -13,6 +13,7 @@ import secrets
 import signal
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 from collections import deque
@@ -71,6 +72,8 @@ from detector.banner_cutter import (
     invert_bad_to_keep_segments,
 )
 from detector.fusion import detect_highlights
+from detector.lyrics_pc import transcribe_clip_subprocess
+from detector.neural_music import analyze_audio_neural_pipeline
 from detector.obs_audio_ingest import ObsAudioProbeReport, extract_clean_wav, probe_audio_tracks
 from detector.template_grabber import grab_frame_jpeg, list_presets, load_preset, save_roi_preset
 from server.sessions import JobQueue, SessionData, SessionManager
@@ -86,6 +89,7 @@ VIDEO_CONTAINER_EXTS = {".mp4", ".mov", ".mkv", ".webm", ".avi", ".flv", ".ts", 
 BROWSER_SAFE_VCODECS = {"h264", "avc1", "vp8", "vp9"}
 BROWSER_SAFE_ACODECS = {"aac", "mp3", "opus", "vorbis", "pcm_s16le"}
 MAX_UPLOAD_BYTES = int(os.environ.get("MAX_UPLOAD_MB", "250")) * 1024 * 1024
+NEURAL_SEMAPHORE = asyncio.Semaphore(1)
 
 
 def _safe_filename(name: str) -> str:
@@ -1697,28 +1701,177 @@ async def api_instant_update_segments(req: UpdateSegmentsReq, request: Request) 
     return {"timeline": spec.model_dump()}
 
 
-@app.get("/api/deepseek/config")
-async def api_deepseek_config() -> dict[str, Any]:
-    key = _get_env_val("DEEPSEEK_API_KEY", "")
-    base_url = _get_env_val("DEEPSEEK_BASE_URL", "https://api.deepseek.com/v1")
-    model = _get_env_val("DEEPSEEK_MODEL", "deepseek-chat")
+def _parse_bool_flag(val: Any, default: bool = False) -> bool:
+    if isinstance(val, bool):
+        return val
+    if val is None:
+        return default
+    s = str(val).strip().lower()
+    if s in ("1", "true", "yes", "on"):
+        return True
+    if s in ("0", "false", "no", "off", ""):
+        return False
+    return default
+
+
+def _resolve_ai_env_defaults() -> tuple[str, str, str]:
+    api_key = (
+        _get_env_val("QWEN_API_KEY", "")
+        or _get_env_val("AI_API_KEY", "")
+        or _get_env_val("DEEPSEEK_API_KEY", "")
+    )
+    base_url = (
+        _get_env_val("AI_BASE_URL", "")
+        or _get_env_val("QWEN_BASE_URL", "")
+        or _get_env_val("DEEPSEEK_BASE_URL", "")
+        or "https://dashscope-intl.aliyuncs.com/compatible-mode/v1"
+    )
+    model = (
+        _get_env_val("AI_MODEL", "")
+        or _get_env_val("QWEN_MODEL", "")
+        or _get_env_val("DEEPSEEK_MODEL", "")
+        or "qwen-flash"
+    )
+    return api_key, base_url, model
+
+
+def _is_dashscope_url(base_url: str) -> bool:
+    try:
+        host = (urllib.parse.urlparse(base_url).hostname or "").lower()
+        return host in ("dashscope.aliyuncs.com", "dashscope-intl.aliyuncs.com")
+    except Exception:
+        return False
+
+
+def _is_allowed_ai_base_url(base_url: str) -> bool:
+    low = base_url.strip().lower()
+    if low.startswith("https://"):
+        return True
+    return low.startswith("http://localhost") or low.startswith("http://127.0.0.1")
+
+
+@app.post("/api/analyze-neural")
+async def api_analyze_neural(request: Request) -> dict[str, Any]:
+    sess = _get_session(request)
+    sid = sess.session_id
+    content_type = (request.headers.get("content-type") or "").lower()
+
+    audio_file: UploadFile | None = None
+    audio_id: str | None = None
+    clip_duration_sec = 20.0
+    beat_model = "small0"
+    enable_lyrics = False
+    whisper_model = "base"
+    force_dsp = False
+    start_sec_override: float | None = None
+
+    if "multipart/form-data" in content_type or "application/x-www-form-urlencoded" in content_type:
+        form = await request.form()
+        up = form.get("audio_file")
+        if hasattr(up, "read") and getattr(up, "filename", None):
+            audio_file = up  # type: ignore[assignment]
+        audio_id = str(form.get("audio_id") or "").strip() or None
+        if form.get("clip_duration_sec") is not None:
+            clip_duration_sec = float(form.get("clip_duration_sec"))  # type: ignore[arg-type]
+        if form.get("beat_model"):
+            beat_model = str(form.get("beat_model")).strip()
+        enable_lyrics = _parse_bool_flag(form.get("enable_lyrics"), False)
+        if form.get("whisper_model"):
+            whisper_model = str(form.get("whisper_model")).strip()
+        force_dsp = _parse_bool_flag(form.get("force_dsp"), False)
+        if form.get("start_sec_override") not in (None, ""):
+            start_sec_override = float(form.get("start_sec_override"))  # type: ignore[arg-type]
+    else:
+        try:
+            body = await request.json()
+            if not isinstance(body, dict):
+                body = {}
+        except Exception:
+            body = {}
+        audio_id = str(body.get("audio_id") or "").strip() or None
+        if body.get("clip_duration_sec") is not None:
+            clip_duration_sec = float(body["clip_duration_sec"])
+        if body.get("beat_model"):
+            beat_model = str(body["beat_model"]).strip()
+        enable_lyrics = _parse_bool_flag(body.get("enable_lyrics"), False)
+        if body.get("whisper_model"):
+            whisper_model = str(body["whisper_model"]).strip()
+        force_dsp = _parse_bool_flag(body.get("force_dsp"), False)
+        if body.get("start_sec_override") is not None:
+            start_sec_override = float(body["start_sec_override"])
+
+    clip_duration_sec = max(1.0, min(120.0, float(clip_duration_sec)))
+    tmp_dir = (sess.uploads_dir if sid != "default" else UPLOADS_DIR) / f"nrl_{uuid.uuid4().hex[:8]}"
+    created_tmp = False
+    target_audio: Path | None = None
+
+    try:
+        if audio_file is not None:
+            ensure_dir(tmp_dir)
+            target_audio = tmp_dir / _safe_filename(audio_file.filename or "audio.wav")
+            with open(target_audio, "wb") as f:
+                f.write(await audio_file.read())
+            created_tmp = True
+        else:
+            lookup_id = audio_id or sess.audio_id or (state.audio_id if sid == "default" else None)
+            reg_path = _resolve_media_path(sess, lookup_id) if lookup_id else None
+            if reg_path is None or not reg_path.is_file():
+                raise HTTPException(status_code=400, detail="Chưa có file nhạc để phân tích Neural.")
+            target_audio = reg_path
+
+        state.set_progress("neural", 5.0, "Đang chạy pipeline phân tích nhịp Neural tuần tự...", sid=sid)
+        async with NEURAL_SEMAPHORE:
+            rss_before = psutil.Process(os.getpid()).memory_info().rss / (1024.0 * 1024.0)
+            result = await asyncio.to_thread(
+                analyze_audio_neural_pipeline,
+                target_audio,
+                clip_duration_sec=clip_duration_sec,
+                beat_model=beat_model,
+                enable_lyrics=enable_lyrics,
+                whisper_model=whisper_model,
+                force_dsp=force_dsp,
+                start_sec_override=start_sec_override,
+            )
+            rss_after = psutil.Process(os.getpid()).memory_info().rss / (1024.0 * 1024.0)
+
+        stage_stats = result.get("stageStats") or {}
+        for st_name, st_info in stage_stats.items():
+            if isinstance(st_info, dict) and "elapsed_sec" in st_info:
+                state.add_log(
+                    f"[Neural:{st_name}] {st_info.get('elapsed_sec', 0)}s | peak RSS {st_info.get('peak_rss_mb', 0)} MB",
+                    sid=sid,
+                )
+        state.add_log(
+            f"[Neural] Hoàn tất {result.get('bpm')} BPM, drop={result.get('dropTime')}s (parent RSS {rss_before:.1f}->{rss_after:.1f} MB).",
+            sid=sid,
+        )
+        state.set_progress("neural", 100.0, "Phân tích nhịp Neural hoàn tất.", sid=sid)
+        return result
+    finally:
+        if created_tmp and tmp_dir.exists():
+            safe_delete_temp(tmp_dir)
+
+
+async def _handle_ai_config() -> dict[str, Any]:
+    key, base_url, model = _resolve_ai_env_defaults()
     return {"configured": bool(key), "baseUrl": base_url, "model": model}
 
 
-@app.post("/api/deepseek/chat")
-async def api_deepseek_chat(request: Request, body: dict[str, Any]) -> Any:
+async def _proxy_ai_chat(request: Request, body: dict[str, Any]) -> Any:
     _require_local_request(request)
+    env_key, env_base_url, env_model = _resolve_ai_env_defaults()
     ui_key = str(body.get("apiKey") or "").strip()
-    api_key = ui_key or _get_env_val("DEEPSEEK_API_KEY", "")
+    api_key = ui_key or env_key
     if not api_key:
-        raise HTTPException(status_code=400, detail="Chưa có DeepSeek API Key (nhập trên giao diện hoặc .env.local).")
-    base_url = str(body.get("baseUrl") or _get_env_val("DEEPSEEK_BASE_URL", "https://api.deepseek.com/v1")).strip()
-    if not base_url.startswith("https://"):
-        raise HTTPException(status_code=400, detail="Base URL của DeepSeek phải bắt đầu bằng https://")
-    model = str(body.get("model") or _get_env_val("DEEPSEEK_MODEL", "deepseek-chat")).strip()
+        raise HTTPException(status_code=400, detail="Chưa có AI API Key (nhập trên giao diện hoặc .env.local).")
+
+    base_url = str(body.get("baseUrl") or env_base_url).strip()
+    if not _is_allowed_ai_base_url(base_url):
+        raise HTTPException(status_code=400, detail="Base URL của AI phải bắt đầu bằng https:// (hoặc localhost).")
+    model = str(body.get("model") or env_model).strip()
     messages = body.get("messages")
     if not isinstance(messages, list) or not messages:
-        raise HTTPException(status_code=400, detail="Thiếu messages gửi DeepSeek.")
+        raise HTTPException(status_code=400, detail="Thiếu messages gửi AI.")
 
     upstream_url = f"{base_url.rstrip('/')}/chat/completions"
     payload: dict[str, Any] = {
@@ -1726,36 +1879,68 @@ async def api_deepseek_chat(request: Request, body: dict[str, Any]) -> Any:
         "messages": messages,
         "temperature": float(body.get("temperature", 0.3)),
     }
+    if body.get("max_tokens") is not None:
+        try:
+            payload["max_tokens"] = max(64, min(16384, int(body["max_tokens"])))
+        except (TypeError, ValueError):
+            pass
     if body.get("response_format"):
         payload["response_format"] = body["response_format"]
+    if _is_dashscope_url(base_url) and body.get("enable_thinking") is not None:
+        payload["enable_thinking"] = bool(body["enable_thinking"])
 
     def _call_upstream() -> Any:
         req = urllib.request.Request(
             upstream_url,
-            data=json.dumps(payload).encode("utf-8"),
+            data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
             headers={
                 "Content-Type": "application/json",
                 "Authorization": f"Bearer {api_key}",
             },
             method="POST",
         )
-        with urllib.request.urlopen(req, timeout=30) as resp:
+        with urllib.request.urlopen(req, timeout=45) as resp:
             return json.loads(resp.read().decode("utf-8", errors="replace"))
 
     try:
         return await asyncio.to_thread(_call_upstream)
     except urllib.error.HTTPError as exc:
-        raise HTTPException(status_code=502, detail=f"DeepSeek lỗi HTTP {exc.code}.") from exc
+        err_detail = ""
+        try:
+            err_detail = exc.read().decode("utf-8", errors="replace")[:400]
+        except Exception:
+            err_detail = ""
+        status_code = exc.code if exc.code in (400, 401, 403, 404, 422, 429) else 502
+        msg = f"AI endpoint lỗi HTTP {exc.code}."
+        if err_detail:
+            msg = f"{msg} {err_detail}"
+        raise HTTPException(status_code=status_code, detail=msg) from exc
     except Exception as exc:
-        raise HTTPException(status_code=502, detail=f"Không kết nối được DeepSeek ({type(exc).__name__}).") from exc
+        raise HTTPException(status_code=502, detail=f"Không kết nối được AI endpoint ({type(exc).__name__}).") from exc
+
+
+@app.get("/api/ai/config")
+async def api_ai_config() -> dict[str, Any]:
+    return await _handle_ai_config()
+
+
+@app.post("/api/ai/chat")
+async def api_ai_chat(request: Request, body: dict[str, Any]) -> Any:
+    return await _proxy_ai_chat(request, body)
+
+
+@app.get("/api/deepseek/config")
+async def api_deepseek_config() -> dict[str, Any]:
+    return await _handle_ai_config()
+
+
+@app.post("/api/deepseek/chat")
+async def api_deepseek_chat(request: Request, body: dict[str, Any]) -> Any:
+    return await _proxy_ai_chat(request, body)
 
 
 @app.post("/api/lyrics/whisper")
-async def api_lyrics_whisper(
-    request: Request,
-    audio_file: UploadFile | None = File(None),
-    audio_id: str | None = Form(None),
-) -> dict[str, Any]:
+async def api_lyrics_whisper(request: Request) -> dict[str, Any]:
     _require_local_request(request)
     has_faster = importlib.util.find_spec("faster_whisper") is not None
     has_openai_whisper = importlib.util.find_spec("whisper") is not None
@@ -1764,7 +1949,42 @@ async def api_lyrics_whisper(
             status_code=501,
             detail="Chưa cài faster-whisper. Chạy: .venv\\Scripts\\pip install faster-whisper (hoặc dán lời / .lrc trực tiếp).",
         )
+
     sess = _get_session(request)
+    content_type = (request.headers.get("content-type") or "").lower()
+    audio_file: UploadFile | None = None
+    audio_id: str | None = None
+    start_sec = 0.0
+    duration_sec = 0.0
+    model_size = "base"
+
+    if "multipart/form-data" in content_type or "application/x-www-form-urlencoded" in content_type:
+        form = await request.form()
+        up = form.get("audio_file")
+        if hasattr(up, "read") and getattr(up, "filename", None):
+            audio_file = up  # type: ignore[assignment]
+        audio_id = str(form.get("audio_id") or "").strip() or None
+        if form.get("start_sec") not in (None, ""):
+            start_sec = float(form.get("start_sec"))  # type: ignore[arg-type]
+        if form.get("duration_sec") not in (None, ""):
+            duration_sec = float(form.get("duration_sec"))  # type: ignore[arg-type]
+        if form.get("model_size"):
+            model_size = str(form.get("model_size")).strip()
+    else:
+        try:
+            body = await request.json()
+            if not isinstance(body, dict):
+                body = {}
+        except Exception:
+            body = {}
+        audio_id = str(body.get("audio_id") or "").strip() or None
+        if body.get("start_sec") is not None:
+            start_sec = float(body["start_sec"])
+        if body.get("duration_sec") is not None:
+            duration_sec = float(body["duration_sec"])
+        if body.get("model_size"):
+            model_size = str(body["model_size"]).strip()
+
     tmp_dir = (sess.uploads_dir if sess.session_id != "default" else UPLOADS_DIR) / f"wsp_{uuid.uuid4().hex[:8]}"
     tmp_audio: Path | None = None
     created_tmp = False
@@ -1777,25 +1997,28 @@ async def api_lyrics_whisper(
             created_tmp = True
         else:
             lookup_id = audio_id or sess.audio_id or (state.audio_id if sess.session_id == "default" else None)
-            reg_path = sess.media_registry.get(lookup_id or "") if lookup_id else None
-            if reg_path is None and sess.session_id == "default" and lookup_id:
-                reg_path = state.media_registry.get(lookup_id)
+            reg_path = _resolve_media_path(sess, lookup_id) if lookup_id else None
             if reg_path is None or not reg_path.is_file():
                 raise HTTPException(status_code=400, detail="Chưa có file nhạc để tách lời Whisper.")
             tmp_audio = reg_path
 
-        def _transcribe() -> list[dict[str, Any]]:
-            assert tmp_audio is not None
-            if has_faster:
-                from faster_whisper import WhisperModel  # type: ignore
+        if has_faster:
+            eff_dur = float(duration_sec)
+            if eff_dur <= 0.0:
+                probe = await asyncio.to_thread(probe_media, tmp_audio)
+                eff_dur = max(1.0, float(probe.duration_sec or 30.0) - max(0.0, start_sec))
+            async with NEURAL_SEMAPHORE:
+                res = await asyncio.to_thread(
+                    transcribe_clip_subprocess,
+                    tmp_audio,
+                    start_sec=max(0.0, start_sec),
+                    duration_sec=eff_dur,
+                    model_size=model_size,
+                )
+            return res
 
-                model = WhisperModel("base", device="cpu", compute_type="int8")
-                segs, _ = model.transcribe(str(tmp_audio), beam_size=3)
-                return [
-                    {"start": round(float(s.start), 3), "end": round(float(s.end), 3), "text": str(s.text).strip()}
-                    for s in segs
-                    if str(s.text).strip()
-                ]
+        def _transcribe_fallback() -> list[dict[str, Any]]:
+            assert tmp_audio is not None
             import whisper  # type: ignore
 
             model = whisper.load_model("base", device="cpu")
@@ -1806,7 +2029,8 @@ async def api_lyrics_whisper(
                 if str(s.get("text", "")).strip()
             ]
 
-        segments = await asyncio.to_thread(_transcribe)
+        async with NEURAL_SEMAPHORE:
+            segments = await asyncio.to_thread(_transcribe_fallback)
         return {"segments": segments}
     finally:
         if created_tmp and tmp_dir.exists():

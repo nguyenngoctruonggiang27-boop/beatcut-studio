@@ -22,10 +22,12 @@ import { chooseAutoEditRecipe, describeTelemetry } from "./engine/autoDirector";
 import { buildArchetypeRecipe } from "./engine/autoDirector";
 import { buildCaptionCues } from "./engine/captionEngine";
 import {
-  directEditRecipe,
-  requestDeepSeekCaptions,
-  testDeepSeekConnection,
-} from "./engine/deepseekDirector";
+  AI_MODEL_PRESETS,
+  compressImagesForVision,
+  directEditRecipeWithAi,
+  requestAiCaptions,
+  testAiConnection,
+} from "./engine/aiDirector";
 import {
   PREVIEW_PROXY_HEIGHT,
   PREVIEW_PROXY_WIDTH,
@@ -50,9 +52,9 @@ import {
   deleteFavoriteTrack,
   getFavoriteTrack,
   listFavoriteTracks,
-  loadDeepSeekConfig,
+  loadAiConfig,
   loadUserSettings,
-  saveDeepSeekConfig,
+  saveAiConfig,
   saveFavoriteTrack,
   saveUserSettings,
 } from "./engine/storage";
@@ -1061,7 +1063,7 @@ function applyRecipeToControls(recipe: EditRecipe, telemetryText?: string, autoS
   card.setAttribute("data-archetype", recipe.archetypeId);
   $("auto-director-text").textContent = recipe.label;
   $("auto-director-source").textContent =
-    recipe.source === "deepseek" ? "DeepSeek AI" : telemetryText || "Offline";
+    recipe.source === "qwen" || recipe.source === "deepseek" ? "Qwen AI Director" : telemetryText || "Offline";
   syncVibeTilesUI(recipe.archetypeId, autoSuggestedId);
 
   const trSel = $<HTMLSelectElement>("dual-transition-style");
@@ -1618,11 +1620,20 @@ function applyPersistedSettings(): void {
   $<HTMLInputElement>("fx-caption").checked = s.fxCaption;
   $<HTMLSelectElement>("caption-case").value = s.captionCase;
 
-  const ds = loadDeepSeekConfig();
+  const ds = loadAiConfig();
   $<HTMLInputElement>("ds-api-key").value = ds.apiKey;
   $<HTMLInputElement>("ds-base-url").value = ds.baseUrl;
   $<HTMLInputElement>("ds-model").value = ds.model;
-  $("ds-status").textContent = ds.apiKey.trim() ? `Đã lưu key (${ds.model})` : "Chưa cấu hình Key";
+  const visEl = document.getElementById("ds-vision-enabled") as HTMLInputElement | null;
+  if (visEl) visEl.checked = ds.enableVision;
+  document.querySelectorAll<HTMLButtonElement>("#ai-preset-bar button[data-ai-preset]").forEach((btn) => {
+    const p = AI_MODEL_PRESETS.find((x) => x.id === btn.dataset.aiPreset);
+    const isMatch = p && p.id !== "custom" && ds.model.toLowerCase() === p.model.toLowerCase();
+    btn.classList.toggle("active", Boolean(isMatch));
+  });
+  $("ds-status").textContent = ds.apiKey.trim()
+    ? `Đã lưu key (${ds.model})`
+    : `Chưa cấu hình Key (Mặc định: ${ds.model})`;
   updateSafeZoneVisibility();
 }
 
@@ -1898,20 +1909,44 @@ function wireEvents(): void {
   $("btn-caption-apply").addEventListener("click", applyCaptionsFromTextarea);
 
   const syncDsCfg = () => {
-    const saved = saveDeepSeekConfig({
+    const visEl = document.getElementById("ds-vision-enabled") as HTMLInputElement | null;
+    const saved = saveAiConfig({
       apiKey: $<HTMLInputElement>("ds-api-key").value,
       baseUrl: $<HTMLInputElement>("ds-base-url").value,
       model: $<HTMLInputElement>("ds-model").value,
+      enableVision: visEl ? visEl.checked : true,
     });
-    $("ds-status").textContent = saved.apiKey ? `Đã lưu key (${saved.model})` : "Chưa cấu hình Key";
+    document.querySelectorAll<HTMLButtonElement>("#ai-preset-bar button[data-ai-preset]").forEach((btn) => {
+      const p = AI_MODEL_PRESETS.find((x) => x.id === btn.dataset.aiPreset);
+      const isMatch = p && p.id !== "custom" && saved.model.toLowerCase() === p.model.toLowerCase();
+      btn.classList.toggle("active", Boolean(isMatch));
+    });
+    $("ds-status").textContent = saved.apiKey
+      ? `Đã lưu key (${saved.model})`
+      : `Chưa cấu hình Key (${saved.model})`;
   };
-  ["ds-api-key", "ds-base-url", "ds-model"].forEach((id) => {
-    $(id).addEventListener("change", syncDsCfg);
+  document.querySelectorAll<HTMLButtonElement>("#ai-preset-bar button[data-ai-preset]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const preset = AI_MODEL_PRESETS.find((x) => x.id === btn.dataset.aiPreset);
+      document.querySelectorAll<HTMLButtonElement>("#ai-preset-bar button[data-ai-preset]").forEach((b) => {
+        b.classList.toggle("active", b === btn);
+      });
+      if (preset && preset.id !== "custom") {
+        $<HTMLInputElement>("ds-base-url").value = preset.baseUrl;
+        $<HTMLInputElement>("ds-model").value = preset.model;
+      } else {
+        $<HTMLInputElement>("ds-base-url").focus();
+      }
+      syncDsCfg();
+    });
+  });
+  ["ds-api-key", "ds-base-url", "ds-model", "ds-vision-enabled"].forEach((id) => {
+    document.getElementById(id)?.addEventListener("change", syncDsCfg);
   });
   $("btn-ds-test").addEventListener("click", async () => {
     syncDsCfg();
     $("ds-status").textContent = "Đang kiểm tra kết nối...";
-    const res = await testDeepSeekConnection(loadDeepSeekConfig());
+    const res = await testAiConnection(loadAiConfig());
     $("ds-status").textContent = res.message;
     showToast(res.message, !res.ok);
   });
@@ -1919,15 +1954,20 @@ function wireEvents(): void {
   $("btn-ds-direct").addEventListener("click", async () => {
     syncDsCfg();
     if (!state.dualTelemetry || !state.dualRecipe) {
-      showToast("Hãy nạp nhạc trước để Auto-Director có dữ liệu cho DeepSeek!", true);
+      showToast("Hãy nạp nhạc trước để Auto-Director có dữ liệu cho Qwen AI!", true);
       return;
     }
-    $("auto-director-source").textContent = "Đang hỏi DeepSeek V4.1...";
-    const res = await directEditRecipe({
-      cfg: loadDeepSeekConfig(),
+    const cfg = loadAiConfig();
+    $("auto-director-source").textContent = `Đang hỏi ${cfg.model}...`;
+    const sampleImgs = cfg.enableVision
+      ? compressImagesForVision([state.topBitmap, state.bottomBitmap], 512, 0.72)
+      : [];
+    const res = await directEditRecipeWithAi({
+      cfg,
       telemetry: state.dualTelemetry,
       photoCount: Math.max(1, getDualPhotoCount() || 2),
       lyrics: $<HTMLTextAreaElement>("caption-input").value,
+      imageDataUrls: sampleImgs,
       offlineRecipe: state.dualRecipe,
       clipDur: state.dualDurationSec,
       caseMode: $<HTMLSelectElement>("caption-case").value as CaptionCaseMode,
@@ -1940,9 +1980,10 @@ function wireEvents(): void {
     }
     if (res.error) {
       $("auto-director-source").textContent = `Offline fallback (${res.error})`;
-      showToast(`DeepSeek fallback Offline: ${res.error}`, true);
-    } else if (res.source === "deepseek") {
-      showToast(`DeepSeek đã chọn phương án: ${res.recipe.label}`);
+      showToast(`AI fallback Offline: ${res.error}`, true);
+    } else if (res.source === "qwen" || res.source === "deepseek") {
+      const visTag = res.visionUsed ? " · Vision" : "";
+      showToast(`${cfg.model}${visTag} đã chọn Vibe: ${res.recipe.label}`);
     }
     renderDualPreviewFrame();
   });
@@ -1954,14 +1995,14 @@ function wireEvents(): void {
       showToast("Hãy dán lời bài hát vào ô Cap trước!", true);
       return;
     }
-    const cfg = loadDeepSeekConfig();
+    const cfg = loadAiConfig();
     if (!cfg.apiKey) {
       applyCaptionsFromTextarea();
-      showToast("Chưa có DeepSeek key — đã chia Cap 2 dòng Offline.");
+      showToast("Chưa có AI Key — đã chia Cap 2 dòng Offline.");
       return;
     }
-    $("ds-status").textContent = "Đang chia Cap 2 dòng với DeepSeek...";
-    const out = await requestDeepSeekCaptions({
+    $("ds-status").textContent = `Đang chia Cap 2 dòng với ${cfg.model}...`;
+    const out = await requestAiCaptions({
       cfg,
       lyrics: rawLyrics,
       clipDur: state.dualDurationSec,
@@ -1974,8 +2015,8 @@ function wireEvents(): void {
       state.captionRenderer?.invalidate();
       renderCaptionList();
       renderDualPreviewFrame();
-      $("ds-status").textContent = `DeepSeek chia xong ${out.captions.length} câu Cap`;
-      showToast(`DeepSeek đã chia ${out.captions.length} câu Cap 2 dòng!`);
+      $("ds-status").textContent = `${cfg.model} chia xong ${out.captions.length} câu Cap`;
+      showToast(`${cfg.model} đã chia ${out.captions.length} câu Cap 2 dòng!`);
     } else {
       applyCaptionsFromTextarea();
       $("ds-status").textContent = out.error ? `Fallback Offline (${out.error})` : "Fallback Offline";

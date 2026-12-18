@@ -19,6 +19,7 @@ import type {
 
 const SETTINGS_KEY = "beatcut_hw_settings_v1";
 const DEEPSEEK_CFG_KEY = "beatcut_deepseek_cfg_v1";
+const AI_CFG_KEY = "beatcut_ai_cfg_v2";
 const DB_NAME = "beatcut-hw-vault";
 const DB_VERSION = 1;
 const STORE_NAME = "tracks";
@@ -192,50 +193,56 @@ export function saveUserSettings(
   return merged;
 }
 
-export interface StoredDeepSeekConfig {
+export interface StoredAiConfig {
   apiKey: string;
   baseUrl: string;
   model: string;
+  enableVision: boolean;
 }
 
-const DEFAULT_DS_CFG: StoredDeepSeekConfig = {
+export type StoredDeepSeekConfig = StoredAiConfig;
+
+const DEFAULT_AI_CFG: StoredAiConfig = {
   apiKey: "",
-  baseUrl: "https://api.deepseek.com/v1",
-  model: "deepseek-chat",
+  baseUrl: "https://dashscope-intl.aliyuncs.com/compatible-mode/v1",
+  model: "qwen-flash",
+  enableVision: true,
 };
 
-export function loadDeepSeekConfig(
+export function loadAiConfig(
   storageObj?: Pick<Storage, "getItem"> | null
-): StoredDeepSeekConfig {
+): StoredAiConfig {
   try {
     const store =
       storageObj !== undefined ? storageObj : typeof localStorage !== "undefined" ? localStorage : null;
-    if (!store) return { ...DEFAULT_DS_CFG };
-    const raw = store.getItem(DEEPSEEK_CFG_KEY);
-    if (!raw) return { ...DEFAULT_DS_CFG };
-    const parsed = JSON.parse(raw) as Partial<StoredDeepSeekConfig>;
+    if (!store) return { ...DEFAULT_AI_CFG };
+    const raw = store.getItem(AI_CFG_KEY) || store.getItem(DEEPSEEK_CFG_KEY);
+    if (!raw) return { ...DEFAULT_AI_CFG };
+    const parsed = JSON.parse(raw) as Partial<StoredAiConfig>;
     return {
       apiKey: typeof parsed.apiKey === "string" ? parsed.apiKey.slice(0, 256) : "",
       baseUrl:
         typeof parsed.baseUrl === "string" && parsed.baseUrl.trim()
           ? parsed.baseUrl.trim().slice(0, 256)
-          : DEFAULT_DS_CFG.baseUrl,
+          : DEFAULT_AI_CFG.baseUrl,
       model:
         typeof parsed.model === "string" && parsed.model.trim()
           ? parsed.model.trim().slice(0, 128)
-          : DEFAULT_DS_CFG.model,
+          : DEFAULT_AI_CFG.model,
+      enableVision:
+        typeof parsed.enableVision === "boolean" ? parsed.enableVision : DEFAULT_AI_CFG.enableVision,
     };
   } catch {
-    return { ...DEFAULT_DS_CFG };
+    return { ...DEFAULT_AI_CFG };
   }
 }
 
-export function saveDeepSeekConfig(
-  partial: Partial<StoredDeepSeekConfig>,
+export function saveAiConfig(
+  partial: Partial<StoredAiConfig>,
   storageObj?: Pick<Storage, "getItem" | "setItem"> | null
-): StoredDeepSeekConfig {
-  const prev = loadDeepSeekConfig(storageObj);
-  const next: StoredDeepSeekConfig = {
+): StoredAiConfig {
+  const prev = loadAiConfig(storageObj);
+  const next: StoredAiConfig = {
     apiKey: typeof partial.apiKey === "string" ? partial.apiKey.trim().slice(0, 256) : prev.apiKey,
     baseUrl:
       typeof partial.baseUrl === "string" && partial.baseUrl.trim()
@@ -245,11 +252,14 @@ export function saveDeepSeekConfig(
       typeof partial.model === "string" && partial.model.trim()
         ? partial.model.trim().slice(0, 128)
         : prev.model,
+    enableVision:
+      typeof partial.enableVision === "boolean" ? partial.enableVision : prev.enableVision,
   };
   try {
     const store =
       storageObj !== undefined ? storageObj : typeof localStorage !== "undefined" ? localStorage : null;
     if (store) {
+      store.setItem(AI_CFG_KEY, JSON.stringify(next));
       store.setItem(DEEPSEEK_CFG_KEY, JSON.stringify(next));
     }
   } catch {
@@ -257,6 +267,9 @@ export function saveDeepSeekConfig(
   }
   return next;
 }
+
+export const loadDeepSeekConfig = loadAiConfig;
+export const saveDeepSeekConfig = saveAiConfig;
 
 function openVaultDB(): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {

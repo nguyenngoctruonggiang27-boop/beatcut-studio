@@ -19,7 +19,9 @@ bin/
 *.log
 *.mp4
 *.wav
+*.onnx
 *.exe
+models/
 .DS_Store
 Thumbs.db
 .env

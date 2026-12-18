@@ -17,6 +17,14 @@ import {
 import { analyzeMusicTelemetry } from "./engine/musicTelemetry";
 import { buildCaptionCues } from "./engine/captionEngine";
 import {
+  AI_MODEL_PRESETS,
+  compressImagesForVision,
+  directEditRecipeWithAi,
+  extractCleanJson,
+  requestAiCaptions,
+  testAiConnection,
+} from "./engine/aiDirector";
+import {
   directEditRecipe,
   requestDeepSeekCaptions,
   testDeepSeekConnection,
@@ -367,6 +375,7 @@ async function exportDualPhotoWebCodecs(opts: PcDualExportRequest): Promise<Expo
 }
 
 export {
+  AI_MODEL_PRESETS,
   ARCHETYPE_LABELS,
   COLOR_PRESETS,
   CaptionRenderer,
@@ -384,15 +393,18 @@ export {
   buildQuantizedKickGrid,
   buildTimelineSegments,
   chooseAutoEditRecipe,
+  compressImagesForVision,
   computeCutTimestamps,
   computeStereoRmsAndPeakDb,
   decodeAudioFromFile,
   deleteFavoriteTrack,
   describeTelemetry,
   detectPureKickTimes,
-  extractAudioFromMediaFile,
-  parseCubeLut,
   directEditRecipe,
+  directEditRecipeWithAi,
+  extractAudioFromMediaFile,
+  extractCleanJson,
+  parseCubeLut,
   evaluateDoubleFlashTransition,
   evaluateDualPhotoFrame,
   exportDualPhotoWebCodecs,
@@ -401,6 +413,7 @@ export {
   listFavoriteTracks,
   nudgeSegmentEdge,
   pickMusicKeyframes,
+  requestAiCaptions,
   requestDeepSeekCaptions,
   EXPORT_FULL_HEIGHT,
   EXPORT_FULL_WIDTH,
@@ -413,6 +426,7 @@ export {
   saveFavoriteTrack,
   sliceDualWindow,
   splitKeepAndBad,
+  testAiConnection,
   testDeepSeekConnection,
   toggleSegmentKeep,
 };

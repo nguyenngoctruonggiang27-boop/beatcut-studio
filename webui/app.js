@@ -812,7 +812,7 @@
     }
     if ($("auto-director-source")) {
       $("auto-director-source").textContent =
-        recipe.source === "deepseek" ? "DeepSeek AI" : telemetryText || "Offline";
+        recipe.source === "qwen" || recipe.source === "deepseek" ? "Qwen AI Director" : telemetryText || "Offline";
     }
     syncPcVibeTilesUI(recipe.archetypeId, autoSuggestedId);
     const trSel = $("dual-transition-style");
@@ -1951,14 +1951,24 @@
         showToast(`Lỗi WebGL2 2 Ảnh: ${err.message}`, true);
       }
     }
-    apiJson("/api/deepseek/config")
+    apiJson("/api/ai/config")
       .then((dsCfg) => {
         if ($("ds-base-url") && dsCfg.baseUrl) $("ds-base-url").value = dsCfg.baseUrl;
         if ($("ds-model") && dsCfg.model) $("ds-model").value = dsCfg.model;
+        document.querySelectorAll("#ai-preset-bar button[data-ai-preset]").forEach((b) => {
+          const id = b.dataset.aiPreset;
+          const m = (dsCfg.model || "").toLowerCase();
+          b.classList.toggle(
+            "active",
+            (id === "flash" && m === "qwen-flash") ||
+              (id === "max" && m === "qwen-max") ||
+              (id === "max_preview" && m === "qwen-max-preview")
+          );
+        });
         if ($("ds-status")) {
           $("ds-status").textContent = dsCfg.configured
             ? `Đã cấu hình từ .env.local · ${dsCfg.model}`
-            : "Chưa cấu hình (nhập key hoặc tạo .env.local)";
+            : `Chưa cấu hình Key (Mặc định: ${dsCfg.model || "qwen-flash"})`;
         }
       })
       .catch(() => {});
@@ -2226,32 +2236,63 @@
 
     const getDsUiCfg = () => ({
       apiKey: ($("ds-api-key")?.value || "").trim(),
-      baseUrl: ($("ds-base-url")?.value || "https://api.deepseek.com/v1").trim(),
-      model: ($("ds-model")?.value || "deepseek-chat").trim(),
-      proxyUrl: "/api/deepseek/chat",
+      baseUrl: ($("ds-base-url")?.value || "https://dashscope-intl.aliyuncs.com/compatible-mode/v1").trim(),
+      model: ($("ds-model")?.value || "qwen-flash").trim(),
+      enableVision: $("ds-vision-enabled") ? Boolean($("ds-vision-enabled").checked) : true,
+      proxyUrl: "/api/ai/chat",
+    });
+
+    document.querySelectorAll("#ai-preset-bar button[data-ai-preset]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const hw = window.BeatCutDualHW;
+        const presets = hw?.AI_MODEL_PRESETS || [
+          { id: "flash", baseUrl: "https://dashscope-intl.aliyuncs.com/compatible-mode/v1", model: "qwen-flash" },
+          { id: "max", baseUrl: "https://dashscope-intl.aliyuncs.com/compatible-mode/v1", model: "qwen-max" },
+          { id: "max_preview", baseUrl: "https://dashscope-intl.aliyuncs.com/compatible-mode/v1", model: "qwen-max-preview" },
+        ];
+        const p = presets.find((x) => x.id === btn.dataset.aiPreset);
+        document.querySelectorAll("#ai-preset-bar button[data-ai-preset]").forEach((b) => {
+          b.classList.toggle("active", b === btn);
+        });
+        if (p && p.id !== "custom") {
+          if ($("ds-base-url")) $("ds-base-url").value = p.baseUrl;
+          if ($("ds-model")) $("ds-model").value = p.model;
+        } else if ($("ds-base-url")) {
+          $("ds-base-url").focus();
+        }
+        $("ds-status").textContent = `Đã chọn preset ${$("ds-model")?.value || "custom"}`;
+      });
     });
 
     $("btn-ds-test")?.addEventListener("click", async () => {
       const hw = window.BeatCutDualHW;
-      if (!hw?.testDeepSeekConnection) return;
+      const fn = hw?.testAiConnection || hw?.testDeepSeekConnection;
+      if (!fn) return;
       $("ds-status").textContent = "Đang kiểm tra kết nối...";
-      const res = await hw.testDeepSeekConnection(getDsUiCfg());
+      const res = await fn(getDsUiCfg());
       $("ds-status").textContent = res.message;
       showToast(res.message, !res.ok);
     });
 
     $("btn-ds-direct")?.addEventListener("click", async () => {
       const hw = window.BeatCutDualHW;
-      if (!hw?.directEditRecipe || !appState.dualTelemetry || !appState.dualRecipe) {
-        showToast("Hãy nạp nhạc trước khi gọi AI DeepSeek!", true);
+      const directFn = hw?.directEditRecipeWithAi || hw?.directEditRecipe;
+      if (!directFn || !appState.dualTelemetry || !appState.dualRecipe) {
+        showToast("Hãy nạp nhạc trước khi gọi Qwen AI Director!", true);
         return;
       }
-      $("auto-director-source").textContent = "Đang hỏi DeepSeek V4.1...";
-      const res = await hw.directEditRecipe({
-        cfg: getDsUiCfg(),
+      const cfg = getDsUiCfg();
+      $("auto-director-source").textContent = `Đang hỏi ${cfg.model}...`;
+      const imgUrls =
+        cfg.enableVision && hw?.compressImagesForVision
+          ? hw.compressImagesForVision([appState.topBitmap, appState.bottomBitmap], 512, 0.72)
+          : [];
+      const res = await directFn({
+        cfg,
         telemetry: appState.dualTelemetry,
         photoCount: Math.max(1, getPcPhotoCount() || 2),
         lyrics: $("caption-input")?.value || "",
+        imageDataUrls: imgUrls,
         offlineRecipe: appState.dualRecipe,
         clipDur: appState.dualDurationSec,
         caseMode: $("caption-case")?.value || "upper_no_accent",
@@ -2264,25 +2305,74 @@
       }
       if (res.error) {
         $("auto-director-source").textContent = `Offline fallback (${res.error})`;
-        showToast(`DeepSeek fallback Offline: ${res.error}`, true);
+        showToast(`AI fallback Offline: ${res.error}`, true);
+      } else {
+        showToast(`${cfg.model}${res.visionUsed ? " · Vision" : ""} đã chọn Vibe: ${res.recipe.label}`);
       }
       renderDualPreviewFrame();
     });
 
+    $("btn-pc-neural-analyze")?.addEventListener("click", async () => {
+      if (!appState.audioId) {
+        showToast("Hãy nạp nhạc trước khi phân tích ONNX trên PC!", true);
+        return;
+      }
+      const btn = $("btn-pc-neural-analyze");
+      btn.disabled = true;
+      btn.textContent = "Đang chạy ONNX PC (Chặng 1-3)...";
+      try {
+        const res = await apiJson("/api/analyze-neural", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            audio_id: appState.audioId,
+            clip_duration_sec: appState.dualDurationSec || 20.0,
+            beat_model: $("pc-beat-model")?.value || "small0",
+            enable_lyrics: false,
+            whisper_model: $("pc-whisper-model")?.value || "base",
+          }),
+        });
+        const localKicks = (res.kickTimes || [])
+          .filter((t) => t >= (res.musicStartOffset || 0) && t <= (res.musicStartOffset || 0) + appState.dualDurationSec)
+          .map((t) => Number((t - (res.musicStartOffset || 0)).toFixed(3)));
+        if (typeof res.bpm === "number" && res.bpm > 0) appState.dualBpm = res.bpm;
+        if (typeof res.musicStartOffset === "number") appState.dualMusicStartOffset = res.musicStartOffset;
+        if (typeof res.dropTime === "number") appState.dualDropTime = res.dropTime;
+        if (localKicks.length > 0) appState.dualKickTimes = localKicks;
+        if ($("dual-smart-summary") && window.BeatCutDualHW?.formatMinSec) {
+          $("dual-smart-summary").textContent = `Neural ${appState.dualBpm.toFixed(0)} BPM · Drop ${appState.dualDropTime.toFixed(1)}s`;
+        }
+        $("dual-beat-info").textContent = formatDualBeatSummary();
+        drawDualKeyframeTimeline();
+        renderDualPreviewFrame();
+        const st = res.stageStats || {};
+        const maxPeakMb = Math.round(Math.max(st.drums?.peak_rss_mb || 0, st.beats?.peak_rss_mb || 0));
+        const beatEng = st.beats?.engine || "ONNX";
+        showToast(`Neural PC hoàn tất (${beatEng}, Peak RSS ${maxPeakMb} MB)!`);
+      } catch (err) {
+        showToast(err.message || String(err), true);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "Phân tích Nhịp Neural PC (ONNX)";
+      }
+    });
+
     $("btn-caption-ai")?.addEventListener("click", async () => {
       const hw = window.BeatCutDualHW;
+      const capFn = hw?.requestAiCaptions || hw?.requestDeepSeekCaptions;
       const lyrics = $("caption-input")?.value || "";
       if (!lyrics.trim()) {
         showToast("Hãy dán lời bài hát trước!", true);
         return;
       }
-      if (!hw?.requestDeepSeekCaptions) {
+      if (!capFn) {
         applyPcCaptionsFromTextarea();
         return;
       }
-      $("ds-status").textContent = "Đang chia Cap 2 dòng với DeepSeek...";
-      const out = await hw.requestDeepSeekCaptions({
-        cfg: getDsUiCfg(),
+      const cfg = getDsUiCfg();
+      $("ds-status").textContent = `Đang chia Cap 2 dòng với ${cfg.model}...`;
+      const out = await capFn({
+        cfg,
         lyrics,
         clipDur: appState.dualDurationSec,
         dropTime: appState.dualDropTime,
@@ -2294,7 +2384,7 @@
         appState.captionRenderer?.invalidate();
         renderPcCaptionList();
         renderDualPreviewFrame();
-        $("ds-status").textContent = `DeepSeek chia xong ${out.captions.length} câu Cap`;
+        $("ds-status").textContent = `${cfg.model} chia xong ${out.captions.length} câu Cap`;
       } else {
         applyPcCaptionsFromTextarea();
         if (out.error) $("ds-status").textContent = `Fallback Offline (${out.error})`;
@@ -2311,16 +2401,19 @@
       btn.textContent = "Đang tách lời Whisper...";
       try {
         const fd = new FormData();
-        if (appState.musicRawBuffer) {
+        if (appState.audioId) {
+          fd.append("audio_id", appState.audioId);
+        } else if (appState.musicRawBuffer) {
           fd.append(
             "audio_file",
             new File([appState.musicRawBuffer.slice(0)], appState.musicFilename || "music.mp3", {
               type: appState.musicMimeType || "audio/mpeg",
             })
           );
-        } else if (appState.audioId) {
-          fd.append("audio_id", appState.audioId);
         }
+        fd.append("start_sec", String(Number(appState.dualMusicStartOffset || 0).toFixed(2)));
+        fd.append("duration_sec", String(Number(appState.dualDurationSec || 20).toFixed(2)));
+        fd.append("model_size", $("pc-whisper-model")?.value || "base");
         const resp = await fetch("/api/lyrics/whisper", {
           method: "POST",
           headers: { "X-Session-ID": appState.sessionId },
@@ -2342,9 +2435,10 @@
         const rawText = lrcLines.join("\n");
         $("caption-input").value = rawText;
         const hw = window.BeatCutDualHW;
+        const capFn = hw?.requestAiCaptions || hw?.requestDeepSeekCaptions;
         const cfg = getDsUiCfg();
-        if (hw?.requestDeepSeekCaptions && rawText.trim()) {
-          const out = await hw.requestDeepSeekCaptions({
+        if (capFn && rawText.trim()) {
+          const out = await capFn({
             cfg,
             lyrics: rawText,
             clipDur: appState.dualDurationSec,
@@ -2357,7 +2451,7 @@
             appState.captionRenderer?.invalidate();
             renderPcCaptionList();
             renderDualPreviewFrame();
-            showToast(`Whisper + DeepSeek đã chia ${out.captions.length} Cap 2 dòng!`);
+            showToast(`Whisper + ${cfg.model} đã chia ${out.captions.length} Cap 2 dòng!`);
             return;
           }
         }

@@ -530,6 +530,18 @@ body.mobile-client .pc-only {
   color: var(--accent);
 }
 
+.ai-preset-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.ai-preset-bar .btn.active {
+  background: var(--bg-elev);
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
 .btn-export-primary {
   position: relative;
   overflow: hidden;

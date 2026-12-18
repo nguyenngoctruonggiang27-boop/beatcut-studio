@@ -553,6 +553,18 @@ body {
   color: var(--accent);
 }
 
+.ai-preset-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.ai-preset-bar .btn.active {
+  background: var(--bg-elev);
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
 .btn-xs {
   min-height: 26px;
   padding: 0 8px;

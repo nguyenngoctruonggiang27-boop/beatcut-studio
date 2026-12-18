@@ -540,15 +540,22 @@
         </div>
 
         <div class="adv-section">
-          <span class="step-title">AI Director (DeepSeek / Gemini)</span>
-          <input type="password" id="ds-api-key" class="input-select" placeholder="DeepSeek API Key (localStorage)" autocomplete="off" />
-          <input type="text" id="ds-base-url" class="input-select" placeholder="https://api.deepseek.com/v1" value="https://api.deepseek.com/v1" />
-          <input type="text" id="ds-model" class="input-select" placeholder="deepseek-chat" value="deepseek-chat" />
+          <span class="step-title">AI Director (Qwen / OpenAI-Compatible)</span>
+          <div id="ai-preset-bar" class="ai-preset-bar">
+            <button type="button" class="btn btn-ghost btn-xs active" data-ai-preset="flash">Qwen Flash</button>
+            <button type="button" class="btn btn-ghost btn-xs" data-ai-preset="max">Qwen Max</button>
+            <button type="button" class="btn btn-ghost btn-xs" data-ai-preset="max_preview">Max Preview</button>
+            <button type="button" class="btn btn-ghost btn-xs" data-ai-preset="custom">Tùy chỉnh</button>
+          </div>
+          <input type="text" id="ds-base-url" class="input-select" placeholder="https://dashscope-intl.aliyuncs.com/compatible-mode/v1" value="https://dashscope-intl.aliyuncs.com/compatible-mode/v1" />
+          <input type="password" id="ds-api-key" class="input-select" placeholder="API Key (localStorage / Router Free)" autocomplete="off" />
+          <input type="text" id="ds-model" class="input-select" placeholder="qwen-flash" value="qwen-flash" />
+          <label class="toggle-row" for="ds-vision-enabled"><input type="checkbox" id="ds-vision-enabled" checked /><span>Gửi ảnh mẫu cho AI (Vision)</span></label>
           <div class="vault-head">
             <button id="btn-ds-test" class="btn btn-ghost btn-xs" type="button">Test kết nối</button>
             <button id="btn-ds-direct" class="btn btn-primary btn-xs" type="button">AI Chọn Vibe</button>
           </div>
-          <span class="dz-sub" id="ds-status">Chưa cấu hình Key</span>
+          <span class="dz-sub" id="ds-status">Chưa cấu hình Key (Mặc định: qwen-flash)</span>
 
           <div class="vault-head" style="margin-top:6px;">
             <label class="toggle-row" for="dual-ai-enabled"><input type="checkbox" id="dual-ai-enabled" /><span>Gemini Beat</span></label>
