@@ -18,8 +18,7 @@ import {
 } from "./engine/audioEngine";
 import { analyzeMusicWithGemini } from "./engine/aiMusicDirector";
 import { analyzeMusicTelemetry } from "./engine/musicTelemetry";
-import { chooseAutoEditRecipe, describeTelemetry } from "./engine/autoDirector";
-import { buildArchetypeRecipe } from "./engine/autoDirector";
+import { chooseAutoEditRecipe } from "./engine/autoDirector";
 import { buildCaptionCues } from "./engine/captionEngine";
 import {
   AI_MODEL_PRESETS,
@@ -46,7 +45,6 @@ import {
   splitKeepAndBad,
   toggleSegmentKeep,
 } from "./engine/beatChoreographer";
-import { buildDualPhotoTimeline, evaluateDualPhotoFrame } from "./engine/keyframeTimeline";
 import { exportDualPhotoVideo, exportHardwareMp4 } from "./engine/exporter";
 import {
   deleteFavoriteTrack,
@@ -58,6 +56,23 @@ import {
   saveFavoriteTrack,
   saveUserSettings,
 } from "./engine/storage";
+import { BUILTIN_TEMPLATES, type TemplateBlueprint, type TemplateCategory } from "./engine/templateLibrary";
+import { generateTemplatesForMusic, type GeneratedTemplate } from "./engine/templateGenerator";
+import {
+  deleteUserTemplate,
+  extractUserTemplateFromProject,
+  loadUserTemplates,
+  saveUserTemplate,
+  syncUserTemplatesFromPc,
+} from "./engine/userTemplates";
+import {
+  StudioTimelineStore,
+  buildProjectFromTemplate,
+  evaluateProjectAt,
+  type EditProject,
+} from "./engine/studioTimelineStore";
+import { playSfxPreview } from "./engine/sfxSynth";
+import { StudioEditorUI } from "./ui/studioEditorUi";
 import type {
   ArchetypeChoice,
   AspectMode,
@@ -92,7 +107,7 @@ const $ = <T extends HTMLElement = HTMLElement>(id: string): T => {
   return el as T;
 };
 
-type AppMode = "highlight" | "dual";
+type ScreenMode = "templates" | "editor" | "highlight";
 
 interface DualPlaySession {
   rafId: number;
@@ -100,10 +115,18 @@ interface DualPlaySession {
   source: AudioBufferSourceNode | null;
   startedAtPerf: number;
   startOffsetSec: number;
+  playedSfxIds: Set<string>;
+}
+
+interface PhotoSlotData {
+  bitmap: ImageBitmap;
+  name: string;
+  thumbUrl: string;
+  transform: PhotoTransform;
 }
 
 interface AppState {
-  activeMode: AppMode;
+  activeScreen: ScreenMode;
   track: DemuxedVideoTrack | null;
   sourceUrl: string | null;
   exportedBlob: Blob | null;
@@ -130,9 +153,12 @@ interface AppState {
   exportAbort: AbortController | null;
   syncStopFn: (() => void) | null;
   musicAudioEl: HTMLAudioElement | null;
+  auditionAudio: { ctx: AudioContext; src: AudioBufferSourceNode } | null;
   deferredPrompt: (Event & { prompt?: () => Promise<void> }) | null;
   vaultTracks: FavoriteTrackMeta[];
-  // Tab 2 state
+
+  // Standalone Template & Studio state
+  photos: (PhotoSlotData | null)[];
   topBitmap: ImageBitmap | null;
   bottomBitmap: ImageBitmap | null;
   extraBitmaps: ImageBitmap[];
@@ -158,15 +184,64 @@ interface AppState {
   captionRenderer: CaptionRenderer | null;
   dualActiveCandIdx: number;
   dualPlay: DualPlaySession | null;
+
+  userTemplates: TemplateBlueprint[];
+  generatedTemplates: GeneratedTemplate[];
+  selectedTemplateId: string;
+  templateFilterCategory: "all" | TemplateCategory;
+  waveformPeaks: number[];
 }
 
+function makeDefaultFallbackProject(): EditProject {
+  const bp = BUILTIN_TEMPLATES[2];
+  const fallbackTel: MusicTelemetry = {
+    bpm: 124,
+    introDuration: 6,
+    dropTime: 6,
+    clipDurationSec: 20,
+    dropContrastDb: 6.5,
+    hasStrongDrop: true,
+    hasStutterIntro: false,
+    stutterTimes: [],
+    kickCoverageRatio: 0.75,
+    energyTimeline: [],
+    preDropEnergy: 0.3,
+    postDropEnergy: 0.75,
+  };
+  const recipe = chooseAutoEditRecipe(fallbackTel, 2, bp.archetype);
+  return buildProjectFromTemplate(
+    bp,
+    {
+      trackDurationSec: 20,
+      clipDurationSec: 20,
+      musicStartOffset: 0,
+      dropTime: 6,
+      bpm: 124,
+      beatTimes: [0, 0.5, 1, 1.5, 2, 2.5, 3, 3.5, 4, 4.5, 5, 5.5, 6, 6.5, 7, 7.5, 8],
+      photo1KeyTimes: [0, 0.9, 1.8, 2.7, 3.6, 4.5, 5.4, 6],
+      photo2BeatTimes: [6, 6.5, 7, 7.5, 8, 8.5, 9, 9.5, 10, 10.5, 11, 11.5, 12],
+      motionGridTimes: [0, 0.9, 1.8, 2.7, 3.6, 4.5, 5.4, 6],
+      kickTimes: [6, 6.5, 7, 7.5, 8, 8.5, 9, 9.5, 10],
+      allKickTimes: [],
+      allBeatTimes: [],
+      dropCandidates: [{ globalDropTime: 6, musicStartOffset: 0, dropTime: 6, leadInSec: 6, score: 1, label: "Cao trào #1" }],
+      activeCandidateIndex: 0,
+    },
+    recipe,
+    2
+  );
+}
+
+const timelineStore = new StudioTimelineStore(makeDefaultFallbackProject());
+let editorUi: StudioEditorUI | null = null;
+
 const state: AppState = {
-  activeMode: "dual",
+  activeScreen: "templates",
   track: null,
   sourceUrl: null,
   exportedBlob: null,
   exportedUrl: null,
-  exportedFilename: "BeatCut_HW.mp4",
+  exportedFilename: "BeatCut_Studio.mp4",
   segments: [],
   selectedSegmentIdx: -1,
   keepSegments: [],
@@ -188,8 +263,10 @@ const state: AppState = {
   exportAbort: null,
   syncStopFn: null,
   musicAudioEl: null,
+  auditionAudio: null,
   deferredPrompt: null,
   vaultTracks: [],
+  photos: [null, null, null, null, null],
   topBitmap: null,
   bottomBitmap: null,
   extraBitmaps: [],
@@ -215,6 +292,11 @@ const state: AppState = {
   captionRenderer: null,
   dualActiveCandIdx: 0,
   dualPlay: null,
+  userTemplates: loadUserTemplates(),
+  generatedTemplates: [],
+  selectedTemplateId: BUILTIN_TEMPLATES[2].id,
+  templateFilterCategory: "all",
+  waveformPeaks: [],
 };
 
 const forceFallbackAudio =
@@ -226,13 +308,11 @@ function showToast(msg: string, isError = false): void {
   el.className = `toast${isError ? " error" : ""}`;
   el.textContent = msg;
   box.appendChild(el);
-  setTimeout(() => el.remove(), 5000);
+  setTimeout(() => el.remove(), 4500);
 }
 
 function setProgress(pct: number, msg: string, speedX = 0): void {
   const clamped = Math.max(0, Math.min(100, pct));
-  const fill = document.getElementById("progress-fill");
-  if (fill) fill.style.width = `${clamped}%`;
   const dualFill = document.getElementById("dual-btn-prog-fill");
   const hlFill = document.getElementById("hl-btn-prog-fill");
   const dualLbl = document.getElementById("dual-btn-label");
@@ -240,17 +320,21 @@ function setProgress(pct: number, msg: string, speedX = 0): void {
   if (state.exportAbort && clamped > 0 && clamped < 100) {
     if (dualFill) dualFill.style.width = `${clamped}%`;
     if (hlFill) hlFill.style.width = `${clamped}%`;
-    if (dualLbl) dualLbl.textContent = `Đang xuất 1080p... ${Math.round(clamped)}%`;
-    if (hlLbl) hlLbl.textContent = `Đang xuất 1080p... ${Math.round(clamped)}%`;
+    if (dualLbl) dualLbl.textContent = `Đang lưu video... ${Math.round(clamped)}%`;
+    if (hlLbl) hlLbl.textContent = `Đang lưu video... ${Math.round(clamped)}%`;
   } else {
     if (dualFill) dualFill.style.width = "0%";
     if (hlFill) hlFill.style.width = "0%";
-    if (dualLbl) dualLbl.textContent = "Xuất MP4 1080p";
-    if (hlLbl) hlLbl.textContent = "Xuất MP4 1080p";
+    if (dualLbl) dualLbl.textContent = "Lưu Video (HD)";
+    if (hlLbl) hlLbl.textContent = "Lưu Video (HD)";
   }
   $("progress-msg").textContent = msg;
   $("progress-stat").textContent =
     speedX > 0.1 ? `${Math.round(pct)}% · ${speedX.toFixed(1)}x` : `${Math.round(pct)}%`;
+  const dualBar = document.getElementById("dual-export-status-bar");
+  const dualMsg = document.getElementById("dual-export-status-msg");
+  if (dualMsg) dualMsg.textContent = msg;
+  if (dualBar && state.exportAbort) dualBar.classList.remove("hidden");
 }
 
 function formatShortMMSS(sec: number): string {
@@ -272,50 +356,43 @@ async function acquireWakeLock(): Promise<WakeLockSentinel | null> {
     const nav = navigator as Navigator & {
       wakeLock?: { request: (type: "screen") => Promise<WakeLockSentinel> };
     };
-    if (nav.wakeLock && typeof nav.wakeLock.request === "function") {
-      return await nav.wakeLock.request("screen");
-    }
+    if (nav.wakeLock?.request) return await nav.wakeLock.request("screen");
   } catch {
-    // Wake Lock denied or unsupported — safe no-op
+    // ignore
   }
   return null;
 }
 
 function releaseWakeLock(sentinel: WakeLockSentinel | null): void {
-  if (!sentinel) return;
   try {
-    void sentinel.release().catch(() => {});
+    void sentinel?.release().catch(() => {});
   } catch {
-    // Safe no-op
+    // ignore
   }
 }
 
 function playExportDoneChime(): void {
   try {
-    const AudioCtx =
+    const Ctx =
       window.AudioContext ||
       (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-    if (!AudioCtx) return;
-    const ctx = new AudioCtx();
+    if (!Ctx) return;
+    const ctx = new Ctx();
     const now = ctx.currentTime;
     const g = ctx.createGain();
     g.gain.setValueAtTime(0.001, now);
     g.gain.exponentialRampToValueAtTime(0.14, now + 0.02);
     g.gain.exponentialRampToValueAtTime(0.0001, now + 0.35);
     g.connect(ctx.destination);
-
-    const osc1 = ctx.createOscillator();
-    osc1.type = "sine";
-    osc1.frequency.setValueAtTime(880, now);
-    osc1.frequency.setValueAtTime(1174.66, now + 0.09);
-    osc1.connect(g);
-    osc1.start(now);
-    osc1.stop(now + 0.36);
-    setTimeout(() => {
-      void ctx.close().catch(() => {});
-    }, 500);
+    const osc = ctx.createOscillator();
+    osc.frequency.setValueAtTime(880, now);
+    osc.frequency.setValueAtTime(1174.66, now + 0.09);
+    osc.connect(g);
+    osc.start(now);
+    osc.stop(now + 0.36);
+    setTimeout(() => void ctx.close().catch(() => {}), 500);
   } catch {
-    // Audio playback blocked without gesture — harmless
+    // ignore
   }
 }
 
@@ -324,13 +401,8 @@ function setupEnvironmentAndPWA(): void {
   const isInAppWebView = /Zalo|FBAN|FBAV|Messenger|Instagram|Line|TikTok/i.test(ua);
   const missingWebCodecs =
     typeof VideoDecoder === "undefined" || typeof VideoEncoder === "undefined";
-
-  if (isInAppWebView || missingWebCodecs) {
-    $("webview-warning").classList.remove("hidden");
-  }
-  $("btn-dismiss-warn").addEventListener("click", () => {
-    $("webview-warning").classList.add("hidden");
-  });
+  if (isInAppWebView || missingWebCodecs) $("webview-warning").classList.remove("hidden");
+  $("btn-dismiss-warn").addEventListener("click", () => $("webview-warning").classList.add("hidden"));
 
   if ("serviceWorker" in navigator) {
     navigator.serviceWorker.register("/sw.js", { updateViaCache: "none" }).catch(() => {});
@@ -339,11 +411,9 @@ function setupEnvironmentAndPWA(): void {
   const isStandalone =
     window.matchMedia("(display-mode: standalone)").matches ||
     (navigator as unknown as { standalone?: boolean }).standalone === true;
-
   if (!isStandalone) {
-    const isIOS = /iPhone|iPad|iPod/i.test(ua);
-    if (isIOS) {
-      $("pwa-banner-text").textContent = "Trên iPhone: bấm Chia sẻ -> Thêm vào MH chính để dùng Offline.";
+    if (/iPhone|iPad|iPod/i.test(ua)) {
+      $("pwa-banner-text").textContent = "Trên iPhone: bấm Chia sẻ -> Thêm vào MH chính.";
       $("pwa-banner").classList.remove("hidden");
     }
     window.addEventListener("beforeinstallprompt", (e) => {
@@ -353,16 +423,13 @@ function setupEnvironmentAndPWA(): void {
       $("pwa-banner").classList.remove("hidden");
     });
   }
-
   $("btn-pwa-install").addEventListener("click", async () => {
     if (!state.deferredPrompt?.prompt) return;
     await state.deferredPrompt.prompt();
     state.deferredPrompt = null;
     $("pwa-banner").classList.add("hidden");
   });
-  $("btn-pwa-dismiss").addEventListener("click", () => {
-    $("pwa-banner").classList.add("hidden");
-  });
+  $("btn-pwa-dismiss").addEventListener("click", () => $("pwa-banner").classList.add("hidden"));
 }
 
 function initGpuProcessors(): void {
@@ -374,18 +441,283 @@ function initGpuProcessors(): void {
     state.splitGpu = new PhotoMotionRenderer(dualCanvas);
     state.splitGpu.resize(PREVIEW_PROXY_WIDTH, PREVIEW_PROXY_HEIGHT);
     state.captionRenderer = new CaptionRenderer(PREVIEW_PROXY_WIDTH, PREVIEW_PROXY_HEIGHT);
-
-    if (typeof VideoEncoder === "undefined") {
-      $("gpu-badge").textContent = "WebGL2 OK (Thiếu WebCodecs)";
-    } else {
-      $("gpu-badge").textContent = forceFallbackAudio
-        ? "WebGL2 + WebCodecs (AAC-WASM Test)"
-        : "WebGL2 + WebCodecs OK";
-    }
+    $("gpu-badge").textContent = typeof VideoEncoder === "undefined" ? "Đang chờ trình duyệt" : "Sẵn sàng";
   } catch (err) {
-    $("gpu-badge").textContent = "Lỗi WebGL2";
+    $("gpu-badge").textContent = "Lỗi đồ họa";
     showToast((err as Error).message, true);
   }
+}
+
+function syncPhotosToLegacyAndGpu(): void {
+  const active = state.photos.filter((p): p is PhotoSlotData => p !== null);
+  state.topBitmap = active[0]?.bitmap ?? null;
+  state.bottomBitmap = active[1]?.bitmap ?? null;
+  state.extraBitmaps = active.slice(2, 5).map((p) => p.bitmap);
+  state.topTransform = active[0]?.transform ?? { panX: 0, panY: 0, zoom: 1.0 };
+  state.bottomTransform = active[1]?.transform ?? { panX: 0, panY: 0, zoom: 1.0 };
+
+  if (state.splitGpu && active.length > 0) {
+    active.slice(0, 5).forEach((p, idx) => {
+      state.splitGpu?.setPhotoImage(idx, p.bitmap, p.bitmap.width, p.bitmap.height);
+    });
+    if (active.length === 1) {
+      state.splitGpu.setPhotoImage(1, active[0].bitmap, active[0].bitmap.width, active[0].bitmap.height);
+    }
+  }
+
+  // Update visual strip tiles
+  const t1 = document.getElementById("thumb-photo-1") as HTMLImageElement | null;
+  const t2 = document.getElementById("thumb-photo-2") as HTMLImageElement | null;
+  const p0 = state.photos[0];
+  const p1 = state.photos[1];
+  if (t1) {
+    t1.src = p0?.thumbUrl || "";
+    t1.classList.toggle("hidden", !p0);
+  }
+  $("photo-top-dropzone").classList.toggle("loaded", Boolean(p0));
+  $("photo-top-label").textContent = p0 ? p0.name : "+ Ảnh 1";
+  $("photo-top-meta").textContent = p0 ? `${p0.bitmap.width}×${p0.bitmap.height}` : "Mở đầu";
+
+  if (t2) {
+    t2.src = p1?.thumbUrl || "";
+    t2.classList.toggle("hidden", !p1);
+  }
+  $("photo-bottom-dropzone").classList.toggle("loaded", Boolean(p1));
+  $("photo-bottom-label").textContent = p1 ? p1.name : "+ Ảnh 2";
+  $("photo-bottom-meta").textContent = p1 ? `${p1.bitmap.width}×${p1.bitmap.height}` : "Sau cao trào";
+
+  const extraCount = state.photos.slice(2).filter(Boolean).length;
+  $("photo-extra-meta").textContent = extraCount > 0 ? `Đã chọn ${extraCount}/3 ảnh` : "0/3 phụ";
+  $("btn-photo-clear-all").classList.toggle("hidden", extraCount === 0);
+  updateEmptyHint();
+}
+
+function getDualPhotoCount(): number {
+  return state.photos.filter(Boolean).length;
+}
+
+function computeWaveformPeaksFromMusic(): number[] {
+  if (!state.musicAudio) return [];
+  const ch = state.musicAudio.getChannelData(0);
+  const sr = state.musicAudio.sampleRate;
+  const winStart = state.dualMusicStartOffset;
+  const dur = Math.max(1, state.dualDurationSec);
+  const bars = 88;
+  const peaks: number[] = [];
+  for (let i = 0; i < bars; i++) {
+    const t = winStart + ((i + 0.5) / bars) * dur;
+    const wrapped = t % Math.max(0.1, state.musicAudio.duration);
+    const s0 = Math.max(0, Math.floor((wrapped - 0.04) * sr));
+    const s1 = Math.min(ch.length, Math.ceil((wrapped + 0.04) * sr));
+    let pk = 0;
+    const stride = Math.max(1, Math.floor((s1 - s0) / 14));
+    for (let s = s0; s < s1; s += stride) {
+      const a = Math.abs(ch[s]);
+      if (a > pk) pk = a;
+    }
+    peaks.push(pk);
+  }
+  return peaks;
+}
+
+function regenerateTemplatesForCurrentMusic(): void {
+  const analysis: FullTrackDualAnalysis = state.dualFullAnalysis
+    ? {
+        ...state.dualFullAnalysis,
+        clipDurationSec: state.dualDurationSec,
+        dropTime: state.dualDropTime,
+        bpm: state.dualBpm,
+        musicStartOffset: state.dualMusicStartOffset,
+        kickTimes: state.dualKickTimes,
+        motionGridTimes: state.dualPhoto1KeyTimes,
+      }
+    : {
+        trackDurationSec: state.musicAudio?.duration ?? state.dualDurationSec,
+        clipDurationSec: state.dualDurationSec,
+        musicStartOffset: state.dualMusicStartOffset,
+        dropTime: state.dualDropTime,
+        bpm: state.dualBpm,
+        beatTimes: state.dualBeatTimes,
+        photo1KeyTimes: state.dualPhoto1KeyTimes,
+        photo2BeatTimes: state.dualPhoto2BeatTimes,
+        motionGridTimes: state.dualPhoto1KeyTimes,
+        kickTimes: state.dualKickTimes,
+        allKickTimes: [],
+        allBeatTimes: [],
+        dropCandidates: [
+          {
+            globalDropTime: state.dualDropTime,
+            musicStartOffset: state.dualMusicStartOffset,
+            dropTime: state.dualDropTime,
+            leadInSec: state.dualDropTime,
+            score: 1,
+            label: "Cao trào #1",
+          },
+        ],
+        activeCandidateIndex: 0,
+      };
+
+  const telemetry = state.musicAudio
+    ? analyzeMusicTelemetry(audioBufferToMono(state.musicAudio), state.musicAudio.sampleRate, analysis)
+    : buildFallbackTelemetry();
+  state.dualTelemetry = telemetry;
+
+  const photoCount = Math.max(1, getDualPhotoCount() || 2);
+  state.waveformPeaks = computeWaveformPeaksFromMusic();
+
+  const generated = generateTemplatesForMusic(
+    telemetry,
+    analysis,
+    photoCount,
+    state.userTemplates,
+    {
+      name: state.musicRawFile?.name ?? "Nhạc đang chọn",
+      waveformPeaks: state.waveformPeaks,
+      volume: Number($<HTMLInputElement>("dual-vol-music").value) / 100,
+      loopShortMusic: $<HTMLInputElement>("loop-short-music").checked,
+    }
+  );
+
+  // Preserve current captions across template changes
+  if (state.dualCaptions.length > 0) {
+    generated.forEach((g) => {
+      g.project.captionBlocks = state.dualCaptions.map((c, idx) => ({
+        id: `cap_${idx + 1}`,
+        startSec: c.start,
+        endSec: c.end,
+        line1: c.line1,
+        line2: c.line2,
+        fontSizeScale: 1.0,
+        yPercent: 78,
+        style: g.blueprint.captionStyle,
+      }));
+    });
+  }
+
+  state.generatedTemplates = generated;
+
+  // Keep user's selected template if it still exists, otherwise auto-select #1 ("Hợp nhất")
+  const active =
+    generated.find((g) => g.blueprint.id === state.selectedTemplateId) ?? generated[0];
+  if (active) {
+    applyGeneratedTemplate(active, true);
+  } else {
+    renderTemplateGallery();
+  }
+}
+
+function applyGeneratedTemplate(item: GeneratedTemplate, resetHistory = false): void {
+  state.selectedTemplateId = item.blueprint.id;
+  state.dualRecipe = item.recipe;
+  timelineStore.setProject(item.project, resetHistory);
+
+  $("template-match-summary").textContent = item.isBestMatch
+    ? `Gợi ý: ${item.blueprint.name}`
+    : item.blueprint.name;
+  $("dual-climax-badge").textContent = `Cao trào ${item.project.audioTrack.dropTime.toFixed(1)}s`;
+
+  renderTemplateGallery();
+  renderDualPreviewFrame(state.dualCurrentTimeSec);
+}
+
+function renderTemplateGallery(): void {
+  const grid = $("template-gallery-grid");
+  grid.innerHTML = "";
+  const coverUrl = state.photos[0]?.thumbUrl || state.photos[1]?.thumbUrl || "";
+  const cat = state.templateFilterCategory;
+  const list = state.generatedTemplates.filter((item) => {
+    if (cat === "all") return true;
+    return item.blueprint.category === cat;
+  });
+
+  if (list.length === 0) {
+    const empty = document.createElement("div");
+    empty.className = "dz-sub";
+    empty.style.gridColumn = "span 2";
+    empty.style.padding = "12px 4px";
+    empty.textContent =
+      cat === "mine"
+        ? "Chưa có mẫu riêng nào. Hãy bấm Chỉnh tay thêm rồi Lưu làm Mẫu riêng!"
+        : "Không có mẫu phù hợp trong nhóm này.";
+    grid.appendChild(empty);
+    return;
+  }
+
+  list.forEach((item) => {
+    const card = document.createElement("div");
+    card.role = "button";
+    card.tabIndex = 0;
+    card.className = `template-card${item.blueprint.id === state.selectedTemplateId ? " active" : ""}`;
+    card.dataset.templateId = item.blueprint.id;
+
+    const thumb = document.createElement("div");
+    thumb.className = "template-thumb";
+    thumb.style.background = item.blueprint.previewGradient;
+    if (coverUrl) {
+      const img = document.createElement("img");
+      img.src = coverUrl;
+      img.alt = item.blueprint.name;
+      img.style.filter = item.blueprint.previewCssFilter;
+      thumb.appendChild(img);
+    }
+
+    if (item.isBestMatch) {
+      const best = document.createElement("span");
+      best.className = "template-badge-best";
+      best.textContent = "Hợp nhất";
+      thumb.appendChild(best);
+    } else if (item.blueprint.isUserTemplate) {
+      const tag = document.createElement("span");
+      tag.className = "template-badge-best";
+      tag.style.background = "#f59e0b";
+      tag.textContent = "Của tôi";
+      thumb.appendChild(tag);
+    }
+
+    const score = document.createElement("span");
+    score.className = "template-score";
+    score.textContent = `${item.matchScore}%`;
+    thumb.appendChild(score);
+
+    if (item.blueprint.isUserTemplate) {
+      const del = document.createElement("button");
+      del.type = "button";
+      del.className = "template-del";
+      del.title = "Xóa mẫu riêng";
+      del.textContent = "×";
+      del.addEventListener("click", (e) => {
+        e.stopPropagation();
+        state.userTemplates = deleteUserTemplate(item.blueprint.id);
+        regenerateTemplatesForCurrentMusic();
+        showToast(`Đã xóa mẫu "${item.blueprint.name}".`);
+      });
+      thumb.appendChild(del);
+    }
+
+    const info = document.createElement("div");
+    info.className = "template-info";
+    const nm = document.createElement("div");
+    nm.className = "template-name";
+    nm.textContent = item.blueprint.name;
+    const rs = document.createElement("div");
+    rs.className = "template-reason";
+    rs.textContent = item.matchReason;
+    info.append(nm, rs);
+
+    card.append(thumb, info);
+    const selectHandler = () => {
+      switchTab("live");
+      applyGeneratedTemplate(item, false);
+    };
+    card.addEventListener("click", selectHandler);
+    card.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" || e.key === " ") {
+        e.preventDefault();
+        selectHandler();
+      }
+    });
+    grid.appendChild(card);
+  });
 }
 
 function getPreviewTargetSize(srcW: number, srcH: number): { w: number; h: number } {
@@ -437,210 +769,57 @@ function getCurrentFxToggles(): FxToggles {
   };
 }
 
-function getDualPhotoCount(): number {
-  return (state.topBitmap ? 1 : 0) + (state.bottomBitmap ? 1 : 0) + state.extraBitmaps.length;
-}
-
 function renderDualPreviewFrame(tSec?: number): void {
   if (!state.splitGpu) return;
-  const t = tSec !== undefined ? tSec : state.dualCurrentTimeSec;
+  const project = timelineStore.getProject();
+  const dur = project.durationSec;
+  const t = Math.max(0, Math.min(dur, tSec !== undefined ? tSec : state.dualCurrentTimeSec));
   state.dualCurrentTimeSec = t;
+  timelineStore.setPlayheadSec(t, false);
+
   const fx = getCurrentFxToggles();
-  const photoCount = Math.max(1, getDualPhotoCount() || 2);
-  const timeline = buildDualPhotoTimeline({
-    durationSec: state.dualDurationSec,
-    dropTime: state.dualDropTime,
-    beatTimes: state.dualBeatTimes,
-    photo1KeyTimes: state.dualPhoto1KeyTimes,
-    photo2BeatTimes: state.dualPhoto2BeatTimes,
-    motionGridTimes: state.dualPhoto1KeyTimes,
-    kickTimes: state.dualKickTimes,
-    bpm: state.dualBpm,
-    pulseStrength: $<HTMLSelectElement>("dual-pulse-strength").value as PulseStrength,
-    flashIntensity: state.dualFlashPercent / 19,
-    photo2KeepOriginalColor: $<HTMLInputElement>("dual-p2-clean").checked,
-    photo2SmoothTilt: $<HTMLInputElement>("dual-p2-tilt").checked,
-    vignetteEnabled: $<HTMLInputElement>("dual-vignette").checked,
-    transitionStyle: $<HTMLSelectElement>("dual-transition-style").value as TransitionStyle,
-    photo1MotionStrength: $<HTMLSelectElement>("dual-p1-motion").value as Photo1MotionStrength,
-    recipe: state.dualRecipe ?? undefined,
-    photoCount,
-    stutterTimes: state.dualTelemetry?.stutterTimes,
-    fxToggles: fx,
-  });
-  const fs = evaluateDualPhotoFrame(timeline, t);
+  const evaluated = evaluateProjectAt(project, t);
+
   if (state.captionRenderer) {
-    if (state.dualCaptions.length > 0 && fx.caption) {
-      if (state.captionRenderer.draw(state.dualCaptions, t, true)) {
+    const activeCaps = evaluated.captions.length > 0 ? evaluated.captions : state.dualCaptions;
+    if (activeCaps.length > 0 && fx.caption) {
+      if (state.captionRenderer.draw(activeCaps, t, true)) {
         state.splitGpu.setCaptionCanvas(state.captionRenderer.canvas);
       }
     } else {
       state.splitGpu.setCaptionCanvas(null);
     }
   }
+
   const effTopTransform = state.topBitmap ? state.topTransform : state.bottomTransform;
   const effBotTransform = state.bottomBitmap ? state.bottomTransform : state.topTransform;
-  const dualPreset = $<HTMLSelectElement>("dual-color-filter").value as ColorFilterId;
-  const rawDualIntensity01 = Number($<HTMLInputElement>("dual-color-intensity").value) / 100;
   const filterDec = resolveLiveFilterState({
     isBakedPreview: state.isBakedPreview,
     bypassColor: state.bypassColor,
-    preset: dualPreset,
-    intensity01: rawDualIntensity01,
+    preset: evaluated.colorFilter,
+    intensity01: evaluated.colorIntensity,
     isDualCanvasLive: true,
   });
+
   const dCanvas = $<HTMLCanvasElement>("dual-preview-canvas");
   dCanvas.style.filter = "none";
   dCanvas.dataset.bakedPreview = filterDec.isBakedPreview ? "1" : "0";
   dCanvas.dataset.shaderFilterIntensity = String(filterDec.effectiveIntensity);
+
   state.splitGpu.renderFrame({
     topTransform: effTopTransform,
     bottomTransform: effBotTransform,
-    frameState: fs,
-    preset: dualPreset,
+    frameState: evaluated.frameState,
+    preset: evaluated.colorFilter,
     intensity: filterDec.effectiveIntensity,
     bypassColor: !filterDec.shaderFilterAllowed,
   });
-  if (state.activeMode === "dual" && !$("tab-exported").classList.contains("active")) {
-    $("timecode-text").textContent = `${formatShortMMSS(t)} / ${formatShortMMSS(state.dualDurationSec)}`;
-    $<HTMLInputElement>("dual-seek-bar").value = String(t);
-    drawDualKeyframeTimeline();
-  }
-  const isPhoto1 = t < state.dualDropTime;
-  $("btn-focus-photo-1").classList.toggle("active", isPhoto1);
-  $("btn-focus-photo-2").classList.toggle("active", !isPhoto1);
-}
 
-function focusDualPhoto(slot: 1 | 2): void {
-  stopDualPreview();
-  const dur = Math.max(1.0, state.dualDurationSec);
-  const cutT = Math.max(0.4, Math.min(dur - 0.3, state.dualDropTime));
-  const t =
-    slot === 1
-      ? Math.max(0.38, Math.min(cutT * 0.5, cutT - 0.08))
-      : Math.min(Math.max(0.5, dur - 0.45), cutT + 0.25);
-  renderDualPreviewFrame(t);
-}
-
-function syncSegmentsToKeepBad(): void {
-  const { keepSegments, badSegments } = splitKeepAndBad(state.segments);
-  state.keepSegments = keepSegments;
-  state.badSegments = badSegments;
-}
-
-function updateSegmentEditorUI(): void {
-  const ed = $("segment-editor");
-  const idx = state.selectedSegmentIdx;
-  if (idx < 0 || idx >= state.segments.length) {
-    ed.classList.add("hidden");
-    return;
-  }
-  const s = state.segments[idx];
-  ed.classList.remove("hidden");
-  $("selected-seg-label").textContent = `Đoạn #${idx + 1} · ${s.keep ? "GIỮ" : "CẮT"} (${s.start.toFixed(1)}s - ${s.end.toFixed(1)}s)`;
-}
-
-function drawCutMap(): void {
-  const canvas = $<HTMLCanvasElement>("cutmap-canvas");
-  const ctx = canvas.getContext("2d");
-  if (!ctx) return;
-  const w = canvas.width;
-  const h = canvas.height;
-  const dur = Math.max(0.5, state.track?.durationSec || 10);
-
-  ctx.fillStyle = "#0a0c10";
-  ctx.fillRect(0, 0, w, h);
-
-  state.segments.forEach((s, idx) => {
-    const x0 = (s.start / dur) * w;
-    const x1 = (s.end / dur) * w;
-    const bw = Math.max(4, x1 - x0);
-    if (s.keep) {
-      ctx.fillStyle = "rgba(0, 229, 160, 0.35)";
-      ctx.strokeStyle = "#00e5a0";
-    } else {
-      ctx.fillStyle = "rgba(255, 59, 92, 0.62)";
-      ctx.strokeStyle = "#ff3b5c";
-    }
-    ctx.lineWidth = idx === state.selectedSegmentIdx ? 2.5 : 1;
-    ctx.fillRect(x0, 6, bw, h - 12);
-    ctx.strokeRect(x0, 6, bw, h - 12);
-    if (idx === state.selectedSegmentIdx) {
-      ctx.strokeStyle = "#f5c542";
-      ctx.strokeRect(x0 + 1, 7, Math.max(2, bw - 2), h - 14);
-    }
-  });
-
-  const video = $<HTMLVideoElement>("source-video");
-  const px = (Math.min(dur, video.currentTime || 0) / dur) * w;
-  ctx.strokeStyle = "#ffffff";
-  ctx.lineWidth = 2;
-  ctx.beginPath();
-  ctx.moveTo(px, 0);
-  ctx.lineTo(px, h);
-  ctx.stroke();
-
-  $("cnt-keep").textContent = String(state.keepSegments.length);
-  $("cnt-bad").textContent = String(state.badSegments.length);
-  const cleanSum = state.keepSegments.reduce((acc, s) => acc + (s.end - s.start), 0);
-  $("dur-clean").textContent = state.keepSegments.length ? `Sạch: ${cleanSum.toFixed(1)}s` : "Sạch: --";
-  updateSegmentEditorUI();
-}
-
-function drawMusicWaveform(): void {
-  const scan = state.musicScan;
-  const canvas = $<HTMLCanvasElement>("music-canvas");
-  const ctx = canvas.getContext("2d");
-  if (!scan || !ctx) return;
-  const w = canvas.width;
-  const h = canvas.height;
-  const dur = Math.max(0.1, scan.durationSec);
-
-  ctx.fillStyle = "#0a0c10";
-  ctx.fillRect(0, 0, w, h);
-
-  const x0 = (scan.hypeZoneStartSec / dur) * w;
-  const x1 = (scan.hypeZoneEndSec / dur) * w;
-  ctx.fillStyle = "rgba(255, 145, 0, 0.25)";
-  ctx.fillRect(x0, 0, Math.max(4, x1 - x0), h);
-
-  const peaks = scan.waveformPeaks;
-  ctx.fillStyle = "rgba(79, 140, 255, 0.75)";
-  const mid = h / 2;
-  for (let i = 0; i < peaks.length; i += 2) {
-    const x = (i / peaks.length) * w;
-    const bh = Math.max(2, peaks[i] * h * 0.85);
-    ctx.fillRect(x, mid - bh / 2, 1.5, bh);
-  }
-
-  const mx = (state.musicStartSec / dur) * w;
-  ctx.strokeStyle = "#ff9100";
-  ctx.lineWidth = 2;
-  ctx.beginPath();
-  ctx.moveTo(mx, 0);
-  ctx.lineTo(mx, h);
-  ctx.stroke();
-
-  $("music-start-text").textContent = `Vào nhạc: ${state.musicStartSec.toFixed(1)}s / ${dur.toFixed(1)}s`;
-}
-
-function updateSafeZoneVisibility(): void {
-  const checked = $<HTMLInputElement>("toggle-safezone").checked;
-  const isLive = $("tab-live").classList.contains("active");
-  const aspect = $<HTMLSelectElement>("aspect-mode").value as AspectMode;
-  const show = checked && isLive && (state.activeMode === "dual" || aspect !== "original");
-  $("safezone-overlay").classList.toggle("hidden", !show);
-  $("pan-x-row").classList.toggle("hidden", aspect === "original");
-}
-
-function updateEmptyHint(): void {
-  if (state.activeMode === "highlight") {
-    $("empty-hint").classList.toggle("hidden", Boolean(state.track));
-    $("empty-hint-text").textContent = "Chọn Video Game để xem trước màu WebGL2 trực tiếp 60fps";
-  } else {
-    const hasPhotos = Boolean(state.topBitmap || state.bottomBitmap);
-    $("empty-hint").classList.toggle("hidden", hasPhotos);
-    $("empty-hint-text").textContent = "Chọn 2 Ảnh để ghép nối tiếp 9:16 Theo Nhịp 60fps";
+  if (state.activeScreen !== "highlight" && !$("tab-exported").classList.contains("active")) {
+    $("timecode-text").textContent = `${formatShortMMSS(t)} / ${formatShortMMSS(dur)}`;
+    const seek = $<HTMLInputElement>("dual-seek-bar");
+    seek.max = String(dur);
+    seek.value = String(t);
   }
 }
 
@@ -651,11 +830,13 @@ function stopDualPreview(): void {
   try {
     dp.source?.stop();
   } catch {
-    // Ignore stop on ended source
+    // ignore
   }
   void dp.ctx?.close().catch(() => {});
   state.dualPlay = null;
-  $("btn-dual-play").innerHTML = "&#9654; Xem trước 60fps";
+  $("btn-dual-play").innerHTML = "&#9654; Phát";
+  const tlBtn = document.getElementById("tl-btn-play");
+  if (tlBtn) tlBtn.innerHTML = "&#9654; Phát";
 }
 
 function startDualPreview(): void {
@@ -664,12 +845,14 @@ function startDualPreview(): void {
     return;
   }
   if (!state.topBitmap && !state.bottomBitmap) {
-    showToast("Hãy chọn ít nhất 1 ảnh (hoặc đủ 2 ảnh) trước!", true);
+    showToast("Hãy chọn ít nhất 1 ảnh trước!", true);
     return;
   }
   switchTab("live");
 
-  const startOffset = state.dualCurrentTimeSec >= state.dualDurationSec - 0.1 ? 0 : state.dualCurrentTimeSec;
+  const project = timelineStore.getProject();
+  const dur = project.durationSec;
+  const startOffset = state.dualCurrentTimeSec >= dur - 0.1 ? 0 : state.dualCurrentTimeSec;
   let ctx: AudioContext | null = null;
   let source: AudioBufferSourceNode | null = null;
 
@@ -689,20 +872,24 @@ function startDualPreview(): void {
       source.connect(gain);
       gain.connect(ctx.destination);
       const audioDur = Math.max(0.1, state.musicAudio.duration);
-      const offsetInAudio = (state.dualMusicStartOffset + startOffset) % audioDur;
+      const offsetInAudio = (project.audioTrack.musicStartOffset + startOffset) % audioDur;
       source.start(0, offsetInAudio);
     } catch {
-      // Fallback visual-only preview if audio device blocked
+      // visual-only fallback
     }
   }
 
-  $("btn-dual-play").textContent = "|| Tạm dừng";
+  $("btn-dual-play").textContent = "|| Dừng";
+  const tlBtn = document.getElementById("tl-btn-play");
+  if (tlBtn) tlBtn.textContent = "|| Dừng";
+
   const dp: DualPlaySession = {
     rafId: 0,
     ctx,
     source,
     startedAtPerf: performance.now(),
     startOffsetSec: startOffset,
+    playedSfxIds: new Set<string>(),
   };
   state.dualPlay = dp;
 
@@ -710,8 +897,16 @@ function startDualPreview(): void {
     if (!state.dualPlay) return;
     const elapsed = (performance.now() - dp.startedAtPerf) / 1000;
     const cur = dp.startOffsetSec + elapsed;
-    if (cur >= state.dualDurationSec) {
-      renderDualPreviewFrame(state.dualDurationSec);
+    if (dp.ctx) {
+      for (const sfx of project.sfxBlocks) {
+        if (!dp.playedSfxIds.has(sfx.id) && cur >= sfx.startSec && sfx.startSec >= startOffset - 0.05) {
+          dp.playedSfxIds.add(sfx.id);
+          playSfxPreview(dp.ctx, sfx.sfxId, sfx.volume);
+        }
+      }
+    }
+    if (cur >= dur) {
+      renderDualPreviewFrame(dur);
       stopDualPreview();
       state.dualCurrentTimeSec = 0;
       renderDualPreviewFrame(0);
@@ -746,118 +941,60 @@ function switchTab(tab: "live" | "exported"): void {
     dCanvas.dataset.shaderFilterIntensity = "0";
   }
 
-  if (state.activeMode === "highlight") {
+  if (state.activeScreen === "highlight") {
     pCanvas.classList.toggle("hidden", !isLive);
     dCanvas.classList.add("hidden");
     $("play-bar").classList.toggle("hidden", !isLive);
     $("dual-play-bar").classList.add("hidden");
-    $("hl-track-wrap")?.classList.toggle("hidden", !isLive);
-    $("dual-track-wrap")?.classList.add("hidden");
+    $("hl-track-wrap").classList.toggle("hidden", !isLive);
+    $("dual-track-wrap").classList.add("hidden");
   } else {
     pCanvas.classList.add("hidden");
     dCanvas.classList.toggle("hidden", !isLive);
     $("play-bar").classList.add("hidden");
     $("dual-play-bar").classList.toggle("hidden", !isLive);
-    $("hl-track-wrap")?.classList.add("hidden");
-    $("dual-track-wrap")?.classList.toggle("hidden", !isLive);
+    $("hl-track-wrap").classList.add("hidden");
+    $("dual-track-wrap").classList.toggle("hidden", !isLive);
   }
   updateSafeZoneVisibility();
 }
 
-function switchMode(mode: AppMode): void {
-  if (state.activeMode === mode) return;
+function switchScreen(screen: ScreenMode): void {
+  if (state.activeScreen === screen) return;
   stopDualPreview();
   const srcVid = $<HTMLVideoElement>("source-video");
   if (!srcVid.paused) srcVid.pause();
 
-  state.activeMode = mode;
-  const isHighlight = mode === "highlight";
-  $("mode-tab-highlight").classList.toggle("active", isHighlight);
-  $("mode-tab-dual").classList.toggle("active", !isHighlight);
-  $("panel-highlight").classList.toggle("hidden", !isHighlight);
-  $("panel-dual").classList.toggle("hidden", isHighlight);
-  $("cutmap-card").classList.toggle("hidden", !isHighlight);
+  state.activeScreen = screen;
+  const shell = document.querySelector(".app-shell");
+  shell?.setAttribute("data-active-screen", screen);
+
+  $("mode-tab-templates").classList.toggle("active", screen === "templates");
+  $("mode-tab-editor").classList.toggle("active", screen === "editor");
+  $("mode-tab-highlight").classList.toggle("active", screen === "highlight");
+
+  $("panel-templates").classList.toggle("hidden", screen !== "templates");
+  $("editor-assets-panel").classList.toggle("hidden", screen !== "editor");
+  $("editor-inspector-panel").classList.toggle("hidden", screen !== "editor");
+  $("editor-timeline-panel").classList.toggle("hidden", screen !== "editor");
+  $("panel-highlight").classList.toggle("hidden", screen !== "highlight");
+
+  $("main-transport-bar").classList.toggle("hidden", screen === "editor");
+  $("dual-stage-cta-group").classList.toggle("hidden", screen === "highlight");
+  $("quick-cap-group").classList.toggle("hidden", screen !== "templates");
+  $("dual-climax-badge").classList.toggle("hidden", screen !== "templates");
+  $("cutmap-card").classList.toggle("hidden", screen !== "highlight");
 
   switchTab("live");
   updateEmptyHint();
-  if (!isHighlight) {
-    renderDualPreviewFrame(state.dualCurrentTimeSec);
-  } else {
+  if (screen === "highlight") {
     renderCurrentVideoFrame();
-  }
-}
-
-function formatDualBeatSummary(): string {
-  const nKick = state.dualKickTimes.length;
-  return `${nKick} nhịp Kick thật · ${state.dualBpm} BPM · Drop: ${state.dualDropTime.toFixed(1)}s`;
-}
-
-function drawDualKeyframeTimeline(): void {
-  const canvas = document.getElementById("dual-kf-canvas") as HTMLCanvasElement | null;
-  if (!canvas) return;
-  const ctx = canvas.getContext("2d");
-  if (!ctx) return;
-
-  const w = canvas.width;
-  const h = canvas.height;
-  const dur = Math.max(1.0, state.dualDurationSec);
-  const dropX = Math.max(0, Math.min(w, (state.dualDropTime / dur) * w));
-
-  ctx.clearRect(0, 0, w, h);
-  ctx.fillStyle = "#0a0c10";
-  ctx.fillRect(0, 0, w, h);
-
-  // Subtle Photo 1 / Photo 2 zone shading
-  ctx.fillStyle = "rgba(0, 229, 160, 0.08)";
-  ctx.fillRect(0, 0, dropX, h);
-  ctx.fillStyle = "rgba(255, 59, 92, 0.08)";
-  ctx.fillRect(dropX, 0, w - dropX, h);
-
-  // Draw music window waveform bars when audio buffer is available
-  if (state.musicAudio) {
-    const ch = state.musicAudio.getChannelData(0);
-    const sr = state.musicAudio.sampleRate;
-    const winStart = state.dualMusicStartOffset;
-    const bars = 88;
-    const barW = w / bars;
-    ctx.fillStyle = "rgba(148, 163, 184, 0.34)";
-    for (let i = 0; i < bars; i++) {
-      const t = winStart + ((i + 0.5) / bars) * dur;
-      const wrappedT = t % Math.max(0.1, state.musicAudio.duration);
-      const s0 = Math.max(0, Math.floor((wrappedT - 0.04) * sr));
-      const s1 = Math.min(ch.length, Math.ceil((wrappedT + 0.04) * sr));
-      let pk = 0;
-      const stride = Math.max(1, Math.floor((s1 - s0) / 16));
-      for (let s = s0; s < s1; s += stride) {
-        const a = Math.abs(ch[s]);
-        if (a > pk) pk = a;
-      }
-      const bh = Math.max(3, Math.min(h - 14, pk * (h - 12)));
-      ctx.fillRect(i * barW + 1, (h - bh) / 2, Math.max(1.5, barW - 2), bh);
+  } else {
+    if (screen === "editor") {
+      editorUi?.renderAll();
     }
+    renderDualPreviewFrame(state.dualCurrentTimeSec);
   }
-
-  // Draw ONLY true pure Kick markers (green in Photo 1, cyan in Photo 2); drumless sections stay empty
-  for (const t of state.dualKickTimes) {
-    if (t <= 0.01 || Math.abs(t - state.dualDropTime) < 0.03) continue;
-    const x = (t / dur) * w;
-    ctx.fillStyle = t < state.dualDropTime ? "#00e5a0" : "#38bdf8";
-    ctx.fillRect(x - 1, 6, 2, h - 12);
-    ctx.beginPath();
-    ctx.arc(x, 8, 3, 0, Math.PI * 2);
-    ctx.fill();
-  }
-
-  // Draw Drop boundary marker
-  ctx.fillStyle = "#ff9f43";
-  ctx.fillRect(dropX - 1.5, 0, 3, h);
-  ctx.font = "bold 9px sans-serif";
-  ctx.fillText("DROP", Math.min(w - 30, dropX + 4), 11);
-
-  // Current playhead
-  const px = Math.max(0, Math.min(w - 1.5, (state.dualCurrentTimeSec / dur) * w));
-  ctx.fillStyle = "#ffffff";
-  ctx.fillRect(px, 0, 1.5, h);
 }
 
 function applyDualWindowFromOffset(offsetSec: number, preferredGlobalDrop?: number): void {
@@ -879,11 +1016,9 @@ function applyDualWindowFromOffset(offsetSec: number, preferredGlobalDrop?: numb
     $("dual-music-start-val").textContent = "0:00.0";
     dropSlider.value = state.dualDropTime.toFixed(1);
     $("dual-drop-val").textContent = `${state.dualDropTime.toFixed(1)}s`;
-    $("dual-smart-summary").textContent = "Chưa nạp nhạc · Tự tìm đoạn build-up & Drop";
     $("btn-dual-next-drop").classList.add("hidden");
-    $("dual-beat-info").textContent = formatDualBeatSummary();
-    drawDualKeyframeTimeline();
-    renderDualPreviewFrame(state.dualCurrentTimeSec);
+    $("dual-beat-info").textContent = "Chưa nạp nhạc";
+    regenerateTemplatesForCurrentMusic();
     return;
   }
 
@@ -911,28 +1046,23 @@ function applyDualWindowFromOffset(offsetSec: number, preferredGlobalDrop?: numb
   const nextBtn = $("btn-dual-next-drop");
   if (cands.length >= 2) {
     nextBtn.classList.remove("hidden");
-    nextBtn.textContent = `Đổi khúc Drop (${state.dualActiveCandIdx + 1}/${cands.length})`;
+    nextBtn.textContent = `Đổi cao trào (${state.dualActiveCandIdx + 1}/${cands.length})`;
   } else {
     nextBtn.classList.add("hidden");
   }
 
-  $("dual-smart-summary").textContent = `Bắt đầu ${formatMinSec(state.dualMusicStartOffset)} → Drop tại ${state.dualDropTime.toFixed(1)}s`;
-  $("dual-beat-info").textContent = formatDualBeatSummary();
-  drawDualKeyframeTimeline();
-  renderDualPreviewFrame(state.dualCurrentTimeSec);
+  $("dual-beat-info").textContent = `${state.dualKickTimes.length} nhịp trống · Cao trào ${state.dualDropTime.toFixed(1)}s`;
+  regenerateTemplatesForCurrentMusic();
 }
 
 function resolveSelectedDualDurationSec(): number {
   const hasMusic = Boolean(state.musicAudio);
   const audioDur = state.musicAudio?.duration ?? 0;
   const mode = state.dualDurationMode;
-
   if (mode === "auto" || mode === "full") {
     if (!hasMusic) return 20.0;
     const smart = resolveSmartDualDuration(audioDur);
-    if (mode === "full") {
-      return Number(Math.max(1.0, Math.min(60.0, audioDur)).toFixed(1));
-    }
+    if (mode === "full") return Number(Math.max(1.0, Math.min(60.0, audioDur)).toFixed(1));
     return smart.clipDurationSec;
   }
   if (mode === "custom") {
@@ -941,9 +1071,7 @@ function resolveSelectedDualDurationSec(): number {
   }
   const fixed = Number(mode);
   const base = Number.isFinite(fixed) && fixed > 0 ? fixed : 20.0;
-  if (hasMusic && audioDur > 0 && audioDur < base) {
-    return Number(Math.max(1.0, audioDur).toFixed(1));
-  }
+  if (hasMusic && audioDur > 0 && audioDur < base) return Number(Math.max(1.0, audioDur).toFixed(1));
   return base;
 }
 
@@ -964,8 +1092,7 @@ function syncDualDurationBarUI(): void {
     const val = btn.dataset.dur as DualPhotoDurationMode;
     if (val === "15" || val === "20" || val === "25" || val === "30") {
       const presetSec = Number(val);
-      const hidePreset = isShort && presetSec > audioDur + 0.05;
-      btn.classList.toggle("hidden", hidePreset);
+      btn.classList.toggle("hidden", isShort && presetSec > audioDur + 0.05);
     }
     const isActive =
       val === state.dualDurationMode ||
@@ -974,8 +1101,7 @@ function syncDualDurationBarUI(): void {
   });
 
   const customWrap = $("dual-custom-duration-wrap");
-  const isCustom = state.dualDurationMode === "custom";
-  customWrap.classList.toggle("hidden", !isCustom);
+  customWrap.classList.toggle("hidden", state.dualDurationMode !== "custom");
   const customInput = $<HTMLInputElement>("dual-custom-duration");
   const maxCustom = hasMusic ? Math.min(60, Math.max(3, Number(audioDur.toFixed(1)))) : 60;
   customInput.max = String(maxCustom);
@@ -1014,30 +1140,10 @@ function recomputeDualDurationAndBeats(): void {
     } else {
       applyDualWindowFromOffset(0);
     }
-    if ($<HTMLInputElement>("dual-ai-enabled").checked && $<HTMLInputElement>("dual-ai-key").value.trim()) {
-      void runAiMusicDirectorScan(true);
-    } else {
-      $("dual-ai-status").textContent = "Offline Quantized Grid";
-    }
-    runAutoDirector();
   } else {
     state.dualFullAnalysis = null;
-    state.dualTelemetry = null;
-    state.dualRecipe = null;
-    state.dualActiveCandIdx = 0;
     applyDualWindowFromOffset(0);
-    runAutoDirector();
   }
-}
-
-function syncVibeTilesUI(activeVibeId: string, autoSuggestedId?: string | null): void {
-  document.querySelectorAll<HTMLButtonElement>("#vibe-grid button[data-vibe]").forEach((btn) => {
-    const vid = btn.dataset.vibe || "";
-    btn.classList.toggle("active", vid === activeVibeId);
-    if (autoSuggestedId !== undefined) {
-      btn.classList.toggle("is-auto", Boolean(autoSuggestedId && vid === autoSuggestedId));
-    }
-  });
 }
 
 function buildFallbackTelemetry(): MusicTelemetry {
@@ -1057,53 +1163,42 @@ function buildFallbackTelemetry(): MusicTelemetry {
   };
 }
 
-function applyRecipeToControls(recipe: EditRecipe, telemetryText?: string, autoSuggestedId?: string | null): void {
-  state.dualRecipe = recipe;
-  const card = $("auto-director-card");
-  card.setAttribute("data-archetype", recipe.archetypeId);
-  $("auto-director-text").textContent = recipe.label;
-  $("auto-director-source").textContent =
-    recipe.source === "qwen" || recipe.source === "deepseek" ? "Qwen AI Director" : telemetryText || "Offline";
-  syncVibeTilesUI(recipe.archetypeId, autoSuggestedId);
-
-  const trSel = $<HTMLSelectElement>("dual-transition-style");
-  if (Array.from(trSel.options).some((o) => o.value === recipe.transitionStyle)) {
-    trSel.value = recipe.transitionStyle;
-  }
-  const colSel = $<HTMLSelectElement>("dual-color-filter");
-  if (Array.from(colSel.options).some((o) => o.value === recipe.photo1Filter)) {
-    colSel.value = recipe.photo1Filter;
-  }
-  $<HTMLInputElement>("dual-vignette").checked = recipe.overlays.vignette;
-  $<HTMLInputElement>("dual-p2-clean").checked = recipe.photo2Filter === "original";
-}
-
-function runAutoDirector(): void {
-  const choice = $<HTMLSelectElement>("dual-archetype").value as ArchetypeChoice;
-  const photoCount = Math.max(1, getDualPhotoCount() || 2);
-  if (!state.musicAudio || !state.dualFullAnalysis) {
-    state.dualTelemetry = null;
-    const baseTel = buildFallbackTelemetry();
-    const fallbackVibe = choice === "auto" ? "radial_rgb_drop" : choice;
-    const recipe = buildArchetypeRecipe(fallbackVibe, baseTel);
-    applyRecipeToControls(recipe, "Mặc định", null);
-    renderDualPreviewFrame(state.dualCurrentTimeSec);
+function applyCaptionsFromTextarea(): void {
+  const raw = $<HTMLTextAreaElement>("caption-input").value;
+  if (!raw.trim()) {
+    state.dualCaptions = [];
+    const proj = timelineStore.getProject();
+    proj.captionBlocks = [];
+    timelineStore.setProject(proj);
+    state.captionRenderer?.invalidate();
+    renderCaptionList();
+    renderDualPreviewFrame();
     return;
   }
-  const analysis: FullTrackDualAnalysis = {
-    ...state.dualFullAnalysis,
-    dropTime: state.dualDropTime,
-    bpm: state.dualBpm,
-    musicStartOffset: state.dualMusicStartOffset,
-    kickTimes: state.dualKickTimes,
-  };
-  const mono = audioBufferToMono(state.musicAudio);
-  const telemetry = analyzeMusicTelemetry(mono, state.musicAudio.sampleRate, analysis);
-  state.dualTelemetry = telemetry;
-  const autoProposal = chooseAutoEditRecipe(telemetry, photoCount, "auto");
-  const recipe = choice === "auto" ? autoProposal : chooseAutoEditRecipe(telemetry, photoCount, choice);
-  applyRecipeToControls(recipe, describeTelemetry(telemetry), autoProposal.archetypeId);
-  renderDualPreviewFrame(state.dualCurrentTimeSec);
+  const caseMode = $<HTMLSelectElement>("caption-case").value as CaptionCaseMode;
+  const anchors = state.dualKickTimes.length > 0 ? state.dualKickTimes : state.dualPhoto2BeatTimes;
+  state.dualCaptions = buildCaptionCues(raw, {
+    clipStartSec: state.dualMusicStartOffset,
+    clipDur: timelineStore.getProject().durationSec,
+    anchorTimes: anchors,
+    caseMode,
+  });
+  const proj = timelineStore.getProject();
+  proj.captionBlocks = state.dualCaptions.map((c, idx) => ({
+    id: `cap_${idx + 1}`,
+    startSec: c.start,
+    endSec: c.end,
+    line1: c.line1,
+    line2: c.line2,
+    fontSizeScale: 1.0,
+    yPercent: 78,
+    style: "classic",
+  }));
+  timelineStore.setProject(proj);
+  state.captionRenderer?.invalidate();
+  renderCaptionList();
+  renderDualPreviewFrame();
+  showToast(`Đã tạo ${state.dualCaptions.length} đoạn chữ chạy 2 dòng!`);
 }
 
 function renderCaptionList(): void {
@@ -1112,23 +1207,15 @@ function renderCaptionList(): void {
   state.dualCaptions.forEach((cue, idx) => {
     const row = document.createElement("div");
     row.className = "caption-row";
-
     const stIn = document.createElement("input");
     stIn.type = "number";
     stIn.step = "0.1";
-    stIn.min = "0";
-    stIn.max = String(state.dualDurationSec);
     stIn.value = cue.start.toFixed(1);
     stIn.addEventListener("change", () => {
-      const val = Math.max(0, Math.min(state.dualDurationSec - 0.1, Number(stIn.value) || 0));
-      state.dualCaptions[idx].start = val;
-      if (state.dualCaptions[idx].end <= val + 0.1) {
-        state.dualCaptions[idx].end = Math.min(state.dualDurationSec, val + 1.5);
-      }
+      state.dualCaptions[idx].start = Math.max(0, Number(stIn.value) || 0);
       state.captionRenderer?.invalidate();
       renderDualPreviewFrame();
     });
-
     const l1In = document.createElement("input");
     l1In.type = "text";
     l1In.value = cue.line1;
@@ -1137,7 +1224,6 @@ function renderCaptionList(): void {
       state.captionRenderer?.invalidate();
       renderDualPreviewFrame();
     });
-
     const l2In = document.createElement("input");
     l2In.type = "text";
     l2In.value = cue.line2;
@@ -1146,7 +1232,6 @@ function renderCaptionList(): void {
       state.captionRenderer?.invalidate();
       renderDualPreviewFrame();
     });
-
     const delBtn = document.createElement("button");
     delBtn.type = "button";
     delBtn.className = "btn btn-ghost btn-xs";
@@ -1157,61 +1242,9 @@ function renderCaptionList(): void {
       renderCaptionList();
       renderDualPreviewFrame();
     });
-
     row.append(stIn, l1In, l2In, delBtn);
     box.appendChild(row);
   });
-}
-
-function applyCaptionsFromTextarea(): void {
-  const raw = $<HTMLTextAreaElement>("caption-input").value;
-  if (!raw.trim()) {
-    state.dualCaptions = [];
-    state.captionRenderer?.invalidate();
-    renderCaptionList();
-    renderDualPreviewFrame();
-    return;
-  }
-  const caseMode = $<HTMLSelectElement>("caption-case").value as CaptionCaseMode;
-  const anchors = state.dualKickTimes.length > 0 ? state.dualKickTimes : state.dualPhoto2BeatTimes;
-  state.dualCaptions = buildCaptionCues(raw, {
-    clipStartSec: state.dualMusicStartOffset,
-    clipDur: state.dualDurationSec,
-    anchorTimes: anchors,
-    caseMode,
-  });
-  state.captionRenderer?.invalidate();
-  renderCaptionList();
-  renderDualPreviewFrame();
-  showToast(`Đã tạo ${state.dualCaptions.length} đoạn Cap 2 dòng!`);
-}
-
-async function runAiMusicDirectorScan(silent = false): Promise<void> {
-  const statusEl = $("dual-ai-status");
-  if (!state.musicAudio) {
-    if (!silent) showToast("Hãy nạp nhạc trước khi quét AI!", true);
-    return;
-  }
-  const apiKey = $<HTMLInputElement>("dual-ai-key").value.trim();
-  if (!apiKey) {
-    statusEl.textContent = "Offline Quantized Grid";
-    if (!silent) showToast("Chưa nhập Gemini API Key — đang dùng Offline Quantized Grid.");
-    return;
-  }
-  statusEl.textContent = "Đang phân tích AI Gemini...";
-  try {
-    const mono = audioBufferToMono(state.musicAudio);
-    const aiDir = await analyzeMusicWithGemini(mono, state.musicAudio.sampleRate, state.dualDurationSec, apiKey);
-    if (state.dualFullAnalysis) {
-      state.dualFullAnalysis.aiDirection = aiDir;
-      statusEl.textContent = `AI Gemini Active (${aiDir.bpm} BPM)`;
-      applyDualWindowFromOffset(aiDir.bestClipStartSec, aiDir.exactDropImpactSec);
-      if (!silent) showToast(`AI Gemini đã khóa nhịp Drop: ${aiDir.energyProfile}`);
-    }
-  } catch (err) {
-    statusEl.textContent = "Offline Quantized Grid";
-    if (!silent) showToast(`AI fallback Offline: ${(err as Error).message}`, true);
-  }
 }
 
 function syncAudioLoadedUI(name: string): void {
@@ -1219,15 +1252,21 @@ function syncAudioLoadedUI(name: string): void {
   const smart = resolveSmartDualDuration(dur);
   state.dualDurationMode = smart.mode;
   state.dualCustomDurationSec = smart.clipDurationSec;
+
   $("audio-dropzone").classList.add("loaded");
   $("audio-label").textContent = name;
-  $("audio-meta").textContent = `Đã bắt đoạn sung tại ${state.musicStartSec.toFixed(1)}s (${dur.toFixed(1)}s)`;
+  $("audio-meta").textContent = `Đoạn hay nhất từ ${state.musicStartSec.toFixed(1)}s (${dur.toFixed(1)}s)`;
+
   $("dual-audio-dropzone").classList.add("loaded");
   $("dual-audio-label").textContent = name;
   $("dual-audio-meta").textContent =
-    dur < 30
-      ? `Hết bài ${dur.toFixed(1)}s (<30s) · Tự chạy từ 0:00`
-      : `Dài ${dur.toFixed(1)}s · Mặc định 20s + dạo trước Drop`;
+    dur < 30 ? `Hết bài ${dur.toFixed(1)}s` : `Dài ${dur.toFixed(1)}s · Mặc định 20s`;
+
+  $("audio-loaded-bar").classList.remove("hidden");
+  $("audio-card-name").textContent = name;
+  $("audio-card-info").textContent =
+    dur < 30 ? `Hết bài ${dur.toFixed(1)}s · Chạy từ đầu` : `Tổng dài ${dur.toFixed(1)}s · Tự căn cao trào`;
+
   $("btn-save-vault").classList.toggle("hidden", !state.musicRawFile);
   $("btn-dual-save-vault").classList.toggle("hidden", !state.musicRawFile);
   $("music-box").classList.remove("hidden");
@@ -1245,7 +1284,7 @@ async function decodeAndLoadMusicBuffer(
   const file = new File([rawArrayBuffer.slice(0)], name, { type: mimeType || "audio/mpeg" });
   const extRes = await extractAudioFromMediaFile(file, preferredTrack, { skipPcApi: true });
   const buf = extRes.audioBuffer;
-  if (!buf) throw new Error("Không tìm thấy track âm thanh hợp lệ.");
+  if (!buf) throw new Error("Không tìm thấy âm thanh hợp lệ trong file.");
   state.musicAudio = buf;
   state.musicSourceFile = file;
   state.musicTracks = extRes.tracks;
@@ -1269,19 +1308,18 @@ function renderMusicTrackPills(): void {
     el.innerHTML = "";
     el.classList.toggle("hidden", !show);
     if (!show) continue;
-
     for (const idx of state.musicAudibleIndices) {
       const btn = document.createElement("button");
       btn.type = "button";
       btn.className = `track-pill${state.musicSelectedTrack === idx ? " active" : ""}`;
-      btn.textContent = `Track ${idx + 1}`;
+      btn.textContent = `Kênh ${idx + 1}`;
       btn.addEventListener("click", () => void switchMusicTrack(idx));
       el.appendChild(btn);
     }
     const mixBtn = document.createElement("button");
     mixBtn.type = "button";
     mixBtn.className = `track-pill${state.musicSelectedTrack === "mix" ? " active" : ""}`;
-    mixBtn.textContent = "Gộp";
+    mixBtn.textContent = "Gộp chung";
     mixBtn.addEventListener("click", () => void switchMusicTrack("mix"));
     el.appendChild(mixBtn);
   }
@@ -1290,16 +1328,16 @@ function renderMusicTrackPills(): void {
 async function switchMusicTrack(trackChoice: number | "mix"): Promise<void> {
   if (!state.musicRawFile) return;
   try {
-    setProgress(25, trackChoice === "mix" ? "Đang gộp các track có tiếng..." : `Đang tách Track ${Number(trackChoice) + 1}...`);
+    setProgress(25, trackChoice === "mix" ? "Đang gộp các kênh tiếng..." : `Đang tách kênh ${Number(trackChoice) + 1}...`);
     await decodeAndLoadMusicBuffer(
       state.musicRawFile.name,
       state.musicRawFile.buffer,
       state.musicRawFile.mimeType,
       trackChoice
     );
-    setProgress(100, trackChoice === "mix" ? "Đã gộp âm thanh!" : `Đã chuyển sang Track ${Number(trackChoice) + 1}!`);
+    setProgress(100, "Đã chuyển kênh âm thanh!");
   } catch (err) {
-    setProgress(0, "Lỗi đổi track");
+    setProgress(0, "Lỗi đổi kênh tiếng");
     showToast((err as Error).message, true);
   }
 }
@@ -1313,13 +1351,7 @@ async function refreshVaultUI(): Promise<void> {
   const renderInto = (containerId: string) => {
     const box = $(containerId);
     box.innerHTML = "";
-    if (state.vaultTracks.length === 0) {
-      const empty = document.createElement("span");
-      empty.className = "dz-sub";
-      empty.textContent = "Chưa có bài nào trong Kho tủ.";
-      box.appendChild(empty);
-      return;
-    }
+    if (state.vaultTracks.length === 0) return;
     for (const item of state.vaultTracks) {
       const chip = document.createElement("div");
       chip.className = "vault-chip";
@@ -1330,36 +1362,22 @@ async function refreshVaultUI(): Promise<void> {
       pick.addEventListener("click", async () => {
         try {
           const rec = await getFavoriteTrack(item.id);
-          if (!rec) {
-            showToast("Không tìm thấy dữ liệu bài nhạc trong Kho.", true);
-            return;
-          }
-          setProgress(20, `Đang nạp từ Kho: ${rec.name}...`);
+          if (!rec) return;
           await decodeAndLoadMusicBuffer(rec.name, rec.buffer, rec.mimeType);
-          setProgress(100, `Đã nạp ${rec.name} từ Kho tủ!`);
-          showToast(`Đã chọn bài "${rec.name}" từ Kho nhạc tủ!`);
+          showToast(`Đã mở bài "${rec.name}"!`);
         } catch (err) {
           showToast((err as Error).message, true);
         }
       });
-
       const del = document.createElement("button");
       del.type = "button";
       del.className = "vault-chip-del";
-      del.title = "Xóa khỏi Kho";
       del.textContent = "×";
       del.addEventListener("click", async () => {
-        try {
-          await deleteFavoriteTrack(item.id);
-          await refreshVaultUI();
-          showToast(`Đã xóa "${item.name}" khỏi Kho nhạc tủ.`);
-        } catch (err) {
-          showToast((err as Error).message, true);
-        }
+        await deleteFavoriteTrack(item.id);
+        await refreshVaultUI();
       });
-
-      chip.appendChild(pick);
-      chip.appendChild(del);
+      chip.append(pick, del);
       box.appendChild(chip);
     }
   };
@@ -1370,205 +1388,220 @@ async function refreshVaultUI(): Promise<void> {
 async function decodeGameAudioSafely(file: File): Promise<{ buffer: AudioBuffer | null; note?: string }> {
   try {
     const extracted = await extractAudioFromMediaFile(file, undefined, { skipPcApi: true });
-    if (extracted.audioBuffer && extracted.audioBuffer.length > 0) {
-      return { buffer: extracted.audioBuffer };
-    }
-  } catch (err) {
-    console.warn("Mediabunny/WebAudio không giải mã được tiếng game, thử FFmpeg.wasm:", err);
+    if (extracted.audioBuffer && extracted.audioBuffer.length > 0) return { buffer: extracted.audioBuffer };
+  } catch {
+    // fallback
   }
-
   try {
     const direct = await decodeAudioFromFile(file);
-    if (direct && direct.length > 0) {
-      return { buffer: direct };
-    }
-  } catch (err) {
-    console.warn("Web Audio decodeAudioData thất bại trên video game, thử tách WAV bằng FFmpeg.wasm:", err);
+    if (direct && direct.length > 0) return { buffer: direct };
+  } catch {
+    // fallback
   }
-
   try {
     const wavBuf = await extractAudioWavWithFfmpegWasm(file);
     if (wavBuf && wavBuf.byteLength > 44) {
-      const AudioCtx =
+      const Ctx =
         window.AudioContext ||
         (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-      const ctx = new AudioCtx();
+      const ctx = new Ctx();
       try {
         const decoded = await ctx.decodeAudioData(wavBuf.slice(0));
-        if (decoded && decoded.length > 0) {
-          return { buffer: decoded, note: "Đã tự tách âm thanh WAV tương thích từ video giả lập." };
-        }
+        if (decoded && decoded.length > 0) return { buffer: decoded };
       } finally {
         ctx.close().catch(() => {});
       }
     }
-  } catch (wavErr) {
-    console.warn("FFmpeg.wasm WAV fallback không tách được âm thanh game:", wavErr);
+  } catch {
+    // silent fallback
   }
-
-  return {
-    buffer: null,
-    note: "Track tiếng game bị lỗi/rỗng hoặc không tương thích — tiếp tục edit với tiếng game im lặng.",
-  };
+  return { buffer: null, note: "Video chưa có âm thanh game — tiếp tục với tiếng game tắt." };
 }
 
 async function handleVideoFile(file: File): Promise<void> {
-  setProgress(5, `Đang kiểm tra & nạp ${file.name}...`);
+  setProgress(5, `Đang nạp ${file.name}...`);
   try {
     const track = await loadAndPrepareVideoTrack(file, (pct, msg) => setProgress(pct, msg));
-    const activeFile = track.file;
     state.track = track;
     state.keepSegments = [{ start: 0, end: Math.max(0.25, track.durationSec - 0.001), label: "clean" }];
     state.badSegments = [];
     state.segments = buildTimelineSegments(state.keepSegments, state.badSegments, track.durationSec);
     state.selectedSegmentIdx = state.segments.length ? 0 : -1;
-    state.exportedBlob = null;
-    $("btn-save-album").classList.add("hidden");
-    $("tab-exported").setAttribute("disabled", "true");
-
     if (state.sourceUrl) URL.revokeObjectURL(state.sourceUrl);
-    state.sourceUrl = URL.createObjectURL(activeFile);
-
+    state.sourceUrl = URL.createObjectURL(track.file);
     const video = $<HTMLVideoElement>("source-video");
     video.src = state.sourceUrl;
     await new Promise<void>((resolve) => {
       video.onloadeddata = () => resolve();
       video.onerror = () => resolve();
     });
-
     updateEmptyHint();
     $("video-dropzone").classList.add("loaded");
-    $("video-label").textContent = activeFile.name;
-    const normSuffix = track.normalizationNote ? ` · ${track.normalizationNote}` : "";
-    $("video-meta").textContent =
-      `${track.width}x${track.height} @ ${track.fps.toFixed(1)}fps · ${track.durationSec.toFixed(1)}s${normSuffix}`;
-    if (track.decoderTier === 4 && track.normalizationNote) {
-      showToast(`${track.normalizationNote} (${track.width}x${track.height})`);
-    }
-
+    $("video-label").textContent = track.file.name;
+    $("video-meta").textContent = `${track.width}×${track.height} · ${track.durationSec.toFixed(1)}s`;
     $<HTMLInputElement>("seek-bar").max = String(track.durationSec);
     switchTab("live");
     renderCurrentVideoFrame();
     drawCutMap();
-
-    setProgress(96, "Đang giải mã track âm thanh game...");
     if (track.hasAudio) {
-      const audRes = await decodeGameAudioSafely(activeFile);
-      state.gameAudio = audRes.buffer;
-      if (audRes.note) {
-        showToast(audRes.note, !audRes.buffer);
-      }
+      const aud = await decodeGameAudioSafely(track.file);
+      state.gameAudio = aud.buffer;
     } else {
       state.gameAudio = null;
     }
-    setProgress(100, `Đã sẵn sàng ${activeFile.name}`);
+    setProgress(100, `Đã sẵn sàng ${track.file.name}`);
   } catch (err) {
-    console.error("Video import failed:", err);
-    setProgress(0, `Lỗi đọc video: ${(err as Error).message}`);
+    setProgress(0, "Lỗi đọc video");
     showToast((err as Error).message, true);
   }
 }
 
 async function handleAudioFile(file: File): Promise<void> {
-  setProgress(10, `Đang giải mã nhạc ${file.name}...`);
+  setProgress(10, `Đang phân tích nhạc ${file.name}...`);
   try {
     const raw = await file.arrayBuffer();
     await decodeAndLoadMusicBuffer(file.name, raw, file.type || "audio/mpeg");
-    const extraTrackNote =
-      state.musicTracks.length > 1
-        ? ` (Tự chọn Track ${typeof state.musicSelectedTrack === "number" ? state.musicSelectedTrack + 1 : "Gộp"})`
-        : "";
-    setProgress(100, `Đã quét nhạc & tách tiếng${extraTrackNote}!`);
-    if (state.musicTracks.length > 1) {
-      showToast(`Đã nhận ${state.musicTracks.length} track âm thanh — tự chọn Track ${typeof state.musicSelectedTrack === "number" ? state.musicSelectedTrack + 1 : "Gộp"}`);
-    }
+    setProgress(100, `Đã tự dựng kho mẫu cho ${file.name}`);
+    showToast("Đã phân tích nhịp trống & dựng xong các mẫu phù hợp!");
   } catch (err) {
     setProgress(0, "Lỗi đọc nhạc");
     showToast((err as Error).message, true);
   }
 }
 
-async function handleDualPhotoFile(slot: "top" | "bottom", file: File): Promise<void> {
+async function handlePhotoUpload(slotIndex: number, file: File): Promise<void> {
   try {
     const bmp = await createImageBitmap(file);
     const thumbUrl = URL.createObjectURL(file);
-    if (slot === "top") {
-      state.topBitmap?.close();
-      state.topBitmap = bmp;
-      state.topTransform = { panX: 0, panY: 0, zoom: Number($<HTMLInputElement>("dual-top-zoom").value) / 100 };
-      state.splitGpu?.setTopImage(bmp, bmp.width, bmp.height);
-      if (!state.bottomBitmap) {
-        state.splitGpu?.setBottomImage(bmp, bmp.width, bmp.height);
-      }
-      const t1 = document.getElementById("thumb-photo-1") as HTMLImageElement | null;
-      if (t1) {
-        if (t1.dataset.blobUrl) URL.revokeObjectURL(t1.dataset.blobUrl);
-        t1.dataset.blobUrl = thumbUrl;
-        t1.src = thumbUrl;
-        t1.classList.remove("hidden");
-      }
-      $("photo-top-dropzone").classList.add("loaded");
-      $("photo-top-label").textContent = file.name;
-      $("photo-top-meta").textContent = `${bmp.width}x${bmp.height}`;
-    } else {
-      state.bottomBitmap?.close();
-      state.bottomBitmap = bmp;
-      state.bottomTransform = { panX: 0, panY: 0, zoom: Number($<HTMLInputElement>("dual-bottom-zoom").value) / 100 };
-      state.splitGpu?.setBottomImage(bmp, bmp.width, bmp.height);
-      if (!state.topBitmap) {
-        state.splitGpu?.setTopImage(bmp, bmp.width, bmp.height);
-      }
-      const t2 = document.getElementById("thumb-photo-2") as HTMLImageElement | null;
-      if (t2) {
-        if (t2.dataset.blobUrl) URL.revokeObjectURL(t2.dataset.blobUrl);
-        t2.dataset.blobUrl = thumbUrl;
-        t2.src = thumbUrl;
-        t2.classList.remove("hidden");
-      }
-      $("photo-bottom-dropzone").classList.add("loaded");
-      $("photo-bottom-label").textContent = file.name;
-      $("photo-bottom-meta").textContent = `${bmp.width}x${bmp.height}`;
+    const old = state.photos[slotIndex];
+    if (old) {
+      old.bitmap.close();
+      URL.revokeObjectURL(old.thumbUrl);
     }
-    updateEmptyHint();
-    focusDualPhoto(slot === "top" ? 1 : 2);
-    if (state.musicAudio && state.dualFullAnalysis) runAutoDirector();
+    state.photos[slotIndex] = {
+      bitmap: bmp,
+      name: file.name,
+      thumbUrl,
+      transform: { panX: 0, panY: 0, zoom: 1.0 },
+    };
+    syncPhotosToLegacyAndGpu();
+    regenerateTemplatesForCurrentMusic();
+    renderDualPreviewFrame(slotIndex === 0 ? 0.45 : Math.min(state.dualDurationSec - 0.3, state.dualDropTime + 0.25));
   } catch (err) {
-    showToast(`Không đọc được Ảnh ${slot === "top" ? "1" : "2"}: ${(err as Error).message}`, true);
+    showToast(`Không đọc được ảnh: ${(err as Error).message}`, true);
   }
 }
 
 async function handleExtraPhotoFiles(files: FileList): Promise<void> {
-  state.extraBitmaps.forEach((b) => b.close());
-  state.extraBitmaps = [];
   const chosen = Array.from(files).slice(0, 3);
   for (let i = 0; i < chosen.length; i++) {
-    try {
-      const bmp = await createImageBitmap(chosen[i]);
-      state.extraBitmaps.push(bmp);
-      state.splitGpu?.setPhotoImage(2 + i, bmp, bmp.width, bmp.height);
-    } catch {
-      // skip invalid file cleanly
-    }
+    await handlePhotoUpload(2 + i, chosen[i]);
   }
-  $("photo-extra-meta").textContent =
-    state.extraBitmaps.length > 0
-      ? `Đã nạp ${state.extraBitmaps.length}/3 ảnh phụ (${chosen.map((f) => f.name).join(", ")})`
-      : "Chưa có ảnh phụ (0/3)";
-  $("btn-photo-extra-clear").classList.toggle("hidden", state.extraBitmaps.length === 0);
-  updateEmptyHint();
-  if (state.musicAudio && state.dualFullAnalysis) runAutoDirector();
-  renderDualPreviewFrame();
 }
 
-function clearExtraPhotos(): void {
-  state.extraBitmaps.forEach((b) => b.close());
-  state.extraBitmaps = [];
-  $<HTMLInputElement>("photo-extra-input").value = "";
-  $("photo-extra-meta").textContent = "Chưa có ảnh phụ (0/3)";
-  $("btn-photo-extra-clear").classList.add("hidden");
-  updateEmptyHint();
-  if (state.musicAudio && state.dualFullAnalysis) runAutoDirector();
-  renderDualPreviewFrame();
+function swapPhotoSlots(fromIdx: number, toIdx: number): void {
+  if (fromIdx === toIdx || fromIdx < 0 || toIdx < 0 || fromIdx >= 5 || toIdx >= 5) return;
+  const tmp = state.photos[fromIdx];
+  state.photos[fromIdx] = state.photos[toIdx];
+  state.photos[toIdx] = tmp;
+  syncPhotosToLegacyAndGpu();
+  regenerateTemplatesForCurrentMusic();
+}
+
+function syncSegmentsToKeepBad(): void {
+  const { keepSegments, badSegments } = splitKeepAndBad(state.segments);
+  state.keepSegments = keepSegments;
+  state.badSegments = badSegments;
+}
+
+function drawCutMap(): void {
+  const canvas = $<HTMLCanvasElement>("cutmap-canvas");
+  const ctx = canvas.getContext("2d");
+  if (!ctx) return;
+  const w = canvas.width;
+  const h = canvas.height;
+  const dur = Math.max(0.5, state.track?.durationSec || 10);
+  ctx.fillStyle = "#0a0c10";
+  ctx.fillRect(0, 0, w, h);
+  state.segments.forEach((s, idx) => {
+    const x0 = (s.start / dur) * w;
+    const bw = Math.max(4, (s.end / dur) * w - x0);
+    ctx.fillStyle = s.keep ? "rgba(0, 229, 160, 0.35)" : "rgba(255, 59, 92, 0.62)";
+    ctx.strokeStyle = idx === state.selectedSegmentIdx ? "#f5c542" : s.keep ? "#00e5a0" : "#ff3b5c";
+    ctx.lineWidth = idx === state.selectedSegmentIdx ? 2 : 1;
+    ctx.fillRect(x0, 5, bw, h - 10);
+    ctx.strokeRect(x0, 5, bw, h - 10);
+  });
+  const video = $<HTMLVideoElement>("source-video");
+  const px = (Math.min(dur, video.currentTime || 0) / dur) * w;
+  ctx.strokeStyle = "#ffffff";
+  ctx.beginPath();
+  ctx.moveTo(px, 0);
+  ctx.lineTo(px, h);
+  ctx.stroke();
+
+  $("cnt-keep").textContent = String(state.keepSegments.length);
+  $("cnt-bad").textContent = String(state.badSegments.length);
+  const cleanSum = state.keepSegments.reduce((acc, s) => acc + (s.end - s.start), 0);
+  $("dur-clean").textContent = state.keepSegments.length ? `Sạch: ${cleanSum.toFixed(1)}s` : "Sạch: --";
+  const ed = $("segment-editor");
+  if (state.selectedSegmentIdx < 0 || state.selectedSegmentIdx >= state.segments.length) {
+    ed.classList.add("hidden");
+  } else {
+    const s = state.segments[state.selectedSegmentIdx];
+    ed.classList.remove("hidden");
+    $("selected-seg-label").textContent = `Đoạn #${state.selectedSegmentIdx + 1} · ${s.keep ? "GIỮ" : "CẮT"}`;
+  }
+}
+
+function drawMusicWaveform(): void {
+  const scan = state.musicScan;
+  const canvas = $<HTMLCanvasElement>("music-canvas");
+  const ctx = canvas.getContext("2d");
+  if (!scan || !ctx) return;
+  const w = canvas.width;
+  const h = canvas.height;
+  const dur = Math.max(0.1, scan.durationSec);
+  ctx.fillStyle = "#0a0c10";
+  ctx.fillRect(0, 0, w, h);
+  const x0 = (scan.hypeZoneStartSec / dur) * w;
+  const x1 = (scan.hypeZoneEndSec / dur) * w;
+  ctx.fillStyle = "rgba(255, 145, 0, 0.25)";
+  ctx.fillRect(x0, 0, Math.max(4, x1 - x0), h);
+  const peaks = scan.waveformPeaks;
+  ctx.fillStyle = "rgba(79, 140, 255, 0.75)";
+  for (let i = 0; i < peaks.length; i += 2) {
+    const x = (i / peaks.length) * w;
+    const bh = Math.max(2, peaks[i] * h * 0.85);
+    ctx.fillRect(x, h / 2 - bh / 2, 1.5, bh);
+  }
+  const mx = (state.musicStartSec / dur) * w;
+  ctx.strokeStyle = "#ff9100";
+  ctx.beginPath();
+  ctx.moveTo(mx, 0);
+  ctx.lineTo(mx, h);
+  ctx.stroke();
+  $("music-start-text").textContent = `Vào nhạc: ${state.musicStartSec.toFixed(1)}s / ${dur.toFixed(1)}s`;
+}
+
+function updateSafeZoneVisibility(): void {
+  const checked = $<HTMLInputElement>("toggle-safezone").checked;
+  const isLive = $("tab-live").classList.contains("active");
+  const aspect = $<HTMLSelectElement>("aspect-mode").value as AspectMode;
+  const show = checked && isLive && (state.activeScreen !== "highlight" || aspect !== "original");
+  $("safezone-overlay").classList.toggle("hidden", !show);
+  $("pan-x-row").classList.toggle("hidden", aspect === "original");
+}
+
+function updateEmptyHint(): void {
+  if (state.activeScreen === "highlight") {
+    $("empty-hint").classList.toggle("hidden", Boolean(state.track));
+    $("empty-hint-text").textContent = "Chọn Video Game bên trái để bắt đầu cắt cảnh";
+  } else {
+    const hasPhotos = getDualPhotoCount() > 0;
+    $("empty-hint").classList.toggle("hidden", hasPhotos);
+    $("empty-hint-text").textContent = "Chọn nhạc và 1–5 ảnh bên trái để xem trước mẫu tự sinh";
+  }
 }
 
 function applyPersistedSettings(): void {
@@ -1576,19 +1609,16 @@ function applyPersistedSettings(): void {
   $<HTMLSelectElement>("color-filter").value = s.colorFilter;
   $<HTMLInputElement>("color-intensity").value = String(s.colorIntensity);
   $("color-intensity-val").textContent = `${s.colorIntensity}%`;
-
   $<HTMLInputElement>("vol-game").value = String(s.gameVolume);
   $("vol-game-val").textContent = `${s.gameVolume}%`;
   $<HTMLInputElement>("vol-music").value = String(s.musicVolume);
   $("vol-music-val").textContent = `${s.musicVolume}%`;
   $<HTMLInputElement>("dual-vol-music").value = String(s.musicVolume);
   $("dual-vol-music-val").textContent = `${s.musicVolume}%`;
-
   $<HTMLInputElement>("loop-short-music").checked = s.loopShortMusic;
   $<HTMLSelectElement>("quality-preset").value = s.quality;
   $<HTMLSelectElement>("impact-mode").value = s.impactMode;
   $<HTMLSelectElement>("aspect-mode").value = s.aspectMode;
-
   $<HTMLSelectElement>("dual-color-filter").value = s.dualColorFilter;
   $<HTMLInputElement>("dual-color-intensity").value = String(s.dualColorIntensity);
   $("dual-color-intensity-val").textContent = `${s.dualColorIntensity}%`;
@@ -1601,9 +1631,6 @@ function applyPersistedSettings(): void {
   $<HTMLSelectElement>("dual-music-mode").value = s.dualMusicStartMode;
   state.dualBeatDensity = s.dualBeatDensity;
   state.dualFlashPercent = s.dualFlashPercent;
-  document.querySelectorAll<HTMLButtonElement>("#dual-density-group button[data-density]").forEach((b) => {
-    b.classList.toggle("active", b.dataset.density === s.dualBeatDensity);
-  });
   $<HTMLInputElement>("dual-flash-pct").value = String(s.dualFlashPercent);
   $("dual-flash-pct-val").textContent = `${s.dualFlashPercent}%`;
   $<HTMLInputElement>("dual-p2-clean").checked = s.dualPhoto2KeepOriginal;
@@ -1613,7 +1640,6 @@ function applyPersistedSettings(): void {
   $<HTMLSelectElement>("dual-p1-motion").value = s.dualPhoto1Motion;
   $<HTMLInputElement>("dual-ai-enabled").checked = s.dualAiEnabled;
   $<HTMLInputElement>("dual-ai-key").value = s.dualAiApiKey;
-  $("dual-ai-status").textContent = s.dualAiEnabled && s.dualAiApiKey.trim() ? "AI Gemini Ready" : "Offline Quantized Grid";
   $<HTMLSelectElement>("dual-archetype").value = s.dualArchetype;
   $<HTMLInputElement>("fx-light-leak").checked = s.fxLightLeak;
   $<HTMLInputElement>("fx-dust").checked = s.fxDust;
@@ -1624,16 +1650,8 @@ function applyPersistedSettings(): void {
   $<HTMLInputElement>("ds-api-key").value = ds.apiKey;
   $<HTMLInputElement>("ds-base-url").value = ds.baseUrl;
   $<HTMLInputElement>("ds-model").value = ds.model;
-  const visEl = document.getElementById("ds-vision-enabled") as HTMLInputElement | null;
-  if (visEl) visEl.checked = ds.enableVision;
-  document.querySelectorAll<HTMLButtonElement>("#ai-preset-bar button[data-ai-preset]").forEach((btn) => {
-    const p = AI_MODEL_PRESETS.find((x) => x.id === btn.dataset.aiPreset);
-    const isMatch = p && p.id !== "custom" && ds.model.toLowerCase() === p.model.toLowerCase();
-    btn.classList.toggle("active", Boolean(isMatch));
-  });
-  $("ds-status").textContent = ds.apiKey.trim()
-    ? `Đã lưu key (${ds.model})`
-    : `Chưa cấu hình Key (Mặc định: ${ds.model})`;
+  $<HTMLInputElement>("ds-vision-enabled").checked = ds.enableVision;
+  $("ds-status").textContent = ds.apiKey.trim() ? "Đã lưu mã khóa Trợ lý AI" : "Chưa nhập mã khóa";
   updateSafeZoneVisibility();
 }
 
@@ -1671,141 +1689,50 @@ function persistCurrentSettings(): void {
   });
 }
 
-function wireEvents(): void {
-  const optionsHtml = COLOR_PRESETS.map(
-    (p) => `<option value="${p.id}">${p.label}</option>`
+function populateColorSelects(): void {
+  const vnLabels: Record<ColorFilterId, string> = {
+    ig_plum_rose_matte: "Hồng mận mờ",
+    film_vintage_sharp: "Phim cổ điển",
+    film_cool: "Phim lạnh",
+    ig_mist_pink: "Hồng sương dịu",
+    ig_dark_ff: "Tông đêm nổi",
+    ig_vintage_film: "Phim hoài niệm",
+    none: "Màu gốc",
+    custom_cube: "Màu riêng",
+  };
+  const opts = COLOR_PRESETS.map(
+    (p) => `<option value="${p.id}">${vnLabels[p.id] || p.label}</option>`
   ).join("");
-  const dualPresetIds = new Set<ColorFilterId>([
-    "film_vintage_sharp",
-    "film_cool",
-    "ig_plum_rose_matte",
-    "none",
-  ]);
-  const dualOptionsHtml = COLOR_PRESETS.filter((p) => dualPresetIds.has(p.id))
-    .sort((a, b) => {
-      const order: ColorFilterId[] = ["film_vintage_sharp", "film_cool", "ig_plum_rose_matte", "none"];
-      return order.indexOf(a.id) - order.indexOf(b.id);
-    })
-    .map((p) => `<option value="${p.id}">${p.label}</option>`)
-    .join("");
-  const filterSel = $<HTMLSelectElement>("color-filter");
-  const dualFilterSel = $<HTMLSelectElement>("dual-color-filter");
-  filterSel.innerHTML = optionsHtml;
-  dualFilterSel.innerHTML = dualOptionsHtml;
+  $<HTMLSelectElement>("color-filter").innerHTML = opts;
+  $<HTMLSelectElement>("dual-color-filter").innerHTML = opts;
+}
+
+function wireEvents(): void {
+  populateColorSelects();
   applyPersistedSettings();
 
-  $("mode-tab-highlight").addEventListener("click", () => switchMode("highlight"));
-  $("mode-tab-dual").addEventListener("click", () => switchMode("dual"));
+  $("mode-tab-templates").addEventListener("click", () => switchScreen("templates"));
+  $("mode-tab-editor").addEventListener("click", () => switchScreen("editor"));
+  $("mode-tab-highlight").addEventListener("click", () => switchScreen("highlight"));
+  $("btn-open-manual-editor").addEventListener("click", () => switchScreen("editor"));
 
-  filterSel.addEventListener("change", () => {
-    const meta = COLOR_PRESETS.find((p) => p.id === filterSel.value);
-    if (meta) {
-      $<HTMLInputElement>("color-intensity").value = String(meta.defaultIntensity);
-      $("color-intensity-val").textContent = `${meta.defaultIntensity}%`;
-    }
-    $("custom-lut-row").classList.toggle("hidden", filterSel.value !== "custom_cube");
-    persistCurrentSettings();
-    renderCurrentVideoFrame();
-  });
-
-  dualFilterSel.addEventListener("change", () => {
-    const meta = COLOR_PRESETS.find((p) => p.id === dualFilterSel.value);
-    if (meta) {
-      $<HTMLInputElement>("dual-color-intensity").value = String(meta.defaultIntensity);
-      $("dual-color-intensity-val").textContent = `${meta.defaultIntensity}%`;
-    }
-    persistCurrentSettings();
-    renderDualPreviewFrame();
-  });
-
-  $("btn-pick-lut").addEventListener("click", () => $("lut-input").click());
-  $("lut-input").addEventListener("change", async (e) => {
-    const file = (e.target as HTMLInputElement).files?.[0];
-    if (!file) return;
-    try {
-      const txt = await file.text();
-      const parsed = parseCubeLut(txt);
-      state.customLutContent = txt;
-      state.gpu?.setCustomCubeLut(parsed);
-      state.splitGpu?.setCustomCubeLut(parsed);
-      $("lut-filename").textContent = `${parsed.title} (${parsed.size}³)`;
-      filterSel.value = "custom_cube";
-      renderCurrentVideoFrame();
-      renderDualPreviewFrame();
-      showToast(`Đã nạp 3D LUT ${file.name} lên GPU!`);
-    } catch (err) {
-      showToast((err as Error).message, true);
-    }
-  });
-
-  $("color-intensity").addEventListener("input", () => {
-    $("color-intensity-val").textContent = `${$<HTMLInputElement>("color-intensity").value}%`;
-    persistCurrentSettings();
-    renderCurrentVideoFrame();
-  });
-
-  $("dual-color-intensity").addEventListener("input", () => {
-    $("dual-color-intensity-val").textContent = `${$<HTMLInputElement>("dual-color-intensity").value}%`;
-    persistCurrentSettings();
-    renderDualPreviewFrame();
-  });
-
-  $("aspect-mode").addEventListener("change", () => {
-    updateSafeZoneVisibility();
-    persistCurrentSettings();
-    renderCurrentVideoFrame();
-  });
-
-  $("toggle-safezone").addEventListener("change", updateSafeZoneVisibility);
-  $("pan-x").addEventListener("input", () => {
-    $("pan-x-val").textContent = `${$<HTMLInputElement>("pan-x").value}%`;
-    renderCurrentVideoFrame();
-  });
-
-  $("impact-mode").addEventListener("change", persistCurrentSettings);
-  $("quality-preset").addEventListener("change", persistCurrentSettings);
-  $("loop-short-music").addEventListener("change", persistCurrentSettings);
-
-  [
-    ["vol-game", "vol-game-val", "%"],
-    ["vol-music", "vol-music-val", "%"],
-    ["game-offset-ms", "game-offset-ms-val", "ms"],
-  ].forEach(([sid, vid, unit]) => {
-    $(sid).addEventListener("input", () => {
-      const val = $<HTMLInputElement>(sid).value;
-      $(vid).textContent = `${val}${unit}`;
-      if (sid === "vol-music") {
-        $<HTMLInputElement>("dual-vol-music").value = val;
-        $("dual-vol-music-val").textContent = `${val}%`;
-      }
-      persistCurrentSettings();
+  // Template category filter pills
+  document.querySelectorAll<HTMLButtonElement>("#template-category-pills .cat-pill").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.templateFilterCategory = (btn.dataset.cat as AppState["templateFilterCategory"]) || "all";
+      document
+        .querySelectorAll<HTMLButtonElement>("#template-category-pills .cat-pill")
+        .forEach((b) => b.classList.toggle("active", b === btn));
+      renderTemplateGallery();
     });
   });
 
-  $("dual-vol-music").addEventListener("input", () => {
-    const val = $<HTMLInputElement>("dual-vol-music").value;
-    $("dual-vol-music-val").textContent = `${val}%`;
-    $<HTMLInputElement>("vol-music").value = val;
-    $("vol-music-val").textContent = `${val}%`;
-    persistCurrentSettings();
-  });
-
-  document.querySelectorAll<HTMLButtonElement>(".offset-chip").forEach((chip) => {
-    chip.addEventListener("click", () => {
-      const v = chip.dataset.offset || "0";
-      $<HTMLInputElement>("game-offset-ms").value = v;
-      $("game-offset-ms-val").textContent = `${v}ms`;
-      document.querySelectorAll(".offset-chip").forEach((c) => c.classList.remove("active"));
-      chip.classList.add("active");
-    });
-  });
-
+  // Audio & video upload triggers
   $("video-dropzone").addEventListener("click", () => $("video-input").click());
   $("video-input").addEventListener("change", (e) => {
     const f = (e.target as HTMLInputElement).files?.[0];
     if (f) void handleVideoFile(f);
   });
-
   $("audio-dropzone").addEventListener("click", () => $("audio-input").click());
   $("dual-audio-dropzone").addEventListener("click", () => $("audio-input").click());
   $("audio-input").addEventListener("change", (e) => {
@@ -1813,240 +1740,99 @@ function wireEvents(): void {
     if (f) void handleAudioFile(f);
   });
 
-  const saveVaultHandler = async () => {
-    if (!state.musicRawFile || !state.musicAudio) {
-      showToast("Hãy nạp một file nhạc trước khi lưu vào Kho.", true);
+  $("btn-quick-audition").addEventListener("click", () => {
+    if (!state.musicAudio) return;
+    if (state.auditionAudio) {
+      try {
+        state.auditionAudio.src.stop();
+      } catch {}
+      void state.auditionAudio.ctx.close().catch(() => {});
+      state.auditionAudio = null;
+      $("btn-quick-audition").innerHTML = "&#9654; Nghe thử";
       return;
     }
-    try {
-      await saveFavoriteTrack(
-        state.musicRawFile.name,
-        state.musicRawFile.buffer,
-        state.musicAudio.duration,
-        state.musicRawFile.mimeType
-      );
-      await refreshVaultUI();
-      showToast(`Đã lưu "${state.musicRawFile.name}" vào Kho nhạc tủ!`);
-    } catch (err) {
-      showToast((err as Error).message, true);
+    const Ctx =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+    const ctx = new Ctx();
+    const src = ctx.createBufferSource();
+    src.buffer = state.musicAudio;
+    src.connect(ctx.destination);
+    src.start(0, state.dualMusicStartOffset % Math.max(0.1, state.musicAudio.duration));
+    state.auditionAudio = { ctx, src };
+    $("btn-quick-audition").textContent = "Dừng nghe";
+    src.onended = () => {
+      state.auditionAudio = null;
+      $("btn-quick-audition").innerHTML = "&#9654; Nghe thử";
+    };
+  });
+
+  const saveVaultHandler = async () => {
+    if (!state.musicRawFile || !state.musicAudio) {
+      showToast("Hãy chọn nhạc trước khi lưu.", true);
+      return;
     }
+    await saveFavoriteTrack(
+      state.musicRawFile.name,
+      state.musicRawFile.buffer,
+      state.musicAudio.duration,
+      state.musicRawFile.mimeType
+    );
+    await refreshVaultUI();
+    showToast(`Đã lưu "${state.musicRawFile.name}"!`);
   };
   $("btn-save-vault").addEventListener("click", () => void saveVaultHandler());
   $("btn-dual-save-vault").addEventListener("click", () => void saveVaultHandler());
 
-  // Tab 2 Photo dropzones & controls
+  // Photo uploads & drag reorder
   $("photo-top-dropzone").addEventListener("click", () => $("photo-top-input").click());
   $("photo-top-input").addEventListener("change", (e) => {
     const f = (e.target as HTMLInputElement).files?.[0];
-    if (f) void handleDualPhotoFile("top", f);
+    if (f) void handlePhotoUpload(0, f);
   });
   $("photo-bottom-dropzone").addEventListener("click", () => $("photo-bottom-input").click());
   $("photo-bottom-input").addEventListener("change", (e) => {
     const f = (e.target as HTMLInputElement).files?.[0];
-    if (f) void handleDualPhotoFile("bottom", f);
+    if (f) void handlePhotoUpload(1, f);
   });
   $("photo-extra-dropzone").addEventListener("click", () => $("photo-extra-input").click());
   $("photo-extra-input").addEventListener("change", (e) => {
     const fl = (e.target as HTMLInputElement).files;
     if (fl && fl.length > 0) void handleExtraPhotoFiles(fl);
   });
-  $("btn-photo-extra-clear").addEventListener("click", clearExtraPhotos);
-
-  $("dual-archetype").addEventListener("change", () => {
-    persistCurrentSettings();
-    runAutoDirector();
-  });
-  document.querySelectorAll<HTMLButtonElement>("#vibe-grid button[data-vibe]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const vibe = btn.dataset.vibe as ArchetypeChoice;
-      $<HTMLSelectElement>("dual-archetype").value = vibe;
-      persistCurrentSettings();
-      runAutoDirector();
-    });
-  });
-
-  // Closed-by-default Advanced Drawer & Caption Modal wiring
-  const advDrawer = $("advanced-drawer");
-  const capModal = $("caption-modal");
-  const openAdvanced = () => advDrawer.classList.remove("hidden");
-  const closeAdvanced = () => advDrawer.classList.add("hidden");
-  const openCapModal = () => capModal.classList.remove("hidden");
-  const closeCapModal = () => capModal.classList.add("hidden");
-
-  $("btn-open-advanced").addEventListener("click", openAdvanced);
-  $("btn-open-advanced-hl").addEventListener("click", openAdvanced);
-  $("btn-top-ai-settings").addEventListener("click", openAdvanced);
-  $("btn-close-advanced").addEventListener("click", closeAdvanced);
-  advDrawer.addEventListener("click", (e) => {
-    if (e.target === advDrawer) closeAdvanced();
-  });
-
-  $("btn-open-caption-modal").addEventListener("click", openCapModal);
-  $("btn-close-caption-modal").addEventListener("click", closeCapModal);
-  capModal.addEventListener("click", (e) => {
-    if (e.target === capModal) closeCapModal();
-  });
-  window.addEventListener("keydown", (e) => {
-    if (e.key === "Escape") {
-      closeAdvanced();
-      closeCapModal();
-    }
-  });
-  ["fx-light-leak", "fx-dust", "fx-caption"].forEach((id) => {
-    $(id).addEventListener("change", () => {
-      persistCurrentSettings();
-      state.captionRenderer?.invalidate();
-      renderDualPreviewFrame();
-    });
-  });
-
-  $("caption-case").addEventListener("change", () => {
-    persistCurrentSettings();
-    if ($<HTMLTextAreaElement>("caption-input").value.trim()) {
-      applyCaptionsFromTextarea();
-    }
-  });
-  $("btn-caption-apply").addEventListener("click", applyCaptionsFromTextarea);
-
-  const syncDsCfg = () => {
-    const visEl = document.getElementById("ds-vision-enabled") as HTMLInputElement | null;
-    const saved = saveAiConfig({
-      apiKey: $<HTMLInputElement>("ds-api-key").value,
-      baseUrl: $<HTMLInputElement>("ds-base-url").value,
-      model: $<HTMLInputElement>("ds-model").value,
-      enableVision: visEl ? visEl.checked : true,
-    });
-    document.querySelectorAll<HTMLButtonElement>("#ai-preset-bar button[data-ai-preset]").forEach((btn) => {
-      const p = AI_MODEL_PRESETS.find((x) => x.id === btn.dataset.aiPreset);
-      const isMatch = p && p.id !== "custom" && saved.model.toLowerCase() === p.model.toLowerCase();
-      btn.classList.toggle("active", Boolean(isMatch));
-    });
-    $("ds-status").textContent = saved.apiKey
-      ? `Đã lưu key (${saved.model})`
-      : `Chưa cấu hình Key (${saved.model})`;
-  };
-  document.querySelectorAll<HTMLButtonElement>("#ai-preset-bar button[data-ai-preset]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const preset = AI_MODEL_PRESETS.find((x) => x.id === btn.dataset.aiPreset);
-      document.querySelectorAll<HTMLButtonElement>("#ai-preset-bar button[data-ai-preset]").forEach((b) => {
-        b.classList.toggle("active", b === btn);
-      });
-      if (preset && preset.id !== "custom") {
-        $<HTMLInputElement>("ds-base-url").value = preset.baseUrl;
-        $<HTMLInputElement>("ds-model").value = preset.model;
-      } else {
-        $<HTMLInputElement>("ds-base-url").focus();
+  $("btn-photo-clear-all").addEventListener("click", () => {
+    for (let i = 2; i < 5; i++) {
+      const old = state.photos[i];
+      if (old) {
+        old.bitmap.close();
+        URL.revokeObjectURL(old.thumbUrl);
+        state.photos[i] = null;
       }
-      syncDsCfg();
+    }
+    $<HTMLInputElement>("photo-extra-input").value = "";
+    syncPhotosToLegacyAndGpu();
+    regenerateTemplatesForCurrentMusic();
+  });
+
+  [0, 1].forEach((slotIdx) => {
+    const tile = $(slotIdx === 0 ? "photo-top-dropzone" : "photo-bottom-dropzone");
+    tile.addEventListener("dragstart", (e) => {
+      e.dataTransfer?.setData("text/plain", String(slotIdx));
+    });
+    tile.addEventListener("dragover", (e) => {
+      e.preventDefault();
+      tile.classList.add("drag-over");
+    });
+    tile.addEventListener("dragleave", () => tile.classList.remove("drag-over"));
+    tile.addEventListener("drop", (e) => {
+      e.preventDefault();
+      tile.classList.remove("drag-over");
+      const from = Number(e.dataTransfer?.getData("text/plain") ?? "-1");
+      if (Number.isInteger(from) && from >= 0) swapPhotoSlots(from, slotIdx);
     });
   });
-  ["ds-api-key", "ds-base-url", "ds-model", "ds-vision-enabled"].forEach((id) => {
-    document.getElementById(id)?.addEventListener("change", syncDsCfg);
-  });
-  $("btn-ds-test").addEventListener("click", async () => {
-    syncDsCfg();
-    $("ds-status").textContent = "Đang kiểm tra kết nối...";
-    const res = await testAiConnection(loadAiConfig());
-    $("ds-status").textContent = res.message;
-    showToast(res.message, !res.ok);
-  });
 
-  $("btn-ds-direct").addEventListener("click", async () => {
-    syncDsCfg();
-    if (!state.dualTelemetry || !state.dualRecipe) {
-      showToast("Hãy nạp nhạc trước để Auto-Director có dữ liệu cho Qwen AI!", true);
-      return;
-    }
-    const cfg = loadAiConfig();
-    $("auto-director-source").textContent = `Đang hỏi ${cfg.model}...`;
-    const sampleImgs = cfg.enableVision
-      ? compressImagesForVision([state.topBitmap, state.bottomBitmap], 512, 0.72)
-      : [];
-    const res = await directEditRecipeWithAi({
-      cfg,
-      telemetry: state.dualTelemetry,
-      photoCount: Math.max(1, getDualPhotoCount() || 2),
-      lyrics: $<HTMLTextAreaElement>("caption-input").value,
-      imageDataUrls: sampleImgs,
-      offlineRecipe: state.dualRecipe,
-      clipDur: state.dualDurationSec,
-      caseMode: $<HTMLSelectElement>("caption-case").value as CaptionCaseMode,
-    });
-    applyRecipeToControls(res.recipe, describeTelemetry(state.dualTelemetry));
-    if (res.captions && res.captions.length > 0) {
-      state.dualCaptions = res.captions;
-      state.captionRenderer?.invalidate();
-      renderCaptionList();
-    }
-    if (res.error) {
-      $("auto-director-source").textContent = `Offline fallback (${res.error})`;
-      showToast(`AI fallback Offline: ${res.error}`, true);
-    } else if (res.source === "qwen" || res.source === "deepseek") {
-      const visTag = res.visionUsed ? " · Vision" : "";
-      showToast(`${cfg.model}${visTag} đã chọn Vibe: ${res.recipe.label}`);
-    }
-    renderDualPreviewFrame();
-  });
-
-  $("btn-caption-ai").addEventListener("click", async () => {
-    syncDsCfg();
-    const rawLyrics = $<HTMLTextAreaElement>("caption-input").value;
-    if (!rawLyrics.trim()) {
-      showToast("Hãy dán lời bài hát vào ô Cap trước!", true);
-      return;
-    }
-    const cfg = loadAiConfig();
-    if (!cfg.apiKey) {
-      applyCaptionsFromTextarea();
-      showToast("Chưa có AI Key — đã chia Cap 2 dòng Offline.");
-      return;
-    }
-    $("ds-status").textContent = `Đang chia Cap 2 dòng với ${cfg.model}...`;
-    const out = await requestAiCaptions({
-      cfg,
-      lyrics: rawLyrics,
-      clipDur: state.dualDurationSec,
-      dropTime: state.dualDropTime,
-      bpm: state.dualBpm,
-      caseMode: $<HTMLSelectElement>("caption-case").value as CaptionCaseMode,
-    });
-    if (out.captions && out.captions.length > 0) {
-      state.dualCaptions = out.captions;
-      state.captionRenderer?.invalidate();
-      renderCaptionList();
-      renderDualPreviewFrame();
-      $("ds-status").textContent = `${cfg.model} chia xong ${out.captions.length} câu Cap`;
-      showToast(`${cfg.model} đã chia ${out.captions.length} câu Cap 2 dòng!`);
-    } else {
-      applyCaptionsFromTextarea();
-      $("ds-status").textContent = out.error ? `Fallback Offline (${out.error})` : "Fallback Offline";
-    }
-  });
-
-  $("dual-top-zoom").addEventListener("input", () => {
-    const v = Number($<HTMLInputElement>("dual-top-zoom").value);
-    $("dual-top-zoom-val").textContent = `${v}%`;
-    state.topTransform.zoom = v / 100;
-    renderDualPreviewFrame();
-  });
-  $("dual-bottom-zoom").addEventListener("input", () => {
-    const v = Number($<HTMLInputElement>("dual-bottom-zoom").value);
-    $("dual-bottom-zoom-val").textContent = `${v}%`;
-    state.bottomTransform.zoom = v / 100;
-    renderDualPreviewFrame();
-  });
-  $("btn-focus-photo-1").addEventListener("click", () => focusDualPhoto(1));
-  $("btn-focus-photo-2").addEventListener("click", () => focusDualPhoto(2));
-  $("btn-dual-reset-xform").addEventListener("click", () => {
-    state.topTransform = { panX: 0, panY: 0, zoom: 1.0 };
-    state.bottomTransform = { panX: 0, panY: 0, zoom: 1.0 };
-    $<HTMLInputElement>("dual-top-zoom").value = "100";
-    $("dual-top-zoom-val").textContent = "100%";
-    $<HTMLInputElement>("dual-bottom-zoom").value = "100";
-    $("dual-bottom-zoom-val").textContent = "100%";
-    renderDualPreviewFrame();
-  });
-
+  // Duration pills
   document.querySelectorAll<HTMLButtonElement>("#dual-duration-bar button[data-dur]").forEach((btn) => {
     btn.addEventListener("click", () => {
       stopDualPreview();
@@ -2066,103 +1852,6 @@ function wireEvents(): void {
     persistCurrentSettings();
     recomputeDualDurationAndBeats();
   });
-  $("dual-quality").addEventListener("change", persistCurrentSettings);
-  $("dual-pulse-strength").addEventListener("change", () => {
-    persistCurrentSettings();
-    renderDualPreviewFrame();
-  });
-  document.querySelectorAll<HTMLButtonElement>("#dual-density-group button[data-density]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      stopDualPreview();
-      const d = (btn.dataset.density as BeatDensity) || "1x";
-      state.dualBeatDensity = d;
-      document.querySelectorAll<HTMLButtonElement>("#dual-density-group button[data-density]").forEach((b) => {
-        b.classList.toggle("active", b.dataset.density === d);
-      });
-      persistCurrentSettings();
-      const cand = state.dualFullAnalysis?.dropCandidates[state.dualActiveCandIdx];
-      applyDualWindowFromOffset(state.dualMusicStartOffset, cand?.globalDropTime);
-      showToast(`Đã chuyển mật độ keyframe sang ${d}`);
-    });
-  });
-  $("dual-flash-pct").addEventListener("input", () => {
-    state.dualFlashPercent = Number($<HTMLInputElement>("dual-flash-pct").value);
-    $("dual-flash-pct-val").textContent = `${state.dualFlashPercent}%`;
-    persistCurrentSettings();
-    renderDualPreviewFrame();
-  });
-  $("dual-p2-clean").addEventListener("change", () => {
-    persistCurrentSettings();
-    renderDualPreviewFrame();
-  });
-  $("dual-p2-tilt").addEventListener("change", () => {
-    persistCurrentSettings();
-    renderDualPreviewFrame();
-  });
-  $("dual-vignette").addEventListener("change", () => {
-    persistCurrentSettings();
-    renderDualPreviewFrame();
-  });
-  $("dual-transition-style").addEventListener("change", () => {
-    persistCurrentSettings();
-    renderDualPreviewFrame();
-  });
-  $("dual-p1-motion").addEventListener("change", () => {
-    persistCurrentSettings();
-    renderDualPreviewFrame();
-  });
-  $("dual-ai-enabled").addEventListener("change", () => {
-    persistCurrentSettings();
-    if (!$<HTMLInputElement>("dual-ai-enabled").checked) {
-      if (state.dualFullAnalysis) state.dualFullAnalysis.aiDirection = null;
-      $("dual-ai-status").textContent = "Offline Quantized Grid";
-      recomputeDualDurationAndBeats();
-    } else if ($<HTMLInputElement>("dual-ai-key").value.trim() && state.musicAudio) {
-      void runAiMusicDirectorScan(false);
-    }
-  });
-  $("dual-ai-key").addEventListener("input", () => {
-    persistCurrentSettings();
-  });
-  $("btn-dual-ai-scan").addEventListener("click", () => {
-    $<HTMLInputElement>("dual-ai-enabled").checked = true;
-    persistCurrentSettings();
-    void runAiMusicDirectorScan(false);
-  });
-  $("dual-kf-canvas").addEventListener("click", (e) => {
-    stopDualPreview();
-    const rect = $("dual-kf-canvas").getBoundingClientRect();
-    const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
-    const clickT = Number((ratio * state.dualDurationSec).toFixed(2));
-    state.dualCurrentTimeSec = clickT;
-    if (clickT >= 0.14 && clickT <= state.dualDurationSec - 0.14 && Math.abs(clickT - state.dualDropTime) > 0.14) {
-      const hit = state.dualKickTimes.findIndex((t) => Math.abs(t - clickT) <= 0.14);
-      if (hit >= 0) {
-        const removed = state.dualKickTimes[hit];
-        state.dualKickTimes = state.dualKickTimes.filter((_, idx) => idx !== hit);
-        showToast(`Đã xóa nhịp Kick tại ${removed.toFixed(2)}s`);
-      } else {
-        state.dualKickTimes = [...state.dualKickTimes, clickT].sort((a, b) => a - b);
-        showToast(`Đã thêm nhịp Kick tại ${clickT.toFixed(2)}s`);
-      }
-      $("dual-beat-info").textContent = formatDualBeatSummary();
-    }
-    drawDualKeyframeTimeline();
-    renderDualPreviewFrame(clickT);
-  });
-  $("dual-music-mode").addEventListener("change", () => {
-    stopDualPreview();
-    persistCurrentSettings();
-    if (!state.dualFullAnalysis) return;
-    const m = $<HTMLSelectElement>("dual-music-mode").value as DualMusicStartMode;
-    if (m === "auto_drop") {
-      const cands = state.dualFullAnalysis.dropCandidates;
-      const cand = cands[state.dualActiveCandIdx % cands.length];
-      applyDualWindowFromOffset(cand.musicStartOffset, cand.globalDropTime);
-    } else {
-      applyDualWindowFromOffset(0);
-    }
-  });
   $("btn-dual-next-drop").addEventListener("click", () => {
     stopDualPreview();
     const analysis = state.dualFullAnalysis;
@@ -2172,89 +1861,38 @@ function wireEvents(): void {
     persistCurrentSettings();
     const cand = analysis.dropCandidates[state.dualActiveCandIdx];
     applyDualWindowFromOffset(cand.musicStartOffset, cand.globalDropTime);
-    showToast(`Đã chuyển sang ${cand.label} · Bắt đầu ${formatMinSec(state.dualMusicStartOffset)}`);
-  });
-  $("dual-music-start").addEventListener("input", () => {
-    stopDualPreview();
-    const val = Number($<HTMLInputElement>("dual-music-start").value);
-    applyDualWindowFromOffset(val);
-  });
-  $("dual-drop-time").addEventListener("input", () => {
-    stopDualPreview();
-    state.dualDropTime = Number($<HTMLInputElement>("dual-drop-time").value);
-    $("dual-drop-val").textContent = `${state.dualDropTime.toFixed(1)}s`;
-    const analysis = state.dualFullAnalysis;
-    if (analysis?.workMono && analysis.workSampleRate) {
-      const sr = analysis.workSampleRate;
-      const i0 = Math.max(0, Math.floor(state.dualMusicStartOffset * sr));
-      const i1 = Math.min(analysis.workMono.length, Math.ceil((state.dualMusicStartOffset + state.dualDurationSec) * sr));
-      const slicePcm = analysis.workMono.subarray(i0, Math.max(i0 + 512, i1));
-      const q = buildQuantizedKickGrid(slicePcm, sr, {
-        dropTime: state.dualDropTime,
-        clipDurationSec: state.dualDurationSec,
-        beatDensity: state.dualBeatDensity,
-        overrideBpm: analysis.aiDirection?.bpm,
-        photo1Pace: analysis.aiDirection?.photo1Pace ?? "slow",
-      });
-      state.dualBpm = q.bpm;
-      state.dualPhoto1KeyTimes = q.motionGridTimes;
-      state.dualKickTimes = q.kickTimes;
-    } else {
-      const grid = pickMusicKeyframes(
-        analysis
-          ? analysis.allBeatTimes
-              .filter((b) => b >= state.dualMusicStartOffset + 0.1 && b <= state.dualMusicStartOffset + state.dualDurationSec - 0.1)
-              .map((b) => Number((b - state.dualMusicStartOffset).toFixed(3)))
-          : state.dualBeatTimes,
-        state.dualDropTime,
-        state.dualDurationSec,
-        analysis?.onsetEnv ?? analysis?.bassFluxEnv,
-        analysis?.envFrameDt ?? 0.02,
-        state.dualMusicStartOffset,
-        state.dualBeatDensity
-      );
-      state.dualBpm = grid.bpm;
-      state.dualPhoto1KeyTimes = grid.photo1KeyTimes;
-      state.dualPhoto2BeatTimes = grid.photo2BeatTimes;
-      state.dualBeatTimes = grid.beatTimes;
-    }
-    if (state.dualFullAnalysis) {
-      $("dual-smart-summary").textContent = `Bắt đầu ${formatMinSec(state.dualMusicStartOffset)} → Drop tại ${state.dualDropTime.toFixed(1)}s`;
-    }
-    $("dual-beat-info").textContent = formatDualBeatSummary();
-    drawDualKeyframeTimeline();
-    renderDualPreviewFrame(state.dualDropTime);
   });
 
-  // Direct touch/pointer pan on full-screen active photo in #dual-preview-canvas
+  // Direct drag pan inside 9:16 canvas
   const dualCanvas = $<HTMLCanvasElement>("dual-preview-canvas");
   let dragSlot: "top" | "bottom" | null = null;
-  let lastClientX = 0;
-  let lastClientY = 0;
+  let lastX = 0;
+  let lastY = 0;
   dualCanvas.addEventListener("pointerdown", (e) => {
     stopDualPreview();
-    dragSlot = state.dualCurrentTimeSec < state.dualDropTime ? "top" : "bottom";
-    lastClientX = e.clientX;
-    lastClientY = e.clientY;
+    const proj = timelineStore.getProject();
+    dragSlot = state.dualCurrentTimeSec < proj.audioTrack.dropTime ? "top" : "bottom";
+    lastX = e.clientX;
+    lastY = e.clientY;
     dualCanvas.setPointerCapture(e.pointerId);
   });
   dualCanvas.addEventListener("pointermove", (e) => {
     if (!dragSlot) return;
     const rect = dualCanvas.getBoundingClientRect();
-    const dx = (e.clientX - lastClientX) / Math.max(1, rect.width);
-    const dy = (e.clientY - lastClientY) / Math.max(1, rect.height);
-    lastClientX = e.clientX;
-    lastClientY = e.clientY;
+    const dx = (e.clientX - lastX) / Math.max(1, rect.width);
+    const dy = (e.clientY - lastY) / Math.max(1, rect.height);
+    lastX = e.clientX;
+    lastY = e.clientY;
     const target = dragSlot === "top" ? state.topTransform : state.bottomTransform;
     target.panX = Math.max(-0.45, Math.min(0.45, target.panX + dx));
     target.panY = Math.max(-0.45, Math.min(0.45, target.panY + dy));
     renderDualPreviewFrame();
   });
-  const endDualDrag = () => {
+  const endDrag = () => {
     dragSlot = null;
   };
-  dualCanvas.addEventListener("pointerup", endDualDrag);
-  dualCanvas.addEventListener("pointercancel", endDualDrag);
+  dualCanvas.addEventListener("pointerup", endDrag);
+  dualCanvas.addEventListener("pointercancel", endDrag);
 
   $("btn-dual-play").addEventListener("click", startDualPreview);
   $<HTMLInputElement>("dual-seek-bar").addEventListener("input", () => {
@@ -2262,16 +1900,12 @@ function wireEvents(): void {
     renderDualPreviewFrame(Number($<HTMLInputElement>("dual-seek-bar").value));
   });
 
-  // Hold-to-Compare in Tab 1 (canvas) and Tab 2 (dedicated button)
   const setCompare = (active: boolean) => {
     if (state.isBakedPreview && active) return;
     state.bypassColor = active;
     $("compare-badge").classList.toggle("hidden", !active);
-    if (state.activeMode === "highlight") {
-      renderCurrentVideoFrame();
-    } else {
-      renderDualPreviewFrame();
-    }
+    if (state.activeScreen === "highlight") renderCurrentVideoFrame();
+    else renderDualPreviewFrame();
   };
   const previewCanvas = $<HTMLCanvasElement>("preview-canvas");
   previewCanvas.addEventListener("pointerdown", () => {
@@ -2282,7 +1916,6 @@ function wireEvents(): void {
       if (state.bypassColor) setCompare(false);
     });
   });
-
   const btnDualCmp = $("btn-dual-compare");
   btnDualCmp.addEventListener("pointerdown", () => setCompare(true));
   ["pointerup", "pointerleave", "pointercancel"].forEach((evt) => {
@@ -2291,10 +1924,229 @@ function wireEvents(): void {
     });
   });
 
-  // Live WebGL2 playback loop for Highlight Tab
+  // Modals: Cài đặt, Chữ 2 dòng, Lưu làm Mẫu riêng
+  const advDrawer = $("advanced-drawer");
+  const capModal = $("caption-modal");
+  const tplModal = $("save-template-modal");
+  $("btn-open-settings").addEventListener("click", () => advDrawer.classList.remove("hidden"));
+  $("btn-open-advanced-hl").addEventListener("click", () => advDrawer.classList.remove("hidden"));
+  $("btn-close-advanced").addEventListener("click", () => advDrawer.classList.add("hidden"));
+  advDrawer.addEventListener("click", (e) => {
+    if (e.target === advDrawer) advDrawer.classList.add("hidden");
+  });
+
+  $("btn-open-caption-modal").addEventListener("click", () => capModal.classList.remove("hidden"));
+  $("btn-close-caption-modal").addEventListener("click", () => capModal.classList.add("hidden"));
+  capModal.addEventListener("click", (e) => {
+    if (e.target === capModal) capModal.classList.add("hidden");
+  });
+
+  const openSaveTemplateModal = () => {
+    const inp = $<HTMLInputElement>("user-template-name-input");
+    inp.value = `${timelineStore.getProject().templateName} (Riêng)`;
+    tplModal.classList.remove("hidden");
+    inp.focus();
+  };
+  $("btn-close-save-tpl").addEventListener("click", () => tplModal.classList.add("hidden"));
+  tplModal.addEventListener("click", (e) => {
+    if (e.target === tplModal) tplModal.classList.add("hidden");
+  });
+  $("btn-confirm-save-tpl").addEventListener("click", () => {
+    const name = $<HTMLInputElement>("user-template-name-input").value.trim() || "Mẫu riêng của tôi";
+    const bp = extractUserTemplateFromProject(timelineStore.getProject(), name);
+    state.userTemplates = saveUserTemplate(bp);
+    state.selectedTemplateId = bp.id;
+    tplModal.classList.add("hidden");
+    regenerateTemplatesForCurrentMusic();
+    showToast(`Đã lưu "${name}" vào mục Mẫu của tôi!`);
+  });
+
+  // Caption & AI controls
+  $("fx-caption").addEventListener("change", () => {
+    persistCurrentSettings();
+    state.captionRenderer?.invalidate();
+    renderDualPreviewFrame();
+  });
+  $("caption-case").addEventListener("change", () => {
+    persistCurrentSettings();
+    if ($<HTMLTextAreaElement>("caption-input").value.trim()) applyCaptionsFromTextarea();
+  });
+  $("btn-caption-apply").addEventListener("click", applyCaptionsFromTextarea);
+  $("btn-caption-ai").addEventListener("click", async () => {
+    const rawLyrics = $<HTMLTextAreaElement>("caption-input").value;
+    if (!rawLyrics.trim()) {
+      showToast("Hãy dán lời bài hát vào ô trước!", true);
+      return;
+    }
+    const cfg = loadAiConfig();
+    if (!cfg.apiKey) {
+      applyCaptionsFromTextarea();
+      return;
+    }
+    const out = await requestAiCaptions({
+      cfg,
+      lyrics: rawLyrics,
+      clipDur: timelineStore.getProject().durationSec,
+      dropTime: timelineStore.getProject().audioTrack.dropTime,
+      bpm: timelineStore.getProject().audioTrack.bpm,
+      caseMode: $<HTMLSelectElement>("caption-case").value as CaptionCaseMode,
+    });
+    if (out.captions && out.captions.length > 0) {
+      state.dualCaptions = out.captions;
+      const proj = timelineStore.getProject();
+      proj.captionBlocks = out.captions.map((c, idx) => ({
+        id: `cap_${idx + 1}`,
+        startSec: c.start,
+        endSec: c.end,
+        line1: c.line1,
+        line2: c.line2,
+        fontSizeScale: 1.0,
+        yPercent: 78,
+        style: "classic",
+      }));
+      timelineStore.setProject(proj);
+      state.captionRenderer?.invalidate();
+      renderCaptionList();
+      renderDualPreviewFrame();
+      showToast(`Đã chia xong ${out.captions.length} câu chữ chạy!`);
+    } else {
+      applyCaptionsFromTextarea();
+    }
+  });
+
+  // Settings modal controls
+  const colorFilter = $<HTMLSelectElement>("color-filter");
+  colorFilter.addEventListener("change", () => {
+    $("custom-lut-row").classList.toggle("hidden", colorFilter.value !== "custom_cube");
+    persistCurrentSettings();
+    renderCurrentVideoFrame();
+  });
+  $("btn-pick-lut").addEventListener("click", () => $("lut-input").click());
+  $("lut-input").addEventListener("change", async (e) => {
+    const file = (e.target as HTMLInputElement).files?.[0];
+    if (!file) return;
+    const txt = await file.text();
+    const parsed = parseCubeLut(txt);
+    state.customLutContent = txt;
+    state.gpu?.setCustomCubeLut(parsed);
+    state.splitGpu?.setCustomCubeLut(parsed);
+    $("lut-filename").textContent = parsed.title;
+    renderCurrentVideoFrame();
+  });
+  $("color-intensity").addEventListener("input", () => {
+    $("color-intensity-val").textContent = `${$<HTMLInputElement>("color-intensity").value}%`;
+    persistCurrentSettings();
+    renderCurrentVideoFrame();
+  });
+  $("dual-vol-music").addEventListener("input", () => {
+    const v = $<HTMLInputElement>("dual-vol-music").value;
+    $("dual-vol-music-val").textContent = `${v}%`;
+    const p = timelineStore.getProject();
+    p.audioTrack.volume = Number(v) / 100;
+    persistCurrentSettings();
+  });
+  $("dual-music-start").addEventListener("input", () => {
+    applyDualWindowFromOffset(Number($<HTMLInputElement>("dual-music-start").value));
+  });
+  $("dual-drop-time").addEventListener("input", () => {
+    const val = Number($<HTMLInputElement>("dual-drop-time").value);
+    $("dual-drop-val").textContent = `${val.toFixed(1)}s`;
+    state.dualDropTime = val;
+    if (state.dualFullAnalysis?.workMono && state.dualFullAnalysis.workSampleRate) {
+      const sr = state.dualFullAnalysis.workSampleRate;
+      const i0 = Math.max(0, Math.floor(state.dualMusicStartOffset * sr));
+      const i1 = Math.min(state.dualFullAnalysis.workMono.length, Math.ceil((state.dualMusicStartOffset + state.dualDurationSec) * sr));
+      const slice = state.dualFullAnalysis.workMono.subarray(i0, Math.max(i0 + 512, i1));
+      const q = buildQuantizedKickGrid(slice, sr, {
+        dropTime: val,
+        clipDurationSec: state.dualDurationSec,
+        beatDensity: state.dualBeatDensity,
+      });
+      state.dualBpm = q.bpm;
+      state.dualPhoto1KeyTimes = q.motionGridTimes;
+      state.dualKickTimes = q.kickTimes;
+    }
+    regenerateTemplatesForCurrentMusic();
+  });
+  ["aspect-mode", "toggle-safezone", "impact-mode", "quality-preset", "loop-short-music", "dual-quality"].forEach((id) => {
+    $(id).addEventListener("change", () => {
+      updateSafeZoneVisibility();
+      persistCurrentSettings();
+      if (state.activeScreen === "highlight") renderCurrentVideoFrame();
+    });
+  });
+
+  // AI settings inside modal
+  const syncDsCfg = () => {
+    const saved = saveAiConfig({
+      apiKey: $<HTMLInputElement>("ds-api-key").value,
+      baseUrl: $<HTMLInputElement>("ds-base-url").value,
+      model: $<HTMLInputElement>("ds-model").value,
+      enableVision: $<HTMLInputElement>("ds-vision-enabled").checked,
+    });
+    $("ds-status").textContent = saved.apiKey ? "Đã lưu mã khóa Trợ lý AI" : "Chưa nhập mã khóa";
+  };
+  document.querySelectorAll<HTMLButtonElement>("#ai-preset-bar button[data-ai-preset]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const p = AI_MODEL_PRESETS.find((x) => x.id === btn.dataset.aiPreset);
+      document
+        .querySelectorAll<HTMLButtonElement>("#ai-preset-bar button[data-ai-preset]")
+        .forEach((b) => b.classList.toggle("active", b === btn));
+      if (p && p.id !== "custom") {
+        $<HTMLInputElement>("ds-base-url").value = p.baseUrl;
+        $<HTMLInputElement>("ds-model").value = p.model;
+      }
+      syncDsCfg();
+    });
+  });
+  $("btn-ds-test").addEventListener("click", async () => {
+    syncDsCfg();
+    const res = await testAiConnection(loadAiConfig());
+    $("ds-status").textContent = res.message;
+    showToast(res.message, !res.ok);
+  });
+  $("btn-ds-direct").addEventListener("click", async () => {
+    syncDsCfg();
+    if (!state.dualTelemetry || !state.dualRecipe) {
+      showToast("Hãy chọn nhạc trước khi nhờ Trợ lý AI!", true);
+      return;
+    }
+    const cfg = loadAiConfig();
+    const imgs = cfg.enableVision ? compressImagesForVision([state.topBitmap, state.bottomBitmap], 512, 0.72) : [];
+    const res = await directEditRecipeWithAi({
+      cfg,
+      telemetry: state.dualTelemetry,
+      photoCount: Math.max(1, getDualPhotoCount() || 2),
+      lyrics: $<HTMLTextAreaElement>("caption-input").value,
+      imageDataUrls: imgs,
+      offlineRecipe: state.dualRecipe,
+      clipDur: timelineStore.getProject().durationSec,
+      caseMode: $<HTMLSelectElement>("caption-case").value as CaptionCaseMode,
+    });
+    const matched = state.generatedTemplates.find((g) => g.blueprint.archetype === res.recipe.archetypeId);
+    if (matched) applyGeneratedTemplate(matched);
+    showToast(`Trợ lý AI đã gợi ý mẫu: ${matched?.blueprint.name || res.recipe.label}`);
+  });
+  $("btn-dual-ai-scan").addEventListener("click", async () => {
+    if (!state.musicAudio) return;
+    const key = $<HTMLInputElement>("dual-ai-key").value.trim();
+    if (!key) return;
+    const aiDir = await analyzeMusicWithGemini(
+      audioBufferToMono(state.musicAudio),
+      state.musicAudio.sampleRate,
+      state.dualDurationSec,
+      key
+    );
+    if (state.dualFullAnalysis) {
+      state.dualFullAnalysis.aiDirection = aiDir;
+      applyDualWindowFromOffset(aiDir.bestClipStartSec, aiDir.exactDropImpactSec);
+    }
+  });
+
+  // Highlight Video Tab wiring
   const video = $<HTMLVideoElement>("source-video");
   const loop = () => {
-    if (!video.paused && !video.ended && state.activeMode === "highlight") {
+    if (!video.paused && !video.ended && state.activeScreen === "highlight") {
       renderCurrentVideoFrame();
       $<HTMLInputElement>("seek-bar").value = String(video.currentTime);
       $("timecode-text").textContent = formatTime(video.currentTime);
@@ -2303,42 +2155,33 @@ function wireEvents(): void {
     }
   };
   video.addEventListener("play", () => {
-    $("btn-play-pause").textContent = "|| Tạm dừng";
+    $("btn-play-pause").textContent = "|| Dừng";
     requestAnimationFrame(loop);
   });
   video.addEventListener("pause", () => {
-    $("btn-play-pause").innerHTML = "&#9654; Phát / Dừng";
+    $("btn-play-pause").innerHTML = "&#9654; Phát";
   });
   video.addEventListener("seeked", () => {
     renderCurrentVideoFrame();
     $("timecode-text").textContent = formatTime(video.currentTime);
     drawCutMap();
   });
-
   $("btn-play-pause").addEventListener("click", () => {
     if (!state.track) return;
     if (video.paused) void video.play();
     else video.pause();
   });
-
   $<HTMLInputElement>("seek-bar").addEventListener("input", () => {
-    if (!state.track) return;
-    video.currentTime = Number($<HTMLInputElement>("seek-bar").value);
+    if (state.track) video.currentTime = Number($<HTMLInputElement>("seek-bar").value);
   });
-
-  // Interactive Cut-Map (click toggles Keep/Cut & selects segment for -0.2s/+0.2s nudging)
   $("cutmap-canvas").addEventListener("click", (e) => {
     if (!state.track) return;
     const rect = $("cutmap-canvas").getBoundingClientRect();
-    const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
-    const clickTime = ratio * state.track.durationSec;
+    const clickTime = ((e.clientX - rect.left) / Math.max(1, rect.width)) * state.track.durationSec;
     video.currentTime = clickTime;
-    switchTab("live");
-
     const hitIdx = state.segments.findIndex((s) => clickTime >= s.start && clickTime <= s.end);
     if (hitIdx >= 0) {
       state.selectedSegmentIdx = hitIdx;
-      // Avoid toggling away the sole remaining kept segment if there is only 1 segment total
       if (state.segments.length > 1) {
         state.segments = toggleSegmentKeep(state.segments, hitIdx);
         syncSegmentsToKeepBad();
@@ -2346,7 +2189,6 @@ function wireEvents(): void {
       drawCutMap();
     }
   });
-
   $("btn-seg-toggle").addEventListener("click", () => {
     if (state.selectedSegmentIdx < 0) return;
     state.segments = toggleSegmentKeep(state.segments, state.selectedSegmentIdx);
@@ -2355,13 +2197,7 @@ function wireEvents(): void {
   });
   const applyEdgeNudge = (edge: "start" | "end", delta: number) => {
     if (!state.track || state.selectedSegmentIdx < 0) return;
-    state.segments = nudgeSegmentEdge(
-      state.segments,
-      state.selectedSegmentIdx,
-      edge,
-      delta,
-      state.track.durationSec
-    );
+    state.segments = nudgeSegmentEdge(state.segments, state.selectedSegmentIdx, edge, delta, state.track.durationSec);
     syncSegmentsToKeepBad();
     drawCutMap();
   };
@@ -2369,176 +2205,151 @@ function wireEvents(): void {
   $("btn-seg-start-plus").addEventListener("click", () => applyEdgeNudge("start", 0.2));
   $("btn-seg-end-minus").addEventListener("click", () => applyEdgeNudge("end", -0.2));
   $("btn-seg-end-plus").addEventListener("click", () => applyEdgeNudge("end", 0.2));
-
-  $("music-canvas").addEventListener("click", (e) => {
-    if (!state.musicScan) return;
-    const rect = $("music-canvas").getBoundingClientRect();
-    const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
-    state.musicStartSec = Number((ratio * state.musicScan.durationSec).toFixed(2));
-    drawMusicWaveform();
-  });
-
-  $("btn-preview-music").addEventListener("click", () => {
-    if (!state.musicRawFile) return;
-    if (state.musicAudioEl && !state.musicAudioEl.paused) {
-      state.musicAudioEl.pause();
-      $("btn-preview-music").textContent = "Nghe thử 5s";
-      return;
-    }
-    const blob = new Blob([state.musicRawFile.buffer.slice(0)], { type: state.musicRawFile.mimeType });
-    const url = URL.createObjectURL(blob);
-    const a = new Audio(url);
-    a.currentTime = state.musicStartSec;
-    a.volume = Math.min(1, Number($<HTMLInputElement>("vol-music").value) / 100);
-    state.musicAudioEl = a;
-    void a.play();
-    $("btn-preview-music").textContent = "Dừng";
-    setTimeout(() => {
-      a.pause();
-      URL.revokeObjectURL(url);
-      $("btn-preview-music").textContent = "Nghe thử 5s";
-    }, 5000);
-  });
-
   $("btn-scan-banners").addEventListener("click", async () => {
     if (!state.track) {
       showToast("Hãy chọn Video Game trước!", true);
       return;
     }
-    const btn = $<HTMLButtonElement>("btn-scan-banners");
-    btn.disabled = true;
-    try {
-      const res = await scanBannersHardware(state.track, (pct, msg) => setProgress(pct, msg));
-      state.badSegments = res.badSegments;
-      state.keepSegments = res.keepSegments;
-      state.segments = buildTimelineSegments(res.keepSegments, res.badSegments, state.track.durationSec);
-      state.selectedSegmentIdx = state.segments.length ? 0 : -1;
-      drawCutMap();
-      showToast(`Xong! Giữ ${res.keepSegments.length} đoạn sạch, loại ${res.badSegments.length} banner.`);
-    } catch (err) {
-      showToast((err as Error).message, true);
-    } finally {
-      btn.disabled = false;
-    }
+    const res = await scanBannersHardware(state.track, (pct, msg) => setProgress(pct, msg));
+    state.badSegments = res.badSegments;
+    state.keepSegments = res.keepSegments;
+    state.segments = buildTimelineSegments(res.keepSegments, res.badSegments, state.track.durationSec);
+    state.selectedSegmentIdx = state.segments.length ? 0 : -1;
+    drawCutMap();
+    showToast(`Giữ ${res.keepSegments.length} đoạn sạch, bỏ ${res.badSegments.length} đoạn thừa.`);
   });
-
   $("btn-auto-sync").addEventListener("click", async () => {
-    if (!state.track) {
-      showToast("Hãy chọn Video Game trước!", true);
-      return;
+    if (!state.track) return;
+    const res = await estimateAutoSyncHardware(state.track, state.gameAudio, state.keepSegments[0]?.start || 0, (m) =>
+      setProgress(50, m)
+    );
+    if (res.reliable) {
+      $<HTMLInputElement>("game-offset-ms").value = String(res.recommendedOffsetMs);
+      $("game-offset-ms-val").textContent = `${res.recommendedOffsetMs}ms`;
     }
-    const btn = $<HTMLButtonElement>("btn-auto-sync");
-    btn.disabled = true;
-    try {
-      const startSec = state.keepSegments[0]?.start || 0;
-      const res = await estimateAutoSyncHardware(state.track, state.gameAudio, startSec, (m) =>
-        setProgress(50, m)
-      );
-      if (res.reliable) {
-        $<HTMLInputElement>("game-offset-ms").value = String(res.recommendedOffsetMs);
-        $("game-offset-ms-val").textContent = `${res.recommendedOffsetMs}ms`;
-      }
-      setProgress(100, res.message);
-      showToast(res.message, !res.reliable);
-    } catch (err) {
-      showToast((err as Error).message, true);
-    } finally {
-      btn.disabled = false;
-    }
+    showToast(res.message, !res.reliable);
   });
-
   $("btn-sync-5s").addEventListener("click", () => {
-    if (!state.track) {
-      showToast("Hãy chọn Video Game trước!", true);
-      return;
-    }
+    if (!state.track) return;
     if (state.syncStopFn) {
       state.syncStopFn();
       state.syncStopFn = null;
-      $("btn-sync-5s").textContent = "Thử Sync 5s";
       return;
     }
-    switchTab("live");
-    const startSec = state.keepSegments[0]?.start || 0;
-    const offsetMs = Number($<HTMLInputElement>("game-offset-ms").value || 0);
-    const vol = Number($<HTMLInputElement>("vol-game").value) / 100;
-    $("btn-sync-5s").textContent = "Dừng Sync";
-    state.syncStopFn = playSyncTest5s(video, state.gameAudio, startSec, offsetMs, vol);
+    state.syncStopFn = playSyncTest5s(
+      video,
+      state.gameAudio,
+      state.keepSegments[0]?.start || 0,
+      Number($<HTMLInputElement>("game-offset-ms").value || 0),
+      Number($<HTMLInputElement>("vol-game").value) / 100
+    );
     setTimeout(() => {
       state.syncStopFn = null;
-      $("btn-sync-5s").textContent = "Thử Sync 5s";
     }, 5200);
   });
 
+  // Export lock + result handler
   const handleExportResult = (result: Awaited<ReturnType<typeof exportHardwareMp4>>, filename: string) => {
     state.exportedBlob = result.blob;
     state.exportedFilename = filename;
     if (state.exportedUrl) URL.revokeObjectURL(state.exportedUrl);
     state.exportedUrl = URL.createObjectURL(result.blob);
-
     const expVideo = $<HTMLVideoElement>("exported-video");
     expVideo.src = state.exportedUrl;
     $("tab-exported").removeAttribute("disabled");
     switchTab("exported");
     $("btn-save-album").classList.remove("hidden");
-
-    const diagEl = $("audio-diag");
-    const pktCount = (result.audioPacketCount ?? 0).toLocaleString("vi-VN");
-    diagEl.textContent =
-      result.audioCodec === "aac"
-        ? `Audio: ${result.audioEngineLabel || "AAC"} · ${pktCount} gói`
-        : `Audio: Không có track tiếng`;
-    diagEl.classList.remove("hidden", "error");
-
+    $("btn-dual-save-album").classList.remove("hidden");
+    $("dual-export-status-bar").classList.remove("hidden");
+    $("dual-export-status-msg").textContent = `Đã lưu xong (${result.width}×${result.height}, ${(result.blob.size / 1048576).toFixed(1)} MB)`;
     playExportDoneChime();
-    if (result.warning) showToast(result.warning);
-    showToast(`Xuất xong ${result.width}x${result.height} @ ${result.fps}fps (${(result.blob.size / 1048576).toFixed(1)}MB)!`);
+    showToast("Đã tạo video xong! Bạn có thể tải về máy ngay.");
   };
 
   const runWithExportLock = async (
     task: (signal: AbortSignal) => Promise<{ res: Awaited<ReturnType<typeof exportHardwareMp4>>; filename: string }>
   ) => {
-    const btnHighlight = $<HTMLButtonElement>("btn-export");
+    const btnHl = $<HTMLButtonElement>("btn-export");
     const btnDual = $<HTMLButtonElement>("btn-dual-export");
     const btnCancel = $<HTMLButtonElement>("btn-cancel");
-    btnHighlight.disabled = true;
+    btnHl.disabled = true;
     btnDual.disabled = true;
     btnCancel.classList.remove("hidden");
-
     const ac = new AbortController();
     state.exportAbort = ac;
-    const diagEl = $("audio-diag");
-    diagEl.classList.add("hidden");
-    diagEl.classList.remove("error");
-
-    const wakeLock = await acquireWakeLock();
+    const wake = await acquireWakeLock();
     try {
       const { res, filename } = await task(ac.signal);
       handleExportResult(res, filename);
     } catch (err) {
       const msg = (err as Error).message;
-      diagEl.textContent = `Lỗi Audio/Export: ${msg}`;
-      diagEl.classList.add("error");
-      diagEl.classList.remove("hidden");
       setProgress(0, msg);
       showToast(msg, true);
     } finally {
-      releaseWakeLock(wakeLock);
-      btnHighlight.disabled = false;
+      releaseWakeLock(wake);
+      btnHl.disabled = false;
       btnDual.disabled = false;
       btnCancel.classList.add("hidden");
       state.exportAbort = null;
     }
   };
 
-  // Export Tab 1 Highlight Video
-  $("btn-export").addEventListener("click", () => {
-    if (!state.track) {
-      showToast("Hãy chọn Video Game trước!", true);
+  const triggerDualExport = () => {
+    const effTop = state.topBitmap ?? state.bottomBitmap;
+    const effBot = state.bottomBitmap ?? state.topBitmap;
+    if (!effTop || !effBot) {
+      showToast("Hãy chọn ít nhất 1 ảnh trước khi lưu video!", true);
       return;
     }
-    if (!state.keepSegments.length) {
-      showToast("Tất cả các đoạn đang bị Cắt (Đỏ) — hãy giữ ít nhất 1 đoạn Xanh!", true);
+    stopDualPreview();
+    const project = timelineStore.getProject();
+    void runWithExportLock(async (signal) => {
+      const res = await exportDualPhotoVideo({
+        topImage: effTop,
+        bottomImage: effBot,
+        topTransform: { ...(state.topBitmap ? state.topTransform : state.bottomTransform) },
+        bottomTransform: { ...(state.bottomBitmap ? state.bottomTransform : state.topTransform) },
+        musicAudio: state.musicAudio,
+        musicStartSec: project.audioTrack.musicStartOffset,
+        musicVolume: project.audioTrack.volume,
+        loopShortMusic: project.audioTrack.loopShortMusic,
+        forceFallbackAudio,
+        durationSec: project.durationSec,
+        beatTimes: state.dualBeatTimes,
+        photo1KeyTimes: project.audioTrack.motionGridTimes,
+        photo2BeatTimes: state.dualPhoto2BeatTimes,
+        motionGridTimes: project.audioTrack.motionGridTimes,
+        kickTimes: project.audioTrack.kickTimes,
+        bpm: project.audioTrack.bpm,
+        dropTime: project.audioTrack.dropTime,
+        pulseStrength: project.pulseStrength,
+        flashIntensity: project.flashIntensity,
+        photo2KeepOriginalColor: project.photo2KeepOriginalColor,
+        photo2SmoothTilt: project.photo2SmoothTilt,
+        vignetteEnabled: project.vignetteEnabled,
+        transitionStyle: project.transitionStyle,
+        photo1MotionStrength: project.photo1Motion,
+        quality: $<HTMLSelectElement>("dual-quality").value as DualPhotoQuality,
+        colorFilter: project.mediaClips[0]?.colorFilter ?? "ig_plum_rose_matte",
+        colorIntensity: project.mediaClips[0]?.colorIntensity ?? 0.78,
+        customLutContent: state.customLutContent,
+        extraImages: state.extraBitmaps,
+        photoCount: Math.max(1, getDualPhotoCount() || 2),
+        recipe: project.recipe,
+        captions: state.dualCaptions,
+        fxToggles: getCurrentFxToggles(),
+        studioProject: project,
+        signal,
+        onProgress: (p) => setProgress(p.percent, p.message, p.speedX),
+      });
+      return { res, filename: "BeatCut_Studio.mp4" };
+    });
+  };
+
+  $("btn-dual-export").addEventListener("click", triggerDualExport);
+  $("btn-export").addEventListener("click", () => {
+    if (!state.track || !state.keepSegments.length) {
+      showToast("Hãy chọn Video Game trước!", true);
       return;
     }
     void runWithExportLock(async (signal) => {
@@ -2558,101 +2369,92 @@ function wireEvents(): void {
         forceFallbackAudio,
         aspectMode: $<HTMLSelectElement>("aspect-mode").value as AspectMode,
         quality: $<HTMLSelectElement>("quality-preset").value as QualityPreset,
-        colorFilter: filterSel.value as ColorFilterId,
+        colorFilter: colorFilter.value as ColorFilterId,
         colorIntensity: Number($<HTMLInputElement>("color-intensity").value) / 100,
         customLutContent: state.customLutContent,
         signal,
         onProgress: (p) => setProgress(p.percent, p.message, p.speedX),
       });
-      return { res, filename: "BeatCut_Highlight_HW.mp4" };
+      return { res, filename: "BeatCut_Highlight.mp4" };
     });
   });
 
-  // Export Tab 2 Sequential 2-Photo (supports 2 separate photos or 1 photo used for both slots)
-  $("btn-dual-export").addEventListener("click", () => {
-    const effTop = state.topBitmap ?? state.bottomBitmap;
-    const effBot = state.bottomBitmap ?? state.topBitmap;
-    if (!effTop || !effBot) {
-      showToast("Hãy chọn ít nhất 1 ảnh trước!", true);
-      return;
-    }
-    const effTopXf = state.topBitmap ? state.topTransform : state.bottomTransform;
-    const effBotXf = state.bottomBitmap ? state.bottomTransform : state.topTransform;
-    stopDualPreview();
-    void runWithExportLock(async (signal) => {
-      const res = await exportDualPhotoVideo({
-        topImage: effTop,
-        bottomImage: effBot,
-        topTransform: { ...effTopXf },
-        bottomTransform: { ...effBotXf },
-        musicAudio: state.musicAudio,
-        musicStartSec: state.dualMusicStartOffset,
-        musicVolume: Number($<HTMLInputElement>("dual-vol-music").value) / 100,
-        loopShortMusic: true,
-        forceFallbackAudio,
-        durationSec: state.dualDurationSec,
-        beatTimes: state.dualBeatTimes,
-        photo1KeyTimes: state.dualPhoto1KeyTimes,
-        photo2BeatTimes: state.dualPhoto2BeatTimes,
-        motionGridTimes: state.dualPhoto1KeyTimes,
-        kickTimes: state.dualKickTimes,
-        bpm: state.dualBpm,
-        dropTime: state.dualDropTime,
-        pulseStrength: $<HTMLSelectElement>("dual-pulse-strength").value as PulseStrength,
-        flashIntensity: state.dualFlashPercent / 19,
-        photo2KeepOriginalColor: $<HTMLInputElement>("dual-p2-clean").checked,
-        photo2SmoothTilt: $<HTMLInputElement>("dual-p2-tilt").checked,
-        vignetteEnabled: $<HTMLInputElement>("dual-vignette").checked,
-        transitionStyle: $<HTMLSelectElement>("dual-transition-style").value as TransitionStyle,
-        photo1MotionStrength: $<HTMLSelectElement>("dual-p1-motion").value as Photo1MotionStrength,
-        quality: $<HTMLSelectElement>("dual-quality").value as DualPhotoQuality,
-        colorFilter: dualFilterSel.value as ColorFilterId,
-        colorIntensity: Number($<HTMLInputElement>("dual-color-intensity").value) / 100,
-        customLutContent: state.customLutContent,
-        extraImages: state.extraBitmaps,
-        photoCount: Math.max(1, getDualPhotoCount() || 2),
-        recipe: state.dualRecipe ?? undefined,
-        captions: state.dualCaptions,
-        stutterTimes: state.dualTelemetry?.stutterTimes,
-        fxToggles: getCurrentFxToggles(),
-        signal,
-        onProgress: (p) => setProgress(p.percent, p.message, p.speedX),
-      });
-      return { res, filename: "BeatCut_2AnhTheoNhip.mp4" };
-    });
-  });
-
-  $("btn-cancel").addEventListener("click", () => {
-    state.exportAbort?.abort();
-  });
-
-  $("btn-save-album").addEventListener("click", async () => {
+  $("btn-cancel").addEventListener("click", () => state.exportAbort?.abort());
+  const triggerDownload = () => {
     if (!state.exportedBlob || !state.exportedUrl) return;
-    const file = new File([state.exportedBlob], state.exportedFilename, { type: "video/mp4" });
-    const isMobile = /Android|iPhone|iPad|iPod/i.test(navigator.userAgent);
-    if (isMobile && navigator.share && navigator.canShare?.({ files: [file] })) {
-      try {
-        await navigator.share({ files: [file], title: "BeatCut Studio HW" });
-        return;
-      } catch (err) {
-        if ((err as Error).name === "AbortError") return;
-      }
-    }
     const a = document.createElement("a");
     a.href = state.exportedUrl;
     a.download = state.exportedFilename;
     document.body.appendChild(a);
     a.click();
     a.remove();
-  });
+  };
+  $("btn-save-album").addEventListener("click", triggerDownload);
+  $("btn-dual-save-album").addEventListener("click", triggerDownload);
 
   $("tab-live").addEventListener("click", () => switchTab("live"));
   $("tab-exported").addEventListener("click", () => switchTab("exported"));
+
+  // Timeline Editor UI + keyboard shortcuts (Space, Ctrl+B, Del, Ctrl+Z, Ctrl+Y)
+  editorUi = new StudioEditorUI(timelineStore, {
+    onSeek: (t) => {
+      stopDualPreview();
+      renderDualPreviewFrame(t);
+    },
+    onTogglePlay: startDualPreview,
+    onRescanBeats: () => recomputeDualDurationAndBeats(),
+    onOpenSaveTemplate: openSaveTemplateModal,
+    onOpenAiLyrics: () => capModal.classList.remove("hidden"),
+    onAddMorePhotos: () => $("photo-extra-input").click(),
+    onExportNow: triggerDualExport,
+  });
+
+  timelineStore.subscribe(() => {
+    if (state.activeScreen === "editor") {
+      renderDualPreviewFrame(timelineStore.getPlayheadSec());
+    }
+  });
+
+  window.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") {
+      advDrawer.classList.add("hidden");
+      capModal.classList.add("hidden");
+      tplModal.classList.add("hidden");
+      return;
+    }
+    const tag = (document.activeElement?.tagName || "").toLowerCase();
+    if (tag === "input" || tag === "textarea" || tag === "select") return;
+    if (state.activeScreen === "highlight") return;
+
+    if (e.code === "Space") {
+      e.preventDefault();
+      startDualPreview();
+    } else if (state.activeScreen === "editor") {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "z") {
+        e.preventDefault();
+        if (e.shiftKey) timelineStore.redo();
+        else timelineStore.undo();
+      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "y") {
+        e.preventDefault();
+        timelineStore.redo();
+      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "b") {
+        e.preventDefault();
+        timelineStore.splitClipAt(timelineStore.getPlayheadSec());
+      } else if (e.key === "Delete" || e.key === "Backspace") {
+        e.preventDefault();
+        timelineStore.deleteSelected();
+      }
+    }
+  });
 }
 
 setupEnvironmentAndPWA();
 initGpuProcessors();
 wireEvents();
-runAutoDirector();
+regenerateTemplatesForCurrentMusic();
 drawCutMap();
 void refreshVaultUI();
+void syncUserTemplatesFromPc().then((merged) => {
+  state.userTemplates = merged;
+  regenerateTemplatesForCurrentMusic();
+});

@@ -2506,3 +2506,36 @@ async def api_create_shortcut() -> dict[str, Any]:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
     state.add_log(f"Đã tạo Shortcut ngoài Desktop: {lnk}")
     return {"shortcut_path": str(lnk)}
+
+
+USER_TEMPLATES_PATH = PROJECT_ROOT / "presets" / "my_templates.json"
+
+
+class UserTemplatesPayload(BaseModel):
+    templates: list[dict[str, Any]] = Field(default_factory=list)
+
+
+@app.get("/api/user-templates")
+async def api_get_user_templates() -> dict[str, Any]:
+    if not USER_TEMPLATES_PATH.exists():
+        return {"templates": []}
+    try:
+        raw = await asyncio.to_thread(USER_TEMPLATES_PATH.read_text, encoding="utf-8")
+        data = json.loads(raw)
+        if isinstance(data, list):
+            return {"templates": data}
+        if isinstance(data, dict) and isinstance(data.get("templates"), list):
+            return {"templates": data["templates"]}
+    except Exception:
+        pass
+    return {"templates": []}
+
+
+@app.post("/api/user-templates")
+async def api_save_user_templates(req: UserTemplatesPayload) -> dict[str, Any]:
+    await asyncio.to_thread(ensure_dir, USER_TEMPLATES_PATH.parent)
+    tmp_path = USER_TEMPLATES_PATH.with_suffix(".tmp")
+    payload = json.dumps(req.templates[:24], ensure_ascii=False, indent=2)
+    await asyncio.to_thread(tmp_path.write_text, payload, encoding="utf-8")
+    await asyncio.to_thread(tmp_path.replace, USER_TEMPLATES_PATH)
+    return {"ok": True, "count": len(req.templates[:24])}

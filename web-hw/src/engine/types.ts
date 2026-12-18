@@ -344,6 +344,7 @@ export interface DualPhotoExportOptions {
   captions?: CaptionCue[];
   stutterTimes?: number[];
   fxToggles?: FxToggles;
+  studioProject?: import("./studioTimelineStore").EditProject;
   signal?: AbortSignal;
   onProgress?: (p: ExportProgress) => void;
 }

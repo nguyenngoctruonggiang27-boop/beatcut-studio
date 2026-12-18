@@ -1,4 +1,4 @@
-const CACHE_NAME = "beatcut-hw-v25";
+const CACHE_NAME = "beatcut-hw-v26";
 const CORE_ASSETS = ["/", "/index.html", "/manifest.json", "/icon-192.png", "/icon-512.png"];
 
 self.addEventListener("install", (event) => {

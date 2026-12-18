@@ -59,6 +59,23 @@ import {
   evaluateDoubleFlashTransition,
   evaluateDualPhotoFrame,
 } from "./engine/keyframeTimeline";
+import { SFX_CATALOG, mixSfxCuesIntoStereoPcm, playSfxPreview, synthesizeSfxPcm } from "./engine/sfxSynth";
+import {
+  StudioTimelineStore,
+  buildProjectFromTemplate,
+  evaluateProjectAt,
+  type EditProject,
+} from "./engine/studioTimelineStore";
+import { BUILTIN_TEMPLATES } from "./engine/templateLibrary";
+import { generateTemplatesForMusic } from "./engine/templateGenerator";
+import {
+  deleteUserTemplate,
+  extractUserTemplateFromProject,
+  loadUserTemplates,
+  persistUserTemplatesToPc,
+  saveUserTemplate,
+  syncUserTemplatesFromPc,
+} from "./engine/userTemplates";
 import { tryNativeWebCodecsAac, type AacEncodeOutput } from "./engine/nativeAac";
 import {
   MAX_FAVORITE_TRACKS,
@@ -123,6 +140,7 @@ export interface PcDualExportRequest {
   captions?: CaptionCue[];
   stutterTimes?: number[];
   fxToggles?: FxToggles;
+  studioProject?: EditProject;
   signal?: AbortSignal;
   onProgress?: (p: ExportProgress) => void;
 }
@@ -207,6 +225,16 @@ async function exportDualPhotoWebCodecs(opts: PcDualExportRequest): Promise<Expo
       fadeOutSec: 0.50,
       targetSampleRate: 48000,
     });
+    if (mixed && opts.studioProject && opts.studioProject.sfxBlocks.length > 0) {
+      mixSfxCuesIntoStereoPcm(
+        mixed,
+        opts.studioProject.sfxBlocks.map((b) => ({
+          sfxId: b.sfxId,
+          startSec: b.startSec,
+          volume: b.volume,
+        }))
+      );
+    }
     if (mixed && mixed.left.length > 0) {
       try {
         aacOut = await tryNativeWebCodecsAac(mixed, signal);
@@ -294,9 +322,12 @@ async function exportDualPhotoWebCodecs(opts: PcDualExportRequest): Promise<Expo
         await sleep(5);
       }
       const tSec = f / targetFps;
-      const frameState = evaluateDualPhotoFrame(timeline, tSec);
-      if (capRenderer && opts.captions) {
-        if (capRenderer.draw(opts.captions, tSec, true)) {
+      const evaluated = opts.studioProject ? evaluateProjectAt(opts.studioProject, tSec) : null;
+      const frameState = evaluated ? evaluated.frameState : evaluateDualPhotoFrame(timeline, tSec);
+      const activeCaptions =
+        evaluated && evaluated.captions.length > 0 ? evaluated.captions : opts.captions;
+      if (capRenderer && activeCaptions) {
+        if (capRenderer.draw(activeCaptions, tSec, true)) {
           gpu.setCaptionCanvas(capRenderer.canvas);
         }
       }
@@ -304,8 +335,8 @@ async function exportDualPhotoWebCodecs(opts: PcDualExportRequest): Promise<Expo
         topTransform: opts.topTransform,
         bottomTransform: opts.bottomTransform,
         frameState,
-        preset: opts.colorFilter,
-        intensity: opts.colorIntensity,
+        preset: evaluated ? evaluated.colorFilter : opts.colorFilter,
+        intensity: evaluated ? evaluated.colorIntensity : opts.colorIntensity,
       });
 
       const outFrame = new VideoFrame(canvas, {
@@ -377,10 +408,13 @@ async function exportDualPhotoWebCodecs(opts: PcDualExportRequest): Promise<Expo
 export {
   AI_MODEL_PRESETS,
   ARCHETYPE_LABELS,
+  BUILTIN_TEMPLATES,
   COLOR_PRESETS,
   CaptionRenderer,
   MAX_FAVORITE_TRACKS,
   PhotoMotionRenderer,
+  SFX_CATALOG,
+  StudioTimelineStore,
   analyzeBeatsAndDrop,
   analyzeFullTrackForDualPhoto,
   analyzeMusicTelemetry,
@@ -390,6 +424,7 @@ export {
   buildBpmBeatGrid,
   buildCaptionCues,
   buildDualPhotoTimeline,
+  buildProjectFromTemplate,
   buildQuantizedKickGrid,
   buildTimelineSegments,
   chooseAutoEditRecipe,
@@ -398,21 +433,29 @@ export {
   computeStereoRmsAndPeakDb,
   decodeAudioFromFile,
   deleteFavoriteTrack,
+  deleteUserTemplate,
   describeTelemetry,
   detectPureKickTimes,
   directEditRecipe,
   directEditRecipeWithAi,
-  extractAudioFromMediaFile,
-  extractCleanJson,
-  parseCubeLut,
   evaluateDoubleFlashTransition,
   evaluateDualPhotoFrame,
+  evaluateProjectAt,
   exportDualPhotoWebCodecs,
+  extractAudioFromMediaFile,
+  extractCleanJson,
+  extractUserTemplateFromProject,
   formatMinSec,
+  generateTemplatesForMusic,
   getFavoriteTrack,
   listFavoriteTracks,
+  loadUserTemplates,
+  mixSfxCuesIntoStereoPcm,
   nudgeSegmentEdge,
+  parseCubeLut,
+  persistUserTemplatesToPc,
   pickMusicKeyframes,
+  playSfxPreview,
   requestAiCaptions,
   requestDeepSeekCaptions,
   EXPORT_FULL_HEIGHT,
@@ -424,8 +467,11 @@ export {
   resolveLiveFilterState,
   resolveSmartDualDuration,
   saveFavoriteTrack,
+  saveUserTemplate,
   sliceDualWindow,
   splitKeepAndBad,
+  syncUserTemplatesFromPc,
+  synthesizeSfxPcm,
   testAiConnection,
   testDeepSeekConnection,
   toggleSegmentKeep,

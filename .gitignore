@@ -19,6 +19,8 @@ bin/
 *.log
 *.mp4
 *.wav
+!web-hw/public/sfx/*.wav
+presets/my_templates.json
 *.onnx
 *.exe
 models/

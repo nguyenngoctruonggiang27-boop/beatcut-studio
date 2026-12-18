@@ -8,6 +8,8 @@ import { buildGopDecodeRanges, resolveTargetFps } from "./demuxer";
 import { audioBufferToStereoPCM, mixStereoAudioPCM, renderMixedAudioPCM } from "./audioEngine";
 import { computeCutTimestamps } from "./beatChoreographer";
 import { buildDualPhotoTimeline, evaluateDualPhotoFrame } from "./keyframeTimeline";
+import { mixSfxCuesIntoStereoPcm } from "./sfxSynth";
+import { evaluateProjectAt } from "./studioTimelineStore";
 import {
   seekHtmlVideo,
   selectVideoDecoderConfig,
@@ -517,6 +519,16 @@ export async function exportDualPhotoVideo(opts: DualPhotoExportOptions): Promis
       fadeOutSec: 0.50,
       targetSampleRate: 48000,
     });
+    if (mixed && opts.studioProject && opts.studioProject.sfxBlocks.length > 0) {
+      mixSfxCuesIntoStereoPcm(
+        mixed,
+        opts.studioProject.sfxBlocks.map((b) => ({
+          sfxId: b.sfxId,
+          startSec: b.startSec,
+          volume: b.volume,
+        }))
+      );
+    }
     if (signal?.aborted) throw new Error("Đã hủy xuất video.");
     if (mixed && mixed.left.length > 0) {
       onProgress?.({ percent: 6, speedX: 0, message: "Đang nén âm thanh AAC-LC..." });
@@ -604,9 +616,12 @@ export async function exportDualPhotoVideo(opts: DualPhotoExportOptions): Promis
       }
 
       const tSec = f / targetFps;
-      const frameState = evaluateDualPhotoFrame(timeline, tSec);
-      if (capRenderer && opts.captions) {
-        if (capRenderer.draw(opts.captions, tSec, true)) {
+      const evaluated = opts.studioProject ? evaluateProjectAt(opts.studioProject, tSec) : null;
+      const frameState = evaluated ? evaluated.frameState : evaluateDualPhotoFrame(timeline, tSec);
+      const activeCaptions =
+        evaluated && evaluated.captions.length > 0 ? evaluated.captions : opts.captions;
+      if (capRenderer && activeCaptions) {
+        if (capRenderer.draw(activeCaptions, tSec, true)) {
           gpu.setCaptionCanvas(capRenderer.canvas);
         }
       }
@@ -614,8 +629,8 @@ export async function exportDualPhotoVideo(opts: DualPhotoExportOptions): Promis
         topTransform: opts.topTransform,
         bottomTransform: opts.bottomTransform,
         frameState,
-        preset: opts.colorFilter,
-        intensity: opts.colorIntensity,
+        preset: evaluated ? evaluated.colorFilter : opts.colorFilter,
+        intensity: evaluated ? evaluated.colorIntensity : opts.colorIntensity,
       });
 
       const tsUs = Math.round(tSec * 1_000_000);

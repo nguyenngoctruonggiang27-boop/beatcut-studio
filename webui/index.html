@@ -3,11 +3,11 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-  <meta name="theme-color" content="#0F1014" />
+  <meta name="theme-color" content="#101116" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
   <meta name="apple-mobile-web-app-title" content="BeatCut Studio" />
-  <title>BeatCut Studio — PC Studio</title>
+  <title>BeatCut Studio</title>
   <link rel="manifest" href="/manifest.json" />
   <link rel="apple-touch-icon" href="/static/static/icon-192.png" />
   <link rel="icon" href="/favicon.ico" />
@@ -22,7 +22,7 @@
     </div>
   </div>
 
-  <div class="app-shell">
+  <div class="app-shell" data-active-screen="templates">
     <!-- TOP BAR (44px Flat Studio) -->
     <header class="topbar">
       <div class="brand">
@@ -30,301 +30,283 @@
         <span class="brand-title">BeatCut Studio</span>
       </div>
 
-      <div class="pc-mode-tabs" role="tablist" aria-label="Chế độ dựng">
-        <button class="pill active" id="pc-tab-dual" type="button" role="tab" aria-selected="true">Edit Ảnh</button>
-        <button class="pill" id="pc-tab-highlight" type="button" role="tab" aria-selected="false">Highlight Game</button>
+      <div class="pc-mode-tabs" role="tablist" aria-label="Màn hình chính">
+        <button class="pill active" id="pc-tab-dual" type="button" role="tab" aria-selected="true">Kho Mẫu</button>
+        <button class="pill" id="pc-tab-editor" type="button" role="tab" aria-selected="false">Chỉnh Tay</button>
+        <button class="pill" id="pc-tab-highlight" type="button" role="tab" aria-selected="false">Cắt Highlight</button>
       </div>
 
       <div class="topbar-actions">
-        <button class="icon-btn" id="btn-top-ai-settings" type="button" title="Cài đặt AI &amp; Thông số">&#9881; Cài đặt AI</button>
-        <div class="telemetry-pill" id="ram-pill" title="Trạng thái PC">
+        <button class="icon-btn" id="btn-settings" type="button" title="Cài đặt">&#9881; Cài đặt</button>
+        <div class="telemetry-pill" id="ram-pill" title="Trạng thái máy">
           <span class="dot-live" id="ws-dot"></span>
-          <span id="ram-text">RAM: -- MB</span>
+          <span id="ram-text">Sẵn sàng</span>
         </div>
-        <button class="icon-btn" id="btn-settings" type="button" title="Tunnel QR &amp; Shortcut">PC / QR</button>
       </div>
     </header>
 
     <main class="workspace-main">
-      <!-- LEFT SIDEBAR (3-Step Clean Flow) -->
-      <aside class="sidebar-left">
-        <!-- ==================== TAB 1 (DEFAULT): EDIT ẢNH ==================== -->
-        <div id="pc-panel-dual" class="sidebar-stack">
-          <section class="step-block">
-            <div class="step-head">
-              <span class="step-title">1. Nhạc &amp; Ảnh</span>
-              <span id="dual-duration-badge" class="dz-meta">20.0s</span>
-            </div>
+      <!-- ==================== LEFT COLUMN: KHO MẪU ==================== -->
+      <aside id="pc-panel-dual" class="sidebar-left">
+        <!-- PHẦN A: CHỌN NHẠC & ẢNH -->
+        <section class="step-block">
+          <div class="step-head">
+            <span class="step-title">1. Nhạc &amp; Ảnh</span>
+            <span id="dual-duration-badge" class="pill-tag">20.0s</span>
+          </div>
 
-            <div class="dropzone" id="dual-audio-dropzone">
-              <div class="dz-text" id="dual-audio-label">&#9835; Chọn file nhạc</div>
-              <div class="dz-meta" id="dual-audio-meta">MP3 / WAV / MP4 / MKV</div>
-            </div>
-            <div id="dual-audio-track-pills" class="audio-track-pills hidden"></div>
+          <div class="dropzone" id="dual-audio-dropzone">
+            <div class="dz-text" id="dual-audio-label">+ Chọn nhạc hoặc video lấy tiếng</div>
+            <div class="dz-meta" id="dual-audio-meta">MP3 / WAV / MP4 / MKV</div>
+          </div>
+          <div id="dual-audio-track-pills" class="audio-track-pills hidden"></div>
 
-            <div class="vault-bar">
-              <div class="vault-head">
-                <div id="dual-duration-bar" class="duration-bar" style="flex:1">
-                  <button type="button" class="btn btn-ghost btn-xs hidden" id="btn-dur-full" data-dur="full">Hết bài</button>
-                  <button type="button" class="btn btn-ghost btn-xs" data-dur="15">15s</button>
-                  <button type="button" class="btn btn-ghost btn-xs active" data-dur="20">20s</button>
-                  <button type="button" class="btn btn-ghost btn-xs" data-dur="25">25s</button>
-                  <button type="button" class="btn btn-ghost btn-xs" data-dur="30">30s</button>
-                  <button type="button" class="btn btn-ghost btn-xs" data-dur="custom">Tùy chỉnh</button>
-                </div>
-                <button class="btn btn-ghost btn-xs hidden" id="btn-dual-next-drop" type="button">Đổi Drop</button>
+          <div class="vault-bar">
+            <div class="vault-head">
+              <div id="dual-duration-bar" class="duration-bar" style="flex:1">
+                <button type="button" class="btn btn-ghost btn-xs hidden" id="btn-dur-full" data-dur="full">Hết bài</button>
+                <button type="button" class="btn btn-ghost btn-xs" data-dur="15">15s</button>
+                <button type="button" class="btn btn-ghost btn-xs active" data-dur="20">20s</button>
+                <button type="button" class="btn btn-ghost btn-xs" data-dur="25">25s</button>
+                <button type="button" class="btn btn-ghost btn-xs" data-dur="30">30s</button>
+                <button type="button" class="btn btn-ghost btn-xs" data-dur="custom">Tùy chọn</button>
               </div>
-
-              <div id="dual-custom-duration-wrap" class="weight-row hidden">
-                <span>Thời lượng</span>
-                <input type="range" id="dual-custom-duration" min="3" max="60" step="0.5" value="20" />
-                <span id="dual-custom-duration-val">20.0s</span>
-              </div>
-
-              <div class="vault-head">
-                <div id="dual-vault-list" class="vault-list"></div>
-                <button class="btn btn-ghost btn-xs hidden" id="btn-dual-save-vault" type="button">+ Kho</button>
-              </div>
+              <button class="btn btn-ghost btn-xs hidden" id="btn-dual-next-drop" type="button">Đổi cao trào</button>
             </div>
 
-            <div class="photo-strip">
-              <div class="photo-tile" id="photo-top-dropzone">
-                <input type="file" id="photo-top-input" accept="image/*,.png,.jpg,.jpeg,.webp" hidden />
-                <img id="thumb-photo-1" class="photo-tile-thumb hidden" alt="Ảnh 1" />
-                <span class="photo-tile-label" id="photo-top-label">+ Ảnh 1</span>
-                <span class="photo-tile-sub" id="photo-top-meta">Mở đầu</span>
-              </div>
-              <div class="photo-tile" id="photo-bottom-dropzone">
-                <input type="file" id="photo-bottom-input" accept="image/*,.png,.jpg,.jpeg,.webp" hidden />
-                <img id="thumb-photo-2" class="photo-tile-thumb hidden" alt="Ảnh 2" />
-                <span class="photo-tile-label" id="photo-bottom-label">+ Ảnh 2</span>
-                <span class="photo-tile-sub" id="photo-bottom-meta">Sau Drop</span>
-              </div>
-              <div class="photo-tile" id="photo-extra-dropzone">
-                <input type="file" id="photo-extra-input" accept="image/*,.png,.jpg,.jpeg,.webp" multiple hidden />
-                <span class="photo-tile-label" id="photo-extra-label">+ Ảnh 3–5</span>
-                <span class="photo-tile-sub" id="photo-extra-meta">0/3</span>
-              </div>
+            <div id="dual-custom-duration-wrap" class="weight-row hidden">
+              <span>Độ dài</span>
+              <input type="range" id="dual-custom-duration" min="3" max="60" step="0.5" value="20" />
+              <span id="dual-custom-duration-val">20.0s</span>
             </div>
-
-            <div class="toolbar-inline">
-              <div class="seg-btn-group" style="flex:1">
-                <button class="btn btn-ghost btn-xs active" id="btn-focus-photo-1" type="button">Căn Ảnh 1</button>
-                <button class="btn btn-ghost btn-xs" id="btn-focus-photo-2" type="button">Căn Ảnh 2</button>
-                <button class="btn btn-ghost btn-xs" id="btn-dual-reset-xform" type="button">Giữa</button>
-              </div>
-              <button class="btn btn-ghost btn-xs hidden" id="btn-photo-extra-clear" type="button">Xóa phụ</button>
-            </div>
-          </section>
-
-          <section class="step-block" id="auto-director-card" data-archetype="radial_rgb_drop">
-            <div class="step-head">
-              <span class="step-title">2. Chọn Vibe</span>
-              <span class="dz-meta" id="auto-director-text">Mặc định</span>
-            </div>
-
-            <div id="vibe-grid" class="vibe-grid">
-              <button type="button" class="vibe-tile" data-vibe="chill_intro">
-                <span class="vibe-icon">&#127749;</span>
-                <span class="vibe-name">Chill Cháy Phim</span>
-                <span class="vibe-auto-dot">Auto</span>
-              </button>
-              <button type="button" class="vibe-tile" data-vibe="bw_drop_reveal">
-                <span class="vibe-icon">&#127902;</span>
-                <span class="vibe-name">Lột Màu B&amp;W</span>
-                <span class="vibe-auto-dot">Auto</span>
-              </button>
-              <button type="button" class="vibe-tile" data-vibe="stutter_bass">
-                <span class="vibe-icon">&#9889;</span>
-                <span class="vibe-name">Stutter Bass</span>
-                <span class="vibe-auto-dot">Auto</span>
-              </button>
-              <button type="button" class="vibe-tile active" data-vibe="radial_rgb_drop">
-                <span class="vibe-icon">&#128165;</span>
-                <span class="vibe-name">Nháy Đúp RGB</span>
-                <span class="vibe-auto-dot">Auto</span>
-              </button>
-              <button type="button" class="vibe-tile" data-vibe="multi_glitch_grid">
-                <span class="vibe-icon">&#127912;</span>
-                <span class="vibe-name">Glitch 9 Ô</span>
-                <span class="vibe-auto-dot">Auto</span>
-              </button>
-            </div>
-            <span class="hidden" id="auto-director-source">Offline</span>
-          </section>
-
-          <section class="step-block">
-            <div class="step-head">
-              <span class="step-title">3. Cap &amp; Xuất</span>
-              <span class="dz-meta" id="dual-smart-summary">0:00 &rarr; Drop 6.0s</span>
-            </div>
-
-            <div class="toolbar-inline">
-              <label class="toggle-line" for="fx-caption" style="flex:1">
-                <input type="checkbox" id="fx-caption" checked />
-                <span>Cap 2 dòng</span>
-              </label>
-              <button class="btn btn-secondary btn-xs" id="btn-open-caption-modal" type="button">Nhập lời / Tự tách</button>
-              <button class="btn btn-ghost btn-xs" id="btn-open-advanced" type="button">Nâng cao &#9662;</button>
-            </div>
-
-            <button class="btn-export-primary" id="btn-dual-export" type="button">
-              <span class="btn-prog-fill" id="dual-btn-prog-fill"></span>
-              <span class="btn-prog-label" id="dual-btn-label">Xuất MP4 1080p</span>
-            </button>
-            <button class="btn btn-secondary btn-sm btn-full pc-only" id="btn-dual-export-capcut" type="button">Xuất sang CapCut PC</button>
-            <div class="audio-diag hidden" id="dual-export-diag"></div>
-          </section>
-        </div>
-
-        <!-- ==================== TAB 2: HIGHLIGHT GAME ==================== -->
-        <div id="pc-panel-highlight" class="sidebar-stack hidden">
-          <section class="step-block">
-            <div class="step-head">
-              <span class="step-title">1. Video &amp; Nhạc</span>
-            </div>
-
-            <div class="dropzone" id="video-dropzone">
-              <input type="file" id="video-input" accept="video/*,.mp4,.mkv,.mov,.avi,.webm" hidden />
-              <div class="dz-text" id="video-label">&#127918; Chọn Video Game</div>
-              <div class="dz-meta" id="video-meta">MP4 / MOV / MKV</div>
-            </div>
-
-            <div class="dropzone" id="audio-dropzone">
-              <input type="file" id="audio-input" accept="audio/*,.mp3,.wav,.flac,.ogg,.opus,.m4a,.mp4,.mov,.mkv,.webm,.flv,.ts" hidden />
-              <div class="dz-text" id="audio-label">&#9835; Chọn Nhạc nền</div>
-              <div class="dz-meta" id="audio-meta">MP3 / WAV / MP4 / MKV</div>
-            </div>
-            <div id="audio-track-pills" class="audio-track-pills hidden"></div>
 
             <div class="vault-head">
-              <div id="music-vault-list" class="vault-list"></div>
-              <button class="btn btn-ghost btn-xs hidden" id="btn-save-vault" type="button">+ Kho</button>
+              <div id="dual-vault-list" class="vault-list"></div>
+              <button class="btn btn-ghost btn-xs hidden" id="btn-dual-save-vault" type="button">+ Lưu nhạc</button>
             </div>
-          </section>
+          </div>
 
-          <section class="step-block">
-            <div class="step-head">
-              <span class="step-title">2. Quét Banner &amp; Màu</span>
-              <button class="btn btn-ghost btn-xs" id="btn-open-advanced-hl" type="button">Nâng cao &#9662;</button>
+          <div class="photo-strip">
+            <div class="photo-tile" id="photo-top-dropzone" draggable="true">
+              <input type="file" id="photo-top-input" accept="image/*,.png,.jpg,.jpeg,.webp" hidden />
+              <img id="thumb-photo-1" class="photo-tile-thumb hidden" alt="Ảnh 1" />
+              <span class="photo-tile-label" id="photo-top-label">+ Ảnh 1</span>
+              <span class="photo-tile-sub" id="photo-top-meta">Mở đầu</span>
             </div>
+            <div class="photo-tile" id="photo-bottom-dropzone" draggable="true">
+              <input type="file" id="photo-bottom-input" accept="image/*,.png,.jpg,.jpeg,.webp" hidden />
+              <img id="thumb-photo-2" class="photo-tile-thumb hidden" alt="Ảnh 2" />
+              <span class="photo-tile-label" id="photo-bottom-label">+ Ảnh 2</span>
+              <span class="photo-tile-sub" id="photo-bottom-meta">Sau cao trào</span>
+            </div>
+            <div class="photo-tile" id="photo-extra-dropzone">
+              <input type="file" id="photo-extra-input" accept="image/*,.png,.jpg,.jpeg,.webp" multiple hidden />
+              <span class="photo-tile-label" id="photo-extra-label">+ Thêm ảnh</span>
+              <span class="photo-tile-sub" id="photo-extra-meta">0/3 phụ</span>
+            </div>
+          </div>
 
-            <button class="btn btn-primary btn-full" id="btn-analyze-all" type="button">Quét Cắt Banner 1.0x</button>
+          <div class="toolbar-inline">
+            <div class="seg-btn-group" style="flex:1">
+              <button class="btn btn-ghost btn-xs active" id="btn-focus-photo-1" type="button">Căn Ảnh 1</button>
+              <button class="btn btn-ghost btn-xs" id="btn-focus-photo-2" type="button">Căn Ảnh 2</button>
+              <button class="btn btn-ghost btn-xs" id="btn-dual-reset-xform" type="button">Giữa</button>
+            </div>
+            <button class="btn btn-ghost btn-xs hidden" id="btn-photo-extra-clear" type="button">Xóa phụ</button>
+          </div>
+        </section>
 
-            <div class="dual-photo-grid">
-              <div>
-                <label class="field-label" for="aspect-mode">Khung hình</label>
-                <select id="aspect-mode" class="input-select">
-                  <option value="original" selected>Tỉ lệ gốc</option>
-                  <option value="16_9_blur">16:9 Nền mờ</option>
-                  <option value="16_9_crop">16:9 Tràn viền</option>
-                  <option value="9_16_tiktok">9:16 TikTok</option>
-                  <option value="9_16_blur_bg">9:16 Nền mờ</option>
-                </select>
-              </div>
-              <div>
-                <label class="field-label" for="color-filter">Bộ lọc màu</label>
-                <select id="color-filter" class="input-select">
-                  <option value="none" selected>Gốc (Không lọc)</option>
-                  <option value="ig_plum_rose_matte">IG Hồng Mận Mờ</option>
-                  <option value="film_vintage_sharp">Film Cổ Điển</option>
-                  <option value="ig_dark_pink">IG Hồng Tối</option>
-                  <option value="ig_moody_rose">Moody Rose</option>
-                  <option value="dark_moody">Dark Moody</option>
-                </select>
-              </div>
-            </div>
+        <!-- PHẦN B: KHO MẪU TỰ SINH -->
+        <section class="step-block" style="flex:1;min-height:0;">
+          <div class="step-head">
+            <span class="step-title">2. Kho Mẫu Tự Sinh</span>
+            <span class="dz-meta" id="template-match-summary">Tự chọn theo nhịp</span>
+          </div>
 
-            <div class="weight-row">
-              <span>Độ đậm màu</span>
-              <input type="range" id="color-intensity" min="0" max="100" value="75" />
-              <span id="color-intensity-val">75%</span>
-            </div>
-            <div class="toolbar-inline">
-              <button class="btn btn-ghost btn-xs" type="button" id="btn-preview-frame">Xem màu thật (1 khung)</button>
-            </div>
-          </section>
+          <div id="template-category-pills" class="cat-pills">
+            <button type="button" class="cat-pill active" data-cat="all">Tất cả</button>
+            <button type="button" class="cat-pill" data-cat="gentle">Nhẹ nhàng</button>
+            <button type="button" class="cat-pill" data-cat="energetic">Sôi động</button>
+            <button type="button" class="cat-pill" data-cat="mine">Mẫu của tôi</button>
+          </div>
 
-          <section class="step-block">
-            <div class="step-head">
-              <span class="step-title">3. Xuất Video</span>
-            </div>
-            <button class="btn-export-primary" id="btn-export-preview" type="button">
-              <span class="btn-prog-fill" id="progress-fill"></span>
-              <span class="btn-prog-label" id="hl-btn-label">Xuất Preview MP4</span>
-            </button>
-            <div class="toolbar-inline pc-only">
-              <button class="btn btn-secondary btn-xs" style="flex:1" id="btn-export-capcut" type="button">Xuất CapCut PC</button>
-              <button class="btn btn-secondary btn-xs" style="flex:1" id="btn-open-capcut" type="button">Mở CapCut PC</button>
-            </div>
-            <button class="btn btn-secondary btn-full hidden" id="btn-mobile-export" type="button">Xuất MP4 Chuẩn Mobile</button>
-          </section>
+          <div id="template-gallery-grid" class="template-grid"></div>
+        </section>
+      </aside>
+
+      <!-- ==================== LEFT PANEL (CHỈNH TAY): KHO ĐỒ CHƠI ==================== -->
+      <aside id="editor-assets-panel" class="editor-left hidden">
+        <div class="asset-rail" id="editor-asset-rail">
+          <button type="button" class="rail-btn active" data-asset-tab="media">Ảnh / Video</button>
+          <button type="button" class="rail-btn" data-asset-tab="captions">Chữ chạy</button>
+          <button type="button" class="rail-btn" data-asset-tab="effects">Hiệu ứng</button>
+          <button type="button" class="rail-btn" data-asset-tab="transitions">Chuyển cảnh</button>
+          <button type="button" class="rail-btn" data-asset-tab="colors">Tông màu</button>
+          <button type="button" class="rail-btn" data-asset-tab="sfx">Tiếng động</button>
         </div>
+        <div id="editor-asset-content" class="asset-drawer"></div>
+      </aside>
 
-        <!-- Compact Status + Save Strip -->
+      <!-- ==================== LEFT PANEL: CẮT HIGHLIGHT ==================== -->
+      <aside id="pc-panel-highlight" class="sidebar-left hidden">
+        <section class="step-block">
+          <div class="step-head">
+            <span class="step-title">1. Video Game &amp; Nhạc</span>
+          </div>
+
+          <div class="dropzone" id="video-dropzone">
+            <input type="file" id="video-input" accept="video/*,.mp4,.mkv,.mov,.avi,.webm" hidden />
+            <div class="dz-text" id="video-label">+ Chọn Video Game</div>
+            <div class="dz-meta" id="video-meta">MP4 / MOV / MKV</div>
+          </div>
+
+          <div class="dropzone" id="audio-dropzone">
+            <input type="file" id="audio-input" accept="audio/*,.mp3,.wav,.flac,.ogg,.opus,.m4a,.mp4,.mov,.mkv,.webm,.flv,.ts" hidden />
+            <div class="dz-text" id="audio-label">+ Chọn Nhạc nền</div>
+            <div class="dz-meta" id="audio-meta">MP3 / WAV / MP4 / MKV</div>
+          </div>
+          <div id="audio-track-pills" class="audio-track-pills hidden"></div>
+
+          <div class="vault-head">
+            <div id="music-vault-list" class="vault-list"></div>
+            <button class="btn btn-ghost btn-xs hidden" id="btn-save-vault" type="button">+ Lưu nhạc</button>
+          </div>
+        </section>
+
+        <section class="step-block">
+          <div class="step-head">
+            <span class="step-title">2. Cắt Cảnh &amp; Tông Màu</span>
+            <button class="btn btn-ghost btn-xs" id="btn-open-advanced-hl" type="button">Tùy chỉnh</button>
+          </div>
+
+          <button class="btn btn-primary btn-full" id="btn-analyze-all" type="button">Tự cắt cảnh thừa 1.0x</button>
+
+          <div class="dual-photo-grid">
+            <div>
+              <label class="field-label" for="aspect-mode">Khung hình</label>
+              <select id="aspect-mode" class="input-select">
+                <option value="original" selected>Tỉ lệ gốc</option>
+                <option value="16_9_blur">16:9 Nền mờ</option>
+                <option value="16_9_crop">16:9 Tràn viền</option>
+                <option value="9_16_tiktok">Dọc 9:16 tràn</option>
+                <option value="9_16_blur_bg">Dọc 9:16 nền mờ</option>
+              </select>
+            </div>
+            <div>
+              <label class="field-label" for="color-filter">Tông màu</label>
+              <select id="color-filter" class="input-select">
+                <option value="none" selected>Màu gốc</option>
+                <option value="ig_plum_rose_matte">Hồng Mận Mờ</option>
+                <option value="film_vintage_sharp">Phim Cổ Điển</option>
+                <option value="ig_dark_pink">Hồng Tối</option>
+                <option value="ig_moody_rose">Hồng Trầm</option>
+                <option value="dark_moody">Tông Đêm</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="weight-row">
+            <span>Độ đậm màu</span>
+            <input type="range" id="color-intensity" min="0" max="100" value="75" />
+            <span id="color-intensity-val">75%</span>
+          </div>
+          <div class="toolbar-inline">
+            <button class="btn btn-ghost btn-xs" type="button" id="btn-preview-frame">Xem màu thật (1 khung)</button>
+          </div>
+        </section>
+
+        <section class="step-block">
+          <div class="step-head">
+            <span class="step-title">3. Lưu Video</span>
+          </div>
+          <button class="btn-export-primary" id="btn-export-preview" type="button">
+            <span class="btn-prog-fill" id="progress-fill"></span>
+            <span class="btn-prog-label" id="hl-btn-label">Lưu Video (HD)</span>
+          </button>
+          <button class="btn btn-secondary btn-full hidden" id="btn-mobile-export" type="button">Lưu Video Nhẹ</button>
+        </section>
+
         <div class="status-line">
           <span id="progress-msg">Sẵn sàng</span>
           <span id="progress-pct">0%</span>
         </div>
-        <button class="btn btn-primary btn-full hidden" id="btn-save-video" type="button">Lưu video về máy</button>
-        <button class="btn btn-primary btn-full hidden" id="btn-mobile-save" type="button">Lưu về Album</button>
+        <button class="btn btn-primary btn-full hidden" id="btn-save-video" type="button">Tải video về máy</button>
+        <button class="btn btn-primary btn-full hidden" id="btn-mobile-save" type="button">Lưu về máy</button>
+        <div class="audio-diag hidden" id="dual-export-diag"></div>
       </aside>
 
-      <!-- RIGHT STAGE (~70% Screen) -->
+      <!-- ==================== CENTER PREVIEW STAGE ==================== -->
       <section class="center-stage">
+        <div class="stage-top-actions" id="stage-top-actions">
+          <div class="tab-group">
+            <button class="tab-btn active" id="tab-source" type="button">Xem trước</button>
+            <button class="tab-btn" id="tab-preview" type="button" disabled>Video đã lưu</button>
+          </div>
+          <div class="stage-cta-group" id="dual-stage-cta-group">
+            <button class="btn btn-secondary btn-sm" id="btn-open-manual-editor" type="button">Chỉnh tay thêm</button>
+            <button class="btn-export-compact" id="btn-dual-export" type="button">
+              <span class="btn-prog-fill" id="dual-btn-prog-fill"></span>
+              <span class="btn-prog-label" id="dual-btn-label">Lưu Video (HD)</span>
+            </button>
+          </div>
+        </div>
+
         <div class="video-viewport" id="video-viewport">
           <video id="preview-video" class="hidden" controls playsinline webkit-playsinline preload="metadata"></video>
           <canvas id="dual-preview-canvas" width="540" height="960"></canvas>
           <div id="color-preview-overlay" class="color-preview-overlay"></div>
-          <div id="compare-hold-zone" class="compare-hold-zone hidden" title="Giữ để so sánh gốc"></div>
+          <div id="compare-hold-zone" class="compare-hold-zone hidden" title="Nhấn giữ để xem ảnh gốc"></div>
 
           <div id="safezone-overlay" class="safezone-overlay hidden" aria-hidden="true">
-            <div class="sz-top">Vùng an toàn Top</div>
-            <div class="sz-bottom">Caption / Nhạc</div>
+            <div class="sz-top">Vùng an toàn trên</div>
+            <div class="sz-bottom">Vùng chữ / tên nhạc</div>
           </div>
 
-          <div id="compare-badge" class="compare-badge hidden">Đang xem gốc</div>
+          <div id="compare-badge" class="compare-badge hidden">Đang xem ảnh gốc</div>
 
           <div id="frame-preview-box" class="frame-preview-box hidden">
-            <img id="frame-preview-img" alt="Xem màu thật 3D LUT" />
+            <img id="frame-preview-img" alt="Xem màu thật" />
             <button class="btn btn-secondary btn-xs frame-preview-close" id="btn-close-frame-preview" type="button">&times; Đóng</button>
           </div>
           <div class="empty-stage" id="empty-stage">
-            <div id="empty-stage-text">Chọn Ảnh &amp; Nhạc để xem trước 60fps</div>
+            <div id="empty-stage-text">Chọn nhạc và 1–5 ảnh bên trái để xem trước mẫu tự sinh</div>
           </div>
         </div>
 
-        <!-- Slim Transport Bar -->
-        <div class="transport-bar">
+        <!-- Transport Bar (Kho Mẫu & Cắt Highlight) -->
+        <div class="transport-bar" id="main-transport-bar">
           <div class="dual-play-bar" id="dual-play-bar">
-            <button class="btn btn-primary btn-sm" id="btn-dual-play" type="button">&#9654; Play</button>
-            <button class="btn btn-ghost btn-sm" id="btn-dual-compare" type="button">So sánh gốc</button>
+            <button class="btn btn-primary btn-sm" id="btn-dual-play" type="button">&#9654; Phát</button>
+            <button class="btn btn-ghost btn-sm" id="btn-dual-compare" type="button">Xem ảnh gốc</button>
           </div>
           <div class="stage-controls hidden" id="hl-play-bar">
-            <button class="btn btn-ghost btn-sm hidden" id="btn-hold-compare" type="button">So sánh gốc</button>
-            <button class="btn btn-ghost btn-xs" id="btn-step-back" type="button">-1f</button>
-            <button class="btn btn-ghost btn-xs" id="btn-step-fwd" type="button">+1f</button>
+            <button class="btn btn-ghost btn-sm hidden" id="btn-hold-compare" type="button">Xem video gốc</button>
+            <button class="btn btn-ghost btn-xs" id="btn-step-back" type="button">-1 khung</button>
+            <button class="btn btn-ghost btn-xs" id="btn-step-fwd" type="button">+1 khung</button>
           </div>
 
           <div class="transport-track" id="dual-track-wrap">
-            <canvas id="dual-kf-canvas" width="520" height="26"></canvas>
             <input type="range" id="dual-seek-bar" min="0" max="20" step="0.02" value="0" />
           </div>
 
           <span class="timecode" id="timecode-display">00:00 / 00:20</span>
+          <span class="pill-tag" id="dual-climax-badge">Cao trào 6.0s</span>
 
-          <div class="tab-group">
-            <button class="tab-btn active" id="tab-source" type="button">Live</button>
-            <button class="tab-btn" id="tab-preview" type="button" disabled>Preview MP4</button>
+          <div class="quick-cap-group" id="quick-cap-group">
+            <label class="toggle-inline" for="fx-caption">
+              <input type="checkbox" id="fx-caption" checked />
+              <span>Chữ 2 dòng</span>
+            </label>
+            <button class="btn btn-ghost btn-xs" id="btn-open-caption-modal" type="button">Sửa chữ</button>
           </div>
         </div>
 
-        <!-- Highlight Cutmap Dock (hidden in Edit Ảnh mode) -->
+        <!-- Highlight Cutmap Dock -->
         <footer class="timeline-dock hidden" id="timeline-dock">
           <div class="timeline-header">
             <div class="tl-stats">
-              <span><i class="swatch swatch-green"></i>Gameplay: <b id="cnt-keep">0</b></span>
-              <span><i class="swatch swatch-red"></i>Cắt: <b id="cnt-bad">0</b></span>
+              <span><i class="swatch swatch-green"></i>Đoạn giữ: <b id="cnt-keep">0</b></span>
+              <span><i class="swatch swatch-red"></i>Đoạn cắt: <b id="cnt-bad">0</b></span>
               <span id="badge-keep-dur">Sạch: --</span>
             </div>
             <div id="segment-editor" class="segment-editor hidden">
@@ -341,30 +323,65 @@
           </div>
         </footer>
       </section>
+
+      <!-- ==================== TOP-RIGHT INSPECTOR (Chỉnh Tay only) ==================== -->
+      <aside id="editor-inspector-panel" class="editor-right hidden">
+        <div class="inspector-head">
+          <span class="step-title">Bảng Chỉnh Nhanh</span>
+          <span id="inspector-target-badge" class="pill-tag">Chưa chọn</span>
+        </div>
+        <div id="inspector-body" class="inspector-body"></div>
+      </aside>
+
+      <!-- ==================== BOTTOM TIMELINE (Chỉnh Tay only) ==================== -->
+      <section id="editor-timeline-panel" class="editor-bottom hidden">
+        <div class="tl-toolbar">
+          <div class="tl-tools-left">
+            <button id="tl-btn-play" class="btn btn-primary btn-xs" type="button">&#9654; Phát</button>
+            <button id="tl-btn-undo" class="btn btn-ghost btn-xs" type="button" title="Hoàn tác (Ctrl+Z)">Hoàn tác</button>
+            <button id="tl-btn-redo" class="btn btn-ghost btn-xs" type="button" title="Làm lại (Ctrl+Y)">Làm lại</button>
+            <button id="tl-btn-split" class="btn btn-ghost btn-xs" type="button" title="Cắt đôi tại vạch phát (Ctrl+B)">Cắt đôi</button>
+            <button id="tl-btn-delete" class="btn btn-ghost btn-xs" type="button" title="Xóa khối đang chọn (Del)">Xóa</button>
+            <button id="tl-btn-snap" class="btn btn-ghost btn-xs active" type="button" title="Tự hút dính vào nhịp trống">Tự hút theo nhịp</button>
+            <button id="tl-btn-rescan" class="btn btn-ghost btn-xs" type="button">Quét lại nhịp</button>
+          </div>
+          <div class="tl-tools-right">
+            <span id="tl-timecode" class="timecode">00:00 / 00:20</span>
+            <label class="tl-zoom-wrap">
+              <span>Thu phóng</span>
+              <input type="range" id="tl-zoom-slider" min="28" max="140" value="56" />
+            </label>
+            <button id="tl-btn-save-template" class="btn btn-secondary btn-xs" type="button">Lưu làm Mẫu riêng</button>
+          </div>
+        </div>
+        <div id="tl-scroll-wrap" class="tl-scroll-wrap">
+          <div id="tl-tracks-canvas-wrap" class="tl-tracks-wrap"></div>
+        </div>
+      </section>
     </main>
   </div>
 
-  <!-- CLOSED-BY-DEFAULT CAPTION MODAL (Whisper PC + DeepSeek V4.1) -->
-  <div id="caption-modal" class="studio-modal-backdrop hidden" role="dialog" aria-modal="true" aria-label="Cap 2 dòng">
+  <!-- CLOSED-BY-DEFAULT CAPTION MODAL -->
+  <div id="caption-modal" class="studio-modal-backdrop hidden" role="dialog" aria-modal="true" aria-label="Chữ chạy 2 dòng">
     <div class="studio-modal">
       <div class="modal-head">
-        <span class="modal-title">Cap 2 Dòng &amp; Tách Lời</span>
+        <span class="modal-title">Chữ Chạy 2 Dòng</span>
         <button id="btn-close-caption-modal" class="btn btn-ghost btn-xs" type="button">&times; Đóng</button>
       </div>
       <div class="modal-body">
-        <textarea id="caption-input" class="input-textarea" rows="4" placeholder="Dán lời bài hát hoặc .lrc ([00:01.00]...)"></textarea>
+        <textarea id="caption-input" class="input-textarea" rows="4" placeholder="Dán lời bài hát hoặc mỗi câu một dòng..."></textarea>
         <div class="dual-photo-grid">
           <div>
             <label class="field-label" for="caption-case">Kiểu chữ</label>
             <select id="caption-case" class="input-select">
               <option value="upper_no_accent" selected>IN HOA KHÔNG DẤU</option>
-              <option value="keep">Giữ dấu gốc</option>
+              <option value="keep">Giữ nguyên chữ gốc</option>
             </select>
           </div>
           <div style="display:flex;flex-direction:column;gap:4px;justify-content:flex-end;">
-            <button class="btn btn-secondary btn-xs" id="btn-caption-apply" type="button">Áp dụng / Chia đều</button>
-            <button class="btn btn-primary btn-xs" id="btn-caption-ai" type="button">DeepSeek Chia Cap</button>
-            <button class="btn btn-ghost btn-xs" id="btn-whisper-lyrics" type="button">Tự tách lời (Whisper)</button>
+            <button class="btn btn-secondary btn-xs" id="btn-caption-apply" type="button">Chia chữ đều theo nhịp</button>
+            <button class="btn btn-primary btn-xs" id="btn-caption-ai" type="button">Chia chữ thông minh</button>
+            <button class="btn btn-ghost btn-xs" id="btn-whisper-lyrics" type="button">Tự nghe nhạc viết chữ</button>
           </div>
         </div>
         <div id="caption-list" class="caption-list"></div>
@@ -372,86 +389,52 @@
     </div>
   </div>
 
-  <!-- CLOSED-BY-DEFAULT ADVANCED DRAWER -->
-  <div id="advanced-drawer" class="studio-drawer-backdrop hidden" role="dialog" aria-modal="true" aria-label="Cài đặt nâng cao">
-    <div class="studio-drawer">
+  <!-- CLOSED-BY-DEFAULT SAVE TEMPLATE MODAL -->
+  <div id="save-template-modal" class="studio-modal-backdrop hidden" role="dialog" aria-modal="true" aria-label="Lưu làm Mẫu riêng">
+    <div class="studio-modal" style="max-width:400px">
       <div class="modal-head">
-        <span class="modal-title">Nâng cao &amp; Cài đặt AI</span>
-        <button id="btn-close-advanced" class="btn btn-ghost btn-xs" type="button">&times; Đóng</button>
+        <span class="modal-title">Lưu Làm Mẫu Riêng</span>
+        <button id="btn-close-save-tpl" class="btn btn-ghost btn-xs" type="button">&times; Đóng</button>
+      </div>
+      <div class="modal-body">
+        <label class="field-label" for="user-template-name-input">Tên mẫu của bạn</label>
+        <input type="text" id="user-template-name-input" class="input-select" placeholder="Ví dụ: Phong cách của tôi" maxlength="40" />
+        <p class="dz-meta">Mẫu sẽ tự căn lại theo nhịp trống và cao trào cho bất kỳ bài nhạc mới nào.</p>
+        <button id="btn-confirm-save-tpl" class="btn btn-primary btn-full" type="button">Lưu vào Mẫu của tôi</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- CLOSED-BY-DEFAULT SETTINGS MODAL (Cài đặt — Trợ lý AI, Tự nghe nhạc viết chữ, QR, Watch Folder) -->
+  <div class="modal-backdrop hidden" id="settings-modal">
+    <div class="modal-card" style="max-width:560px">
+      <div class="modal-head">
+        <h3>Cài Đặt Ứng Dụng</h3>
+        <button class="btn btn-ghost btn-xs" id="btn-close-settings">&times; Đóng</button>
       </div>
       <div class="modal-body">
         <div class="adv-section">
-          <span class="step-title">Vibe &amp; Nhịp Keyframe</span>
-          <label class="field-label" for="dual-archetype">Ghi đè Vibe / Auto</label>
-          <select id="dual-archetype" class="input-select">
-            <option value="auto" selected>Tự động (Auto)</option>
-            <option value="chill_intro">Chill Cháy Phim</option>
-            <option value="bw_drop_reveal">Lột Màu B&amp;W</option>
-            <option value="stutter_bass">Stutter Bass</option>
-            <option value="radial_rgb_drop">Nháy Đúp RGB</option>
-            <option value="multi_glitch_grid">Glitch 9 Ô</option>
-          </select>
-
-          <label class="field-label">Mật độ keyframe</label>
-          <div id="dual-density-group" class="seg-btn-group">
-            <button class="btn btn-ghost btn-xs" data-density="0.5x" type="button">0.5x</button>
-            <button class="btn btn-ghost btn-xs active" data-density="1x" type="button">1x</button>
-            <button class="btn btn-ghost btn-xs" data-density="2x" type="button">2x</button>
-          </div>
-
-          <div class="weight-row">
-            <span>Phơi sáng Kick</span>
-            <input type="range" id="dual-flash-pct" min="0" max="40" step="1" value="19" />
-            <span id="dual-flash-pct-val">19%</span>
-          </div>
-
+          <span class="step-title">Chất Lượng &amp; Nhạc</span>
           <div class="dual-photo-grid">
             <div>
-              <label class="field-label" for="dual-p1-motion">Biên độ Ảnh 1</label>
-              <select id="dual-p1-motion" class="input-select">
-                <option value="subtle">Nhẹ (~0.7%)</option>
-                <option value="medium" selected>Vừa (~1.1%)</option>
-                <option value="strong">Mạnh (~1.5%)</option>
-              </select>
-            </div>
-            <div>
-              <label class="field-label" for="dual-pulse-strength">Nhích Ảnh 2</label>
-              <select id="dual-pulse-strength" class="input-select">
-                <option value="light">Nhẹ</option>
-                <option value="medium" selected>Vừa</option>
-                <option value="strong">Mạnh</option>
-              </select>
-            </div>
-          </div>
-
-          <div class="dual-photo-grid">
-            <div>
-              <label class="field-label" for="dual-transition-style">Chuyển cảnh Drop</label>
-              <select id="dual-transition-style" class="input-select">
-                <option value="double_flash" selected>Nháy đúp</option>
-                <option value="soft_blur">Mờ nhẹ</option>
-                <option value="none">Tắt</option>
-              </select>
-            </div>
-            <div>
-              <label class="field-label" for="dual-quality">Độ nét xuất</label>
+              <label class="field-label" for="dual-quality">Độ nét video</label>
               <select id="dual-quality" class="input-select">
-                <option value="1080p60" selected>1080p 60fps</option>
-                <option value="720p30">720p 30fps</option>
+                <option value="1080p60" selected>Nét cao 1080p (60 khung/s)</option>
+                <option value="720p30">Nhẹ máy 720p (30 khung/s)</option>
+              </select>
+            </div>
+            <div>
+              <label class="field-label" for="dual-export-engine">Bộ xử lý PC</label>
+              <select id="dual-export-engine" class="input-select">
+                <option value="auto" selected>Tự động (Nhanh nhất)</option>
+                <option value="ffmpeg">Bộ mã hóa cục bộ</option>
               </select>
             </div>
           </div>
-
-          <label class="field-label" for="dual-export-engine">Bộ mã hóa PC</label>
-          <select id="dual-export-engine" class="input-select">
-            <option value="auto" selected>WebCodecs GPU &rarr; FFmpeg PC</option>
-            <option value="ffmpeg">FFmpeg PC Cục bộ</option>
-          </select>
-
-          <label class="field-label" for="dual-music-mode">Điểm vào nhạc</label>
+          <label class="field-label" for="dual-music-mode">Đoạn vào nhạc</label>
           <select id="dual-music-mode" class="input-select">
-            <option value="auto_drop" selected>Tự canh khúc dạo + Drop</option>
-            <option value="start_zero">Từ 0:00</option>
+            <option value="auto_drop" selected>Tự tìm khúc dạo + cao trào</option>
+            <option value="start_zero">Chạy từ đầu bài</option>
           </select>
           <div class="weight-row">
             <span>Vào nhạc</span>
@@ -459,197 +442,155 @@
             <span id="dual-music-start-val">0:00.0</span>
           </div>
           <div class="weight-row">
-            <span>Điểm Drop</span>
+            <span>Mốc cao trào</span>
             <input type="range" id="dual-drop-time" min="0.5" max="30" step="0.1" value="6.0" />
             <span id="dual-drop-val">6.0s</span>
+          </div>
+          <div class="weight-row">
+            <span>Âm lượng nhạc</span>
+            <input type="range" id="dual-vol-music" min="0" max="150" value="100" />
+            <span id="dual-vol-music-val">100%</span>
           </div>
           <span class="dz-meta" id="dual-beat-info">Chưa nạp nhạc</span>
         </div>
 
         <div class="adv-section">
-          <span class="step-title">Zoom, FX, Màu &amp; LUT CapCut</span>
-          <div class="weight-row">
-            <span>Zoom Ảnh 1</span>
-            <input type="range" id="dual-top-zoom" min="100" max="220" value="100" />
-            <span id="dual-top-zoom-val">100%</span>
-          </div>
-          <div class="weight-row">
-            <span>Zoom Ảnh 2</span>
-            <input type="range" id="dual-bottom-zoom" min="100" max="220" value="100" />
-            <span id="dual-bottom-zoom-val">100%</span>
-          </div>
-          <div class="weight-row">
-            <span>Âm lượng Nhạc</span>
-            <input type="range" id="dual-vol-music" min="0" max="150" value="100" />
-            <span id="dual-vol-music-val">100%</span>
-          </div>
-
-          <label class="field-label" for="dual-color-filter">Bộ lọc Ảnh 1</label>
+          <span class="step-title">Tùy Chọn Màu &amp; Ảnh</span>
+          <label class="field-label" for="dual-color-filter">Tông màu mặc định</label>
           <select id="dual-color-filter" class="input-select">
-            <option value="film_vintage_sharp" selected>Vintage Ấm</option>
+            <option value="film_vintage_sharp" selected>Phim Cổ Điển</option>
             <option value="film_cool">Phim Lạnh</option>
-            <option value="ig_plum_rose_matte">IG Hồng Mận Mờ</option>
-            <option value="none">Tắt</option>
-            <option value="custom_cube">LUT CapCut PC (.cube)</option>
+            <option value="ig_plum_rose_matte">Hồng Mận Mờ</option>
+            <option value="none">Màu gốc</option>
           </select>
-          <div class="vault-head">
-            <button class="btn btn-ghost btn-xs" id="btn-capcut-luts" type="button">Quét LUT CapCut PC</button>
-            <select id="capcut-lut-select" class="input-select hidden" style="flex:1"></select>
-          </div>
-          <div class="pc-only pc-capcut-config">
-            <label class="field-label" for="pc-capcut-root">Thư mục nháp CapCut PC</label>
-            <input type="text" id="pc-capcut-root" class="input-select" placeholder="%LOCALAPPDATA%\CapCut\User Data\Projects\com.lveditor.draft" />
-            <button class="btn btn-ghost btn-xs" id="btn-capcut-harvest" type="button">Quét hiệu ứng từ 1 dự án mẫu CapCut</button>
-            <span class="dz-meta" id="pc-capcut-harvest-status">Chưa quét mẫu (mặc định dùng Overlay đen miễn phí)</span>
-          </div>
           <div class="weight-row">
             <span>Độ đậm màu</span>
             <input type="range" id="dual-color-intensity" min="0" max="100" value="85" />
             <span id="dual-color-intensity-val">85%</span>
           </div>
+          <div class="weight-row">
+            <span>Độ nháy theo nhịp</span>
+            <input type="range" id="dual-flash-pct" min="0" max="40" step="1" value="19" />
+            <span id="dual-flash-pct-val">19%</span>
+          </div>
+          <label class="toggle-line" for="fx-light-leak"><input type="checkbox" id="fx-light-leak" checked /><span>Cháy phim cam mở đầu</span></label>
+          <label class="toggle-line" for="fx-dust"><input type="checkbox" id="fx-dust" checked /><span>Hạt bụi lấp lánh</span></label>
+          <label class="toggle-line" for="dual-p2-clean"><input type="checkbox" id="dual-p2-clean" checked /><span>Ảnh sau giữ màu gốc rõ nét</span></label>
+          <label class="toggle-line" for="dual-p2-tilt"><input type="checkbox" id="dual-p2-tilt" checked /><span>Ảnh sau nghiêng nhẹ theo nhịp</span></label>
+          <label class="toggle-line" for="dual-vignette"><input type="checkbox" id="dual-vignette" checked /><span>Tối 4 góc nhẹ</span></label>
 
-          <label class="toggle-line" for="fx-light-leak"><input type="checkbox" id="fx-light-leak" checked /><span>Cháy phim cam</span></label>
-          <label class="toggle-line" for="fx-dust"><input type="checkbox" id="fx-dust" checked /><span>Hạt bụi / Kim tuyến</span></label>
-          <label class="toggle-line" for="dual-p2-clean"><input type="checkbox" id="dual-p2-clean" checked /><span>Ảnh 2 giữ màu gốc</span></label>
-          <label class="toggle-line" for="dual-p2-tilt"><input type="checkbox" id="dual-p2-tilt" checked /><span>Zoom 110&rarr;100% &amp; Xoay +2&rarr;-2&deg;</span></label>
-          <label class="toggle-line" for="dual-vignette"><input type="checkbox" id="dual-vignette" checked /><span>Viền mờ (Vignette)</span></label>
+          <!-- Hidden compatibility selects -->
+          <select id="dual-archetype" class="hidden"><option value="auto" selected>Tự động</option></select>
+          <select id="dual-transition-style" class="hidden"><option value="double_flash" selected>Nháy đúp</option><option value="soft_blur">Tan sáng mờ</option><option value="none">Cắt thẳng</option></select>
+          <select id="dual-p1-motion" class="hidden"><option value="subtle">Nhẹ</option><option value="medium" selected>Vừa</option><option value="strong">Mạnh</option></select>
+          <select id="dual-pulse-strength" class="hidden"><option value="light">Nhẹ</option><option value="medium" selected>Vừa</option><option value="strong">Mạnh</option></select>
         </div>
 
         <div class="adv-section">
-          <span class="step-title">Highlight Game &amp; Audio Sync</span>
+          <span class="step-title">Cắt Highlight Nâng Cao</span>
           <div class="dual-photo-grid">
             <div>
-              <label class="field-label" for="export-quality">Chất lượng xuất</label>
+              <label class="field-label" for="export-quality">Chất lượng lưu</label>
               <select id="export-quality" class="input-select">
-                <option value="720p_fast" selected>720p Nhanh</option>
+                <option value="720p_fast" selected>Nhẹ 720p</option>
                 <option value="original">Độ phân giải gốc</option>
               </select>
             </div>
             <div>
-              <label class="field-label" for="impact-mode">Impact điểm cắt</label>
+              <label class="field-label" for="impact-mode">Hiệu ứng điểm cắt</label>
               <select id="impact-mode" class="input-select">
                 <option value="none" selected>Tắt</option>
-                <option value="zoom_punch">Zoom nhẹ</option>
-                <option value="soft_flash">Flash mỏng</option>
+                <option value="zoom_punch">Phóng nhẹ</option>
+                <option value="soft_flash">Chớp nhẹ</option>
               </select>
             </div>
           </div>
           <div class="weight-row hidden" id="pan-x-row">
-            <span>Dịch tâm ngang</span>
+            <span>Dịch khung ngang</span>
             <input type="range" id="pan-x" min="-100" max="100" value="0" />
             <span id="pan-x-val">0%</span>
           </div>
-          <label class="toggle-line" for="toggle-safezone"><input type="checkbox" id="toggle-safezone" /><span>Lưới an toàn TikTok</span></label>
-          <label class="field-label" for="project-name">Tên Project CapCut</label>
-          <input type="text" id="project-name" class="input-text" value="BeatCut_AnNgay" />
+          <label class="toggle-line" for="toggle-safezone"><input type="checkbox" id="toggle-safezone" /><span>Hiện khung an toàn TikTok</span></label>
           <div class="weight-row">
             <span>Âm lượng Game</span>
             <input type="range" id="vol-game" min="0" max="150" value="35" />
             <span id="vol-game-val">35%</span>
           </div>
           <div class="weight-row">
-            <span>Bù trễ tiếng</span>
+            <span>Bù lệch tiếng Game</span>
             <input type="range" id="game-offset-ms" min="-600" max="600" step="25" value="0" />
             <span id="game-offset-ms-val">0ms</span>
           </div>
           <div class="toolbar-inline">
             <button class="btn btn-ghost btn-xs offset-chip active" type="button" data-offset="0">0ms</button>
             <button class="btn btn-ghost btn-xs offset-chip" type="button" data-offset="-350">-350ms</button>
-            <button class="btn btn-secondary btn-xs" type="button" id="btn-auto-sync">Auto-Sync</button>
-            <button class="btn btn-ghost btn-xs" type="button" id="btn-sync-test-5s">Thử 5s</button>
+            <button class="btn btn-secondary btn-xs" type="button" id="btn-auto-sync">Tự khớp tiếng súng</button>
+            <button class="btn btn-ghost btn-xs" type="button" id="btn-sync-test-5s">Nghe thử 5s</button>
           </div>
           <div class="weight-row">
-            <span>Âm lượng Nhạc</span>
+            <span>Âm lượng Nhạc Game</span>
             <input type="range" id="vol-music" min="0" max="150" value="100" />
             <span id="vol-music-val">100%</span>
           </div>
-          <label class="field-label" for="music-start-mode">Điểm vào nhạc Game</label>
+          <label class="field-label" for="music-start-mode">Đoạn vào nhạc Game</label>
           <select id="music-start-mode" class="input-select">
-            <option value="hype_drop" selected>Vào thẳng đoạn sung</option>
+            <option value="hype_drop" selected>Vào thẳng đoạn cao trào</option>
             <option value="skip_silence">Bỏ đoạn im lặng đầu</option>
-            <option value="manual">Thủ công</option>
+            <option value="manual">Tự chọn</option>
           </select>
           <div class="hidden" id="music-scan-box" style="display:flex;flex-direction:column;gap:4px;">
             <canvas id="music-scan-canvas" width="280" height="40"></canvas>
             <div class="vault-head">
               <span id="music-start-label" class="dz-meta">0.0s</span>
-              <button class="btn btn-ghost btn-xs" id="btn-preview-music-5s" type="button">Nghe 5s</button>
+              <button class="btn btn-ghost btn-xs" id="btn-preview-music-5s" type="button">Nghe thử 5s</button>
             </div>
             <audio id="music-preview-audio" hidden></audio>
           </div>
         </div>
 
         <div class="adv-section">
-          <span class="step-title">AI Director (Qwen / Router) &amp; Neural PC</span>
+          <span class="step-title">Trợ Lý AI &amp; Tự Nghe Nhạc Viết Chữ</span>
           <div id="ai-preset-bar" class="ai-preset-bar">
-            <button type="button" class="btn btn-ghost btn-xs active" data-ai-preset="flash">Qwen Flash</button>
-            <button type="button" class="btn btn-ghost btn-xs" data-ai-preset="max">Qwen Max</button>
-            <button type="button" class="btn btn-ghost btn-xs" data-ai-preset="max_preview">Max Preview</button>
-            <button type="button" class="btn btn-ghost btn-xs" data-ai-preset="custom">Tùy chỉnh</button>
+            <button type="button" class="btn btn-ghost btn-xs active" data-ai-preset="flash">Nhanh</button>
+            <button type="button" class="btn btn-ghost btn-xs" data-ai-preset="max">Chuẩn cao</button>
+            <button type="button" class="btn btn-ghost btn-xs" data-ai-preset="max_preview">Thử nghiệm</button>
+            <button type="button" class="btn btn-ghost btn-xs" data-ai-preset="custom">Tự nhập</button>
           </div>
-          <input type="text" id="ds-base-url" class="input-select" placeholder="https://dashscope-intl.aliyuncs.com/compatible-mode/v1" value="https://dashscope-intl.aliyuncs.com/compatible-mode/v1" />
-          <input type="password" id="ds-api-key" class="input-select" placeholder="API Key (.env.local / Router Free)" autocomplete="off" />
+          <input type="text" id="ds-base-url" class="input-select" placeholder="Địa chỉ kết nối" value="https://dashscope-intl.aliyuncs.com/compatible-mode/v1" />
+          <input type="password" id="ds-api-key" class="input-select" placeholder="Mã khóa Trợ lý AI" autocomplete="off" />
           <input type="text" id="ds-model" class="input-select" placeholder="qwen-flash" value="qwen-flash" />
-          <label class="toggle-line" for="ds-vision-enabled"><input type="checkbox" id="ds-vision-enabled" checked /><span>Gửi ảnh mẫu cho AI (Vision)</span></label>
+          <label class="toggle-line" for="ds-vision-enabled"><input type="checkbox" id="ds-vision-enabled" checked /><span>Cho phép Trợ lý AI xem ảnh để gợi ý mẫu</span></label>
           <div class="vault-head">
-            <button class="btn btn-ghost btn-xs" id="btn-ds-test" type="button">Test kết nối</button>
-            <button class="btn btn-primary btn-xs" id="btn-ds-direct" type="button">AI Chọn Vibe</button>
+            <button class="btn btn-ghost btn-xs" id="btn-ds-test" type="button">Kiểm tra kết nối</button>
+            <button class="btn btn-primary btn-xs" id="btn-ds-direct" type="button">Nhờ Trợ lý AI chọn mẫu</button>
           </div>
-          <span class="dz-meta" id="ds-status">Chưa cấu hình (Mặc định: qwen-flash)</span>
-
-          <div class="field-grid pc-only" style="margin-top:6px;">
-            <div>
-              <label class="field-label" for="pc-beat-model">Beat This ONNX</label>
-              <select id="pc-beat-model" class="input-select">
-                <option value="small0" selected>small0 (10.5MB)</option>
-                <option value="final0">final0 (Chính xác)</option>
-              </select>
-            </div>
-            <div>
-              <label class="field-label" for="pc-whisper-model">Whisper Model</label>
-              <select id="pc-whisper-model" class="input-select">
-                <option value="base" selected>base (int8)</option>
-                <option value="small">small (int8)</option>
-              </select>
-            </div>
-          </div>
-          <button class="btn btn-secondary btn-xs pc-only" id="btn-pc-neural-analyze" type="button">Phân tích Nhịp Neural PC (ONNX)</button>
+          <span class="dz-meta" id="ds-status">Chưa nhập mã khóa</span>
+          <button class="btn btn-secondary btn-xs pc-only" id="btn-pc-neural-analyze" type="button">Quét nhịp thông minh trên máy</button>
 
           <div class="vault-head" style="margin-top:6px;">
-            <label class="toggle-line" for="dual-ai-enabled"><input type="checkbox" id="dual-ai-enabled" /><span>Gemini Beat</span></label>
-            <span class="dz-meta" id="dual-ai-status">Offline Grid</span>
+            <label class="toggle-line" for="dual-ai-enabled"><input type="checkbox" id="dual-ai-enabled" /><span>Tự nghe nhạc viết chữ nâng cao</span></label>
+            <span class="dz-meta" id="dual-ai-status">Mặc định</span>
           </div>
           <div class="toolbar-inline">
-            <input type="password" id="dual-ai-key" class="input-select" placeholder="Gemini API Key" autocomplete="off" style="flex:1" />
-            <button class="btn btn-ghost btn-xs" id="btn-dual-ai-scan" type="button">Quét AI</button>
+            <input type="password" id="dual-ai-key" class="input-select" placeholder="Mã khóa mở rộng" autocomplete="off" style="flex:1" />
+            <button class="btn btn-ghost btn-xs" id="btn-dual-ai-scan" type="button">Quét bằng AI</button>
           </div>
-          <div class="log-box" id="log-box"></div>
         </div>
-      </div>
-    </div>
-  </div>
 
-  <!-- SETTINGS & PHONE QR TUNNEL MODAL -->
-  <div class="modal-backdrop hidden" id="settings-modal">
-    <div class="modal-card">
-      <div class="modal-head">
-        <h3>Cài đặt PC &amp; Tunnel QR</h3>
-        <button class="btn btn-ghost btn-xs" id="btn-close-settings">&times; Đóng</button>
-      </div>
-      <div class="modal-body">
         <div class="setting-row pc-only">
           <div class="setting-head-row">
-            <span class="setting-title">Watch Folder (./drop_zone/)</span>
+            <span class="setting-title">Tự động theo dõi thư mục (./drop_zone/)</span>
             <input type="checkbox" id="watch-toggle" />
           </div>
+          <span class="setting-desc" id="settings-drop-path">./drop_zone/</span>
         </div>
         <div class="setting-col pc-only" id="tunnel-section">
           <div class="setting-head-row">
-            <span class="setting-title">Tunnel QR (Điện thoại)</span>
-            <button class="btn btn-secondary btn-xs" id="btn-tunnel-toggle" type="button">Bật Tunnel QR</button>
+            <span class="setting-title">Điều khiển qua QR (Điện thoại)</span>
+            <button class="btn btn-secondary btn-xs" id="btn-tunnel-toggle" type="button">Bật QR</button>
           </div>
           <div class="tunnel-pin-row">
-            <label class="toggle-line"><input type="checkbox" id="pin-enable-toggle" /><span>Khóa PIN</span></label>
+            <label class="toggle-line"><input type="checkbox" id="pin-enable-toggle" /><span>Khóa mã bảo vệ</span></label>
             <input type="text" id="pin-code-input" class="input-text" maxlength="4" placeholder="PIN" style="width:76px;text-align:center;" />
             <button class="btn btn-ghost btn-xs" id="btn-pin-save" type="button">Lưu</button>
           </div>
@@ -663,21 +604,14 @@
         </div>
         <div class="setting-row pc-only">
           <div class="setting-head-row">
-            <span class="setting-title">Desktop Shortcut</span>
-            <button class="btn btn-primary btn-xs" id="btn-create-shortcut">Tạo Shortcut</button>
+            <span class="setting-title">Lối tắt ngoài màn hình</span>
+            <button class="btn btn-primary btn-xs" id="btn-create-shortcut">Tạo lối tắt</button>
           </div>
         </div>
-        <div class="setting-row pc-only">
-          <span class="setting-title">Thư mục CapCut PC</span>
-          <span class="setting-desc" id="settings-capcut-path">Đang kiểm tra...</span>
-        </div>
-        <div class="setting-row pc-only">
-          <span class="setting-title">Thư mục Watch Folder</span>
-          <span class="setting-desc" id="settings-drop-path">./drop_zone/</span>
-        </div>
         <div class="setting-row">
-          <span class="setting-title">Phiên &amp; Giới hạn tải lên</span>
+          <span class="setting-title">Trạng thái &amp; Nhật ký</span>
           <span class="setting-desc" id="settings-session-info">Phiên: --</span>
+          <div class="log-box" id="log-box"></div>
         </div>
       </div>
     </div>
