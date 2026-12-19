@@ -86,6 +86,22 @@
   };
 
   const $ = (id) => document.getElementById(id);
+  const setText = (id, text) => {
+    const el = $(id);
+    if (el) el.textContent = text;
+  };
+  const getVal = (id, fallback = "") => {
+    const el = $(id);
+    return el && "value" in el ? el.value : fallback;
+  };
+  const getChecked = (id, fallback = false) => {
+    const el = $(id);
+    return el && "checked" in el ? Boolean(el.checked) : fallback;
+  };
+  const getNum = (id, fallback = 0) => {
+    const n = Number(getVal(id, String(fallback)));
+    return Number.isFinite(n) ? n : fallback;
+  };
 
   function showToast(msg, isError = false) {
     const box = $("toast-container");
@@ -221,11 +237,8 @@
       setIfOpt("dual-transition-style", s.dualTransitionStyle);
       setIfOpt("dual-p1-motion", s.dualPhoto1Motion);
       setIfOpt("dual-music-mode", s.dualMusicStartMode);
-      if (["0.5x", "1x", "2x"].includes(s.dualBeatDensity)) {
+      if (s.dualBeatDensity && ["0.5x", "1x", "2x"].includes(s.dualBeatDensity)) {
         appState.dualBeatDensity = s.dualBeatDensity;
-        document.querySelectorAll("#dual-density-group button[data-density]").forEach((b) => {
-          b.classList.toggle("active", b.dataset.density === appState.dualBeatDensity);
-        });
       }
       const isLegacyPreV3 = typeof s.dualVignetteEnabled !== "boolean";
       const isLegacyPreV4 = typeof s.dualPhoto1Motion !== "string";
@@ -816,67 +829,11 @@
 
   function formatDualBeatSummary() {
     const nKick = appState.dualKickTimes.length;
-    return `${nKick} nhịp Kick thật · ${appState.dualBpm} BPM · Drop: ${appState.dualDropTime.toFixed(1)}s`;
+    return `${nKick} nhịp trống · Cao trào ${appState.dualDropTime.toFixed(1)}s`;
   }
 
   function drawDualKeyframeTimeline() {
-    const canvas = $("dual-kf-canvas");
-    if (!canvas) return;
-    const ctx = canvas.getContext("2d");
-    if (!ctx) return;
-    const w = canvas.width;
-    const h = canvas.height;
-    const dur = Math.max(1.0, appState.dualDurationSec);
-    const dropX = Math.max(0, Math.min(w, (appState.dualDropTime / dur) * w));
-
-    ctx.clearRect(0, 0, w, h);
-    ctx.fillStyle = "#0a0c10";
-    ctx.fillRect(0, 0, w, h);
-    ctx.fillStyle = "rgba(0, 229, 160, 0.08)";
-    ctx.fillRect(0, 0, dropX, h);
-    ctx.fillStyle = "rgba(255, 59, 92, 0.08)";
-    ctx.fillRect(dropX, 0, w - dropX, h);
-
-    if (appState.musicAudioBuffer) {
-      const ch = appState.musicAudioBuffer.getChannelData(0);
-      const sr = appState.musicAudioBuffer.sampleRate;
-      const winStart = appState.dualMusicStartOffset;
-      const bars = 88;
-      const barW = w / bars;
-      ctx.fillStyle = "rgba(148, 163, 184, 0.34)";
-      for (let i = 0; i < bars; i++) {
-        const t = winStart + ((i + 0.5) / bars) * dur;
-        const wt = t % Math.max(0.1, appState.musicAudioBuffer.duration);
-        const s0 = Math.max(0, Math.floor((wt - 0.04) * sr));
-        const s1 = Math.min(ch.length, Math.ceil((wt + 0.04) * sr));
-        let pk = 0;
-        const st = Math.max(1, Math.floor((s1 - s0) / 16));
-        for (let s = s0; s < s1; s += st) {
-          const a = Math.abs(ch[s]);
-          if (a > pk) pk = a;
-        }
-        const bh = Math.max(3, Math.min(h - 14, pk * (h - 12)));
-        ctx.fillRect(i * barW + 1, (h - bh) / 2, Math.max(1.5, barW - 2), bh);
-      }
-    }
-
-    for (const t of appState.dualKickTimes) {
-      if (t <= 0.01 || Math.abs(t - appState.dualDropTime) < 0.03) continue;
-      const x = (t / dur) * w;
-      ctx.fillStyle = t < appState.dualDropTime ? "#00e5a0" : "#38bdf8";
-      ctx.fillRect(x - 1, 6, 2, h - 12);
-      ctx.beginPath();
-      ctx.arc(x, 8, 3, 0, Math.PI * 2);
-      ctx.fill();
-    }
-    ctx.fillStyle = "#ff9f43";
-    ctx.fillRect(dropX - 1.5, 0, 3, h);
-    ctx.font = "bold 9px sans-serif";
-    ctx.fillText("DROP", Math.min(w - 30, dropX + 4), 11);
-
-    const px = Math.max(0, Math.min(w - 1.5, (appState.dualCurrentTimeSec / dur) * w));
-    ctx.fillStyle = "#ffffff";
-    ctx.fillRect(px, 0, 1.5, h);
+    // Timeline is rendered by pcRenderEditorAll() in Sprint 5 standalone mode
   }
 
   function applyDualWindowFromOffset(offsetSec, preferredGlobalDrop) {
@@ -884,11 +841,12 @@
     const analysis = appState.dualFullAnalysis;
     const dropSlider = $("dual-drop-time");
     const startSlider = $("dual-music-start");
+    const maxDrop = dropSlider ? Number(dropSlider.max || 30) : Math.max(1, appState.dualDurationSec - 0.5);
     const dur = appState.dualDurationSec;
 
     if (!hw || !analysis) {
       appState.dualMusicStartOffset = 0;
-      appState.dualDropTime = Math.min(Number(dropSlider.max), Number((dur * 0.42).toFixed(1)));
+      appState.dualDropTime = Math.min(maxDrop, Number((dur * 0.42).toFixed(1)));
       const pickFn = hw?.pickMusicKeyframes || hw?.buildBpmBeatGrid;
       if (pickFn) {
         const g = pickFn([], appState.dualDropTime, dur, undefined, 0.02, 0, appState.dualBeatDensity);
@@ -903,14 +861,14 @@
         appState.dualPhoto2BeatTimes = [];
         appState.dualKickTimes = [];
       }
-      startSlider.value = "0";
-      $("dual-music-start-val").textContent = "0:00.0";
-      dropSlider.value = appState.dualDropTime.toFixed(1);
-      $("dual-drop-val").textContent = `${appState.dualDropTime.toFixed(1)}s`;
-      $("dual-smart-summary").textContent = "Chưa nạp nhạc · Tự tìm đoạn build-up & Drop";
-      $("btn-dual-next-drop").classList.add("hidden");
-      $("dual-beat-info").textContent = formatDualBeatSummary();
-      drawDualKeyframeTimeline();
+      if (startSlider) startSlider.value = "0";
+      setText("dual-music-start-val", "0:00.0");
+      if (dropSlider) dropSlider.value = appState.dualDropTime.toFixed(1);
+      setText("dual-drop-val", `${appState.dualDropTime.toFixed(1)}s`);
+      setText("dual-climax-badge", `Cao trào ${appState.dualDropTime.toFixed(1)}s`);
+      $("btn-dual-next-drop")?.classList.add("hidden");
+      setText("dual-beat-info", formatDualBeatSummary());
+      pcSyncUserTemplatesAndGallery();
       renderDualPreviewFrame(appState.dualCurrentTimeSec);
       return;
     }
@@ -928,25 +886,27 @@
     appState.dualPhoto2BeatTimes = sliced.photo2BeatTimes || [];
     appState.dualKickTimes = sliced.kickTimes || [];
     appState.dualBeatTimes = sliced.beatTimes;
-    appState.dualDropTime = Math.min(Number(dropSlider.max), Math.max(0.5, sliced.dropTime));
+    appState.dualDropTime = Math.min(maxDrop, Math.max(0.5, sliced.dropTime));
 
-    startSlider.value = appState.dualMusicStartOffset.toFixed(1);
-    $("dual-music-start-val").textContent = hw.formatMinSec(appState.dualMusicStartOffset);
-    dropSlider.value = appState.dualDropTime.toFixed(1);
-    $("dual-drop-val").textContent = `${appState.dualDropTime.toFixed(1)}s`;
+    if (startSlider) startSlider.value = appState.dualMusicStartOffset.toFixed(1);
+    setText("dual-music-start-val", hw.formatMinSec(appState.dualMusicStartOffset));
+    if (dropSlider) dropSlider.value = appState.dualDropTime.toFixed(1);
+    setText("dual-drop-val", `${appState.dualDropTime.toFixed(1)}s`);
+    setText("dual-climax-badge", `Cao trào ${appState.dualDropTime.toFixed(1)}s`);
 
     const cands = analysis.dropCandidates;
     const nextBtn = $("btn-dual-next-drop");
-    if (cands.length >= 2) {
-      nextBtn.classList.remove("hidden");
-      nextBtn.textContent = `Đổi khúc Drop (${appState.dualActiveCandIdx + 1}/${cands.length})`;
-    } else {
-      nextBtn.classList.add("hidden");
+    if (nextBtn) {
+      if (cands.length >= 2) {
+        nextBtn.classList.remove("hidden");
+        nextBtn.textContent = `Đổi cao trào (${appState.dualActiveCandIdx + 1}/${cands.length})`;
+      } else {
+        nextBtn.classList.add("hidden");
+      }
     }
 
-    $("dual-smart-summary").textContent = `Bắt đầu ${hw.formatMinSec(appState.dualMusicStartOffset)} → Drop tại ${appState.dualDropTime.toFixed(1)}s`;
-    $("dual-beat-info").textContent = formatDualBeatSummary();
-    drawDualKeyframeTimeline();
+    setText("dual-beat-info", formatDualBeatSummary());
+    pcSyncUserTemplatesAndGallery();
     renderDualPreviewFrame(appState.dualCurrentTimeSec);
   }
 
@@ -1080,13 +1040,8 @@
   }
 
   function syncPcVibeTilesUI(activeVibeId, autoSuggestedId) {
-    document.querySelectorAll("#vibe-grid button[data-vibe]").forEach((btn) => {
-      const vid = btn.dataset.vibe || "";
-      btn.classList.toggle("active", vid === activeVibeId);
-      if (autoSuggestedId !== undefined) {
-        btn.classList.toggle("is-auto", Boolean(autoSuggestedId && vid === autoSuggestedId));
-      }
-    });
+    void activeVibeId;
+    void autoSuggestedId;
   }
 
   function buildPcFallbackTelemetry() {
@@ -1108,16 +1063,7 @@
 
   function applyPcRecipeToControls(recipe, telemetryText, autoSuggestedId) {
     appState.dualRecipe = recipe;
-    const card = $("auto-director-card");
-    if (card) card.setAttribute("data-archetype", recipe.archetypeId);
-    if ($("auto-director-text")) {
-      $("auto-director-text").textContent = recipe.label;
-    }
-    if ($("auto-director-source")) {
-      $("auto-director-source").textContent =
-        recipe.source === "qwen" || recipe.source === "deepseek" ? "Qwen AI Director" : telemetryText || "Offline";
-    }
-    syncPcVibeTilesUI(recipe.archetypeId, autoSuggestedId);
+    setText("template-match-summary", recipe.label);
     const trSel = $("dual-transition-style");
     if (trSel && Array.from(trSel.options).some((o) => o.value === recipe.transitionStyle)) {
       trSel.value = recipe.transitionStyle;
@@ -1128,6 +1074,8 @@
     }
     if ($("dual-vignette")) $("dual-vignette").checked = Boolean(recipe.overlays?.vignette ?? true);
     if ($("dual-p2-clean")) $("dual-p2-clean").checked = recipe.photo2Filter === "original";
+    void telemetryText;
+    void autoSuggestedId;
   }
 
   function runPcAutoDirector() {
@@ -1670,8 +1618,10 @@
     const input = $(inputId);
     zone.addEventListener("click", () => input.click());
     input.addEventListener("change", () => {
-      if (input.files && input.files[0]) {
-        uploadFile(input.files[0], kind).catch((e) => showToast(e.message, true));
+      const f = input.files && input.files[0];
+      input.value = "";
+      if (f) {
+        uploadFile(f, kind).catch((e) => showToast(e.message, true));
       }
     });
     zone.addEventListener("dragover", (e) => {
@@ -1697,9 +1647,9 @@
       $("empty-stage").classList.toggle("hidden", Boolean(appState.videoUrl));
       $("empty-stage-text").textContent = "Chọn Video Game rồi bấm \"Xử lý Video\" để cắt sạch banner 1.0x";
     } else {
-      const hasAny = Boolean(appState.topBitmap || appState.bottomBitmap);
-      $("empty-stage").classList.toggle("hidden", hasAny);
-      $("empty-stage-text").textContent = "Chọn 2 Ảnh để ghép nối tiếp 9:16 Theo Nhịp 60fps";
+      const hasAny = Boolean(appState.topBitmap || appState.bottomBitmap || appState.extraBitmaps.length > 0);
+      $("empty-stage")?.classList.toggle("hidden", hasAny);
+      setText("empty-stage-text", "Chọn nhạc và 1–5 ảnh bên trái để xem trước mẫu tự sinh");
     }
   }
 
@@ -1790,9 +1740,9 @@
       showToast("Chưa có video Preview MP4 để lưu!", true);
       return;
     }
-    const baseName = appState.activeMode === "dual"
-      ? "BeatCut_2AnhTheoNhip"
-      : ($("project-name").value || "BeatCut_Highlight").replace(/[^\w\-]+/g, "_");
+    const baseName = appState.activeMode === "dual" || appState.activeMode === "editor"
+      ? "BeatCut_Studio"
+      : "BeatCut_Highlight";
     const cleanName = `${baseName}.mp4`;
     const isMobile = /Android|iPhone|iPad|iPod/i.test(navigator.userAgent);
 
@@ -1843,7 +1793,7 @@
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           keep_segments: keepList,
-          project_name: $("project-name").value || "BeatCut_AnNgay",
+          project_name: "BeatCut_AnNgay",
           game_volume: Number($("vol-game").value) / 100,
           music_volume: Number($("vol-music").value) / 100,
           aspect_mode: $("aspect-mode").value || "original",
@@ -1876,7 +1826,7 @@
         body: JSON.stringify({
           video_id: appState.videoId,
           audio_id: appState.audioId,
-          project_name: $("project-name").value || "BeatCut_AnNgay",
+          project_name: "BeatCut_AnNgay",
           game_volume: Number($("vol-game").value) / 100,
           music_volume: Number($("vol-music").value) / 100,
           aspect_mode: $("aspect-mode").value || "original",
@@ -2158,115 +2108,6 @@
   }
 }
 
-  async function exportDualToCapCutDraft() {
-    const effTopFile = appState.topFile || appState.bottomFile;
-    const effBotFile = appState.bottomFile || appState.topFile;
-    if (!effTopFile || !effBotFile) {
-      showToast("Hãy chọn ít nhất 1 ảnh trước khi xuất sang CapCut PC!", true);
-      return;
-    }
-    const btn = $("btn-dual-export-capcut");
-    const origText = btn ? btn.textContent : "Xuất sang CapCut PC";
-    if (btn) {
-      btn.disabled = true;
-      btn.textContent = "Đang bơm nháp CapCut PC...";
-    }
-    const diagEl = $("dual-export-diag");
-    if (diagEl) {
-      diagEl.classList.remove("hidden", "error");
-      diagEl.textContent = "Đang đóng gói keyframe Cubic Out & Cap UTF-16 cho CapCut PC...";
-    }
-    try {
-      const fd = new FormData();
-      fd.append("mode", "dual");
-      fd.append("top_image", effTopFile);
-      fd.append("bottom_image", effBotFile);
-      if (appState.audioId) {
-        fd.append("audio_id", appState.audioId);
-      } else if (appState.musicRawBuffer) {
-        fd.append(
-          "audio_file",
-          new File([appState.musicRawBuffer.slice(0)], appState.musicFilename || "music.mp3", {
-            type: appState.musicMimeType || "audio/mpeg",
-          })
-        );
-      }
-      fd.append("music_start_offset", String(Number(appState.dualMusicStartOffset || 0)));
-      fd.append("clip_duration", String(Number(appState.dualDurationSec || 20)));
-      fd.append("drop_time", String(Number(appState.dualDropTime || 6)));
-      fd.append("kick_times_json", JSON.stringify(appState.dualKickTimes || []));
-      if (appState.dualRecipe) {
-        fd.append("recipe_json", JSON.stringify(appState.dualRecipe));
-      }
-      if (appState.dualCaptions.length > 0 && getPcFxToggles().caption) {
-        fd.append("captions_json", JSON.stringify(appState.dualCaptions));
-      }
-      const rootOverride = ($("pc-capcut-root")?.value || "").trim();
-      if (rootOverride) fd.append("capcut_root", rootOverride);
-
-      const resp = await fetch("/api/export-capcut-draft", {
-        method: "POST",
-        headers: { "X-Session-ID": appState.sessionId },
-        body: fd,
-      });
-      const res = await resp.json().catch(() => ({}));
-      if (!resp.ok) {
-        throw new Error(res.detail || `Lỗi bơm CapCut PC HTTP ${resp.status}`);
-      }
-      const st = res.stats || {};
-      const msg = `CapCut PC "${res.draft_name}" · ${st.keyframe_count || 0} KF · ${st.overlay_count || 0} Overlay/FX · ${st.caption_count || 0} Cap`;
-      if (diagEl) diagEl.textContent = msg;
-      showToast(`Đã bơm nháp CapCut PC: "${res.draft_name}"`);
-      if (res.warning) {
-        showToast(res.warning, true);
-      }
-    } catch (err) {
-      const m = err?.message || String(err);
-      if (diagEl) {
-        diagEl.textContent = `Lỗi xuất CapCut PC: ${m}`;
-        diagEl.classList.add("error");
-      }
-      showToast(m, true);
-    } finally {
-      if (btn) {
-        btn.disabled = false;
-        btn.textContent = origText;
-      }
-    }
-  }
-
-  async function exportCapCut() {
-    if (!appState.timeline || !appState.timeline.segments.length) {
-      showToast("Chưa quét cắt banner để xuất sang CapCut PC!", true);
-      return;
-    }
-    const btn = $("btn-export-capcut");
-    const origText = btn.textContent;
-    btn.disabled = true;
-    btn.textContent = "Đang xuất CapCut...";
-    $("progress-msg").textContent = "Đang sao lưu và tạo Project CapCut PC...";
-    $("progress-pct").textContent = "25%";
-    $("progress-fill").style.width = "25%";
-    try {
-      const res = await apiJson("/api/export/capcut", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ project_name: $("project-name").value || "BeatCut_AnNgay" }),
-      });
-      $("progress-msg").textContent = `Đã xuất Project CapCut: "${res.draft_name}"`;
-      $("progress-pct").textContent = "100%";
-      $("progress-fill").style.width = "100%";
-      showToast(`Đã xuất Project CapCut PC: "${res.draft_name}"`);
-    } catch (err) {
-      const msg = `Lỗi xuất CapCut PC: ${err.message}`;
-      $("progress-msg").textContent = msg;
-      showToast(msg, true);
-    } finally {
-      btn.disabled = false;
-      btn.textContent = origText;
-    }
-  }
-
   function renderTunnelUI(data) {
     if (!data) return;
     $("btn-tunnel-toggle").textContent = data.running ? "Tắt Tunnel QR" : "Bật Tunnel QR";
@@ -2547,7 +2388,7 @@
       });
     });
 
-    // Tab 2 Photo & Dual controls
+    // Tab 2 Photo & Dual controls (100% state-backed, zero orphaned DOM reads)
     const handlePhotoPicked = async (slot, file) => {
       try {
         const rawBuf = await file.arrayBuffer();
@@ -2558,7 +2399,7 @@
           if (appState.topBitmap) appState.topBitmap.close();
           appState.topBitmap = bmp;
           appState.topFile = memFile;
-          appState.topTransform = { panX: 0, panY: 0, zoom: Number($("dual-top-zoom").value) / 100 };
+          appState.topTransform = { panX: 0, panY: 0, zoom: appState.topTransform?.zoom || 1.0 };
           appState.splitGpu?.setTopImage(bmp, bmp.width, bmp.height);
           if (!appState.bottomBitmap) {
             appState.splitGpu?.setBottomImage(bmp, bmp.width, bmp.height);
@@ -2570,14 +2411,14 @@
             t1.src = thumbUrl;
             t1.classList.remove("hidden");
           }
-          $("photo-top-dropzone").classList.add("loaded");
-          $("photo-top-label").textContent = file.name;
-          $("photo-top-meta").textContent = `${bmp.width}x${bmp.height}`;
+          $("photo-top-dropzone")?.classList.add("loaded");
+          setText("photo-top-label", file.name);
+          setText("photo-top-meta", `${bmp.width}×${bmp.height}`);
         } else {
           if (appState.bottomBitmap) appState.bottomBitmap.close();
           appState.bottomBitmap = bmp;
           appState.bottomFile = memFile;
-          appState.bottomTransform = { panX: 0, panY: 0, zoom: Number($("dual-bottom-zoom").value) / 100 };
+          appState.bottomTransform = { panX: 0, panY: 0, zoom: appState.bottomTransform?.zoom || 1.0 };
           appState.splitGpu?.setBottomImage(bmp, bmp.width, bmp.height);
           if (!appState.topBitmap) {
             appState.splitGpu?.setTopImage(bmp, bmp.width, bmp.height);
@@ -2589,45 +2430,75 @@
             t2.src = thumbUrl;
             t2.classList.remove("hidden");
           }
-          $("photo-bottom-dropzone").classList.add("loaded");
-          $("photo-bottom-label").textContent = file.name;
-          $("photo-bottom-meta").textContent = `${bmp.width}x${bmp.height}`;
+          $("photo-bottom-dropzone")?.classList.add("loaded");
+          setText("photo-bottom-label", file.name);
+          setText("photo-bottom-meta", `${bmp.width}×${bmp.height}`);
         }
         updateEmptyStageHint();
+        pcSyncUserTemplatesAndGallery();
         focusDualPhoto(slot === "top" ? 1 : 2);
-        if (appState.musicAudioBuffer && appState.dualFullAnalysis) runPcAutoDirector();
       } catch (err) {
-        showToast(`Lỗi đọc Ảnh ${slot === "top" ? "1" : "2"}: ${err.message}`, true);
+        showToast(`Lỗi đọc Ảnh ${slot === "top" ? "1" : "2"}: ${err?.message || err}`, true);
       }
     };
 
-    if ($("photo-extra-dropzone")) {
-      $("photo-extra-dropzone").addEventListener("click", () => $("photo-extra-input").click());
-      $("photo-extra-input").addEventListener("change", async () => {
+    const extraZone = $("photo-extra-dropzone");
+    const extraInp = $("photo-extra-input");
+    if (extraZone && extraInp) {
+      extraZone.addEventListener("click", () => extraInp.click());
+      extraInp.addEventListener("change", async () => {
+        const chosen = Array.from(extraInp.files || []).slice(0, 3);
+        extraInp.value = "";
+        if (chosen.length === 0) return;
         appState.extraBitmaps.forEach((b) => b.close());
         appState.extraBitmaps = [];
-        const files = Array.from($("photo-extra-input").files || []).slice(0, 3);
-        for (let i = 0; i < files.length; i++) {
+        let firstThumb = "";
+        for (let i = 0; i < chosen.length; i++) {
           try {
-            const bmp = await createImageBitmap(files[i]);
+            const raw = await chosen[i].arrayBuffer();
+            const mem = new File([raw], chosen[i].name, { type: chosen[i].type || "image/png" });
+            const bmp = await createImageBitmap(mem);
             appState.extraBitmaps.push(bmp);
             appState.splitGpu?.setPhotoImage?.(2 + i, bmp, bmp.width, bmp.height);
+            if (!firstThumb) firstThumb = URL.createObjectURL(mem);
           } catch (_) {}
         }
-        $("photo-extra-meta").textContent = appState.extraBitmaps.length
-          ? `Đã nạp ${appState.extraBitmaps.length}/3 ảnh phụ`
-          : "Chưa có ảnh phụ (0/3)";
+        const tEx = $("thumb-photo-extra");
+        if (tEx) {
+          if (tEx.dataset.blobUrl) URL.revokeObjectURL(tEx.dataset.blobUrl);
+          if (firstThumb) {
+            tEx.dataset.blobUrl = firstThumb;
+            tEx.src = firstThumb;
+            tEx.classList.remove("hidden");
+          } else {
+            tEx.classList.add("hidden");
+          }
+        }
+        extraZone.classList.toggle("loaded", appState.extraBitmaps.length > 0);
+        setText(
+          "photo-extra-meta",
+          appState.extraBitmaps.length ? `Đã nạp ${appState.extraBitmaps.length}/3 ảnh` : "0/3 phụ"
+        );
         $("btn-photo-extra-clear")?.classList.toggle("hidden", appState.extraBitmaps.length === 0);
-        if (appState.musicAudioBuffer && appState.dualFullAnalysis) runPcAutoDirector();
+        updateEmptyStageHint();
+        pcSyncUserTemplatesAndGallery();
         renderDualPreviewFrame();
       });
       $("btn-photo-extra-clear")?.addEventListener("click", () => {
         appState.extraBitmaps.forEach((b) => b.close());
         appState.extraBitmaps = [];
-        $("photo-extra-input").value = "";
-        $("photo-extra-meta").textContent = "Chưa có ảnh phụ (0/3)";
+        extraInp.value = "";
+        const tEx = $("thumb-photo-extra");
+        if (tEx) {
+          if (tEx.dataset.blobUrl) URL.revokeObjectURL(tEx.dataset.blobUrl);
+          tEx.src = "";
+          tEx.classList.add("hidden");
+        }
+        extraZone.classList.remove("loaded");
+        setText("photo-extra-meta", "0/3 phụ");
         $("btn-photo-extra-clear")?.classList.add("hidden");
-        if (appState.musicAudioBuffer && appState.dualFullAnalysis) runPcAutoDirector();
+        updateEmptyStageHint();
+        pcSyncUserTemplatesAndGallery();
         renderDualPreviewFrame();
       });
     }
@@ -2723,7 +2594,7 @@
         return;
       }
       const cfg = getDsUiCfg();
-      $("auto-director-source").textContent = `Đang hỏi ${cfg.model}...`;
+      setText("ds-status", `Đang hỏi ${cfg.model}...`);
       const imgUrls =
         cfg.enableVision && hw?.compressImagesForVision
           ? hw.compressImagesForVision([appState.topBitmap, appState.bottomBitmap], 512, 0.72)
@@ -2732,11 +2603,11 @@
         cfg,
         telemetry: appState.dualTelemetry,
         photoCount: Math.max(1, getPcPhotoCount() || 2),
-        lyrics: $("caption-input")?.value || "",
+        lyrics: getVal("caption-input", ""),
         imageDataUrls: imgUrls,
         offlineRecipe: appState.dualRecipe,
         clipDur: appState.dualDurationSec,
-        caseMode: $("caption-case")?.value || "upper_no_accent",
+        caseMode: getVal("caption-case", "upper_no_accent"),
       });
       applyPcRecipeToControls(res.recipe, hw.describeTelemetry(appState.dualTelemetry));
       if (res.captions?.length) {
@@ -2745,11 +2616,13 @@
         renderPcCaptionList();
       }
       if (res.error) {
-        $("auto-director-source").textContent = `Offline fallback (${res.error})`;
-        showToast(`AI fallback Offline: ${res.error}`, true);
+        setText("ds-status", `Dùng mặc định (${res.error})`);
+        showToast(`AI fallback: ${res.error}`, true);
       } else {
-        showToast(`${cfg.model}${res.visionUsed ? " · Vision" : ""} đã chọn Vibe: ${res.recipe.label}`);
+        setText("ds-status", `Đã chọn mẫu: ${res.recipe.label}`);
+        showToast(`${cfg.model}${res.visionUsed ? " · Vision" : ""} đã chọn mẫu: ${res.recipe.label}`);
       }
+      pcSyncUserTemplatesAndGallery();
       renderDualPreviewFrame();
     });
 
@@ -2768,9 +2641,9 @@
           body: JSON.stringify({
             audio_id: appState.audioId,
             clip_duration_sec: appState.dualDurationSec || 20.0,
-            beat_model: $("pc-beat-model")?.value || "small0",
+            beat_model: "small0",
             enable_lyrics: false,
-            whisper_model: $("pc-whisper-model")?.value || "base",
+            whisper_model: "base",
           }),
         });
         const localKicks = (res.kickTimes || [])
@@ -2780,11 +2653,9 @@
         if (typeof res.musicStartOffset === "number") appState.dualMusicStartOffset = res.musicStartOffset;
         if (typeof res.dropTime === "number") appState.dualDropTime = res.dropTime;
         if (localKicks.length > 0) appState.dualKickTimes = localKicks;
-        if ($("dual-smart-summary") && window.BeatCutDualHW?.formatMinSec) {
-          $("dual-smart-summary").textContent = `Neural ${appState.dualBpm.toFixed(0)} BPM · Drop ${appState.dualDropTime.toFixed(1)}s`;
-        }
-        $("dual-beat-info").textContent = formatDualBeatSummary();
-        drawDualKeyframeTimeline();
+        setText("dual-climax-badge", `Cao trào ${appState.dualDropTime.toFixed(1)}s`);
+        setText("dual-beat-info", formatDualBeatSummary());
+        pcSyncUserTemplatesAndGallery();
         renderDualPreviewFrame();
         const st = res.stageStats || {};
         const maxPeakMb = Math.round(Math.max(st.drums?.peak_rss_mb || 0, st.beats?.peak_rss_mb || 0));
@@ -2854,7 +2725,7 @@
         }
         fd.append("start_sec", String(Number(appState.dualMusicStartOffset || 0).toFixed(2)));
         fd.append("duration_sec", String(Number(appState.dualDurationSec || 20).toFixed(2)));
-        fd.append("model_size", $("pc-whisper-model")?.value || "base");
+        fd.append("model_size", "base");
         const resp = await fetch("/api/lyrics/whisper", {
           method: "POST",
           headers: { "X-Session-ID": appState.sessionId },
@@ -2906,39 +2777,27 @@
       }
     });
 
-    $("photo-top-dropzone").addEventListener("click", () => $("photo-top-input").click());
-    $("photo-top-input").addEventListener("change", () => {
-      const f = $("photo-top-input").files?.[0];
+    $("photo-top-dropzone")?.addEventListener("click", () => $("photo-top-input")?.click());
+    $("photo-top-input")?.addEventListener("change", () => {
+      const inp = $("photo-top-input");
+      const f = inp?.files?.[0];
+      if (inp) inp.value = "";
       if (f) void handlePhotoPicked("top", f);
     });
-    $("photo-bottom-dropzone").addEventListener("click", () => $("photo-bottom-input").click());
-    $("photo-bottom-input").addEventListener("change", () => {
-      const f = $("photo-bottom-input").files?.[0];
+    $("photo-bottom-dropzone")?.addEventListener("click", () => $("photo-bottom-input")?.click());
+    $("photo-bottom-input")?.addEventListener("change", () => {
+      const inp = $("photo-bottom-input");
+      const f = inp?.files?.[0];
+      if (inp) inp.value = "";
       if (f) void handlePhotoPicked("bottom", f);
     });
-    $("dual-audio-dropzone").addEventListener("click", () => $("audio-input").click());
+    $("dual-audio-dropzone")?.addEventListener("click", () => $("audio-input")?.click());
 
-    $("dual-top-zoom").addEventListener("input", () => {
-      const v = Number($("dual-top-zoom").value);
-      $("dual-top-zoom-val").textContent = `${v}%`;
-      appState.topTransform.zoom = v / 100;
-      renderDualPreviewFrame();
-    });
-    $("dual-bottom-zoom").addEventListener("input", () => {
-      const v = Number($("dual-bottom-zoom").value);
-      $("dual-bottom-zoom-val").textContent = `${v}%`;
-      appState.bottomTransform.zoom = v / 100;
-      renderDualPreviewFrame();
-    });
     $("btn-focus-photo-1")?.addEventListener("click", () => focusDualPhoto(1));
     $("btn-focus-photo-2")?.addEventListener("click", () => focusDualPhoto(2));
-    $("btn-dual-reset-xform").addEventListener("click", () => {
+    $("btn-dual-reset-xform")?.addEventListener("click", () => {
       appState.topTransform = { panX: 0, panY: 0, zoom: 1.0 };
       appState.bottomTransform = { panX: 0, panY: 0, zoom: 1.0 };
-      $("dual-top-zoom").value = "100";
-      $("dual-top-zoom-val").textContent = "100%";
-      $("dual-bottom-zoom").value = "100";
-      $("dual-bottom-zoom-val").textContent = "100%";
       renderDualPreviewFrame();
     });
 
@@ -3071,30 +2930,7 @@
         void runAiMusicDirectorScan(false);
       });
     }
-    if ($("dual-kf-canvas")) {
-      $("dual-kf-canvas").addEventListener("click", (e) => {
-        stopDualPreview();
-        const rect = $("dual-kf-canvas").getBoundingClientRect();
-        const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
-        const clickT = Number((ratio * appState.dualDurationSec).toFixed(2));
-        appState.dualCurrentTimeSec = clickT;
-        if (clickT >= 0.14 && clickT <= appState.dualDurationSec - 0.14 && Math.abs(clickT - appState.dualDropTime) > 0.14) {
-          const hit = appState.dualKickTimes.findIndex((t) => Math.abs(t - clickT) <= 0.14);
-          if (hit >= 0) {
-            const removed = appState.dualKickTimes[hit];
-            appState.dualKickTimes = appState.dualKickTimes.filter((_, idx) => idx !== hit);
-            showToast(`Đã xóa nhịp Kick tại ${removed.toFixed(2)}s`);
-          } else {
-            appState.dualKickTimes = [...appState.dualKickTimes, clickT].sort((a, b) => a - b);
-            showToast(`Đã thêm nhịp Kick tại ${clickT.toFixed(2)}s`);
-          }
-          $("dual-beat-info").textContent = formatDualBeatSummary();
-        }
-        drawDualKeyframeTimeline();
-        renderDualPreviewFrame(clickT);
-      });
-    }
-    $("dual-export-engine").addEventListener("change", savePcSettings);
+    $("dual-export-engine")?.addEventListener("change", savePcSettings);
     $("dual-music-mode").addEventListener("change", () => {
       stopDualPreview();
       savePcSettings();
@@ -3146,12 +2982,10 @@
         appState.dualPhoto1KeyTimes = g.photo1KeyTimes;
         appState.dualPhoto2BeatTimes = g.photo2BeatTimes;
         appState.dualBeatTimes = g.beatTimes;
-        if (appState.dualFullAnalysis) {
-          $("dual-smart-summary").textContent = `Bắt đầu ${hw.formatMinSec(appState.dualMusicStartOffset)} → Drop tại ${appState.dualDropTime.toFixed(1)}s`;
-        }
-        $("dual-beat-info").textContent = formatDualBeatSummary();
+        setText("dual-climax-badge", `Cao trào ${appState.dualDropTime.toFixed(1)}s`);
+        setText("dual-beat-info", formatDualBeatSummary());
+        pcSyncUserTemplatesAndGallery();
       }
-      drawDualKeyframeTimeline();
       renderDualPreviewFrame(appState.dualDropTime);
     });
     $("dual-vol-music").addEventListener("input", () => {

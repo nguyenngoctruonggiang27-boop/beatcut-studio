@@ -468,27 +468,39 @@ function syncPhotosToLegacyAndGpu(): void {
   // Update visual strip tiles
   const t1 = document.getElementById("thumb-photo-1") as HTMLImageElement | null;
   const t2 = document.getElementById("thumb-photo-2") as HTMLImageElement | null;
+  const tEx = document.getElementById("thumb-photo-extra") as HTMLImageElement | null;
   const p0 = state.photos[0];
   const p1 = state.photos[1];
+  const pEx = state.photos.slice(2).find((x): x is PhotoSlotData => x !== null) ?? null;
   if (t1) {
     t1.src = p0?.thumbUrl || "";
     t1.classList.toggle("hidden", !p0);
   }
-  $("photo-top-dropzone").classList.toggle("loaded", Boolean(p0));
-  $("photo-top-label").textContent = p0 ? p0.name : "+ Ảnh 1";
-  $("photo-top-meta").textContent = p0 ? `${p0.bitmap.width}×${p0.bitmap.height}` : "Mở đầu";
+  document.getElementById("photo-top-dropzone")?.classList.toggle("loaded", Boolean(p0));
+  const topLbl = document.getElementById("photo-top-label");
+  if (topLbl) topLbl.textContent = p0 ? p0.name : "+ Ảnh 1";
+  const topMeta = document.getElementById("photo-top-meta");
+  if (topMeta) topMeta.textContent = p0 ? `${p0.bitmap.width}×${p0.bitmap.height}` : "Mở đầu";
 
   if (t2) {
     t2.src = p1?.thumbUrl || "";
     t2.classList.toggle("hidden", !p1);
   }
-  $("photo-bottom-dropzone").classList.toggle("loaded", Boolean(p1));
-  $("photo-bottom-label").textContent = p1 ? p1.name : "+ Ảnh 2";
-  $("photo-bottom-meta").textContent = p1 ? `${p1.bitmap.width}×${p1.bitmap.height}` : "Sau cao trào";
+  document.getElementById("photo-bottom-dropzone")?.classList.toggle("loaded", Boolean(p1));
+  const botLbl = document.getElementById("photo-bottom-label");
+  if (botLbl) botLbl.textContent = p1 ? p1.name : "+ Ảnh 2";
+  const botMeta = document.getElementById("photo-bottom-meta");
+  if (botMeta) botMeta.textContent = p1 ? `${p1.bitmap.width}×${p1.bitmap.height}` : "Sau cao trào";
 
+  if (tEx) {
+    tEx.src = pEx?.thumbUrl || "";
+    tEx.classList.toggle("hidden", !pEx);
+  }
   const extraCount = state.photos.slice(2).filter(Boolean).length;
-  $("photo-extra-meta").textContent = extraCount > 0 ? `Đã chọn ${extraCount}/3 ảnh` : "0/3 phụ";
-  $("btn-photo-clear-all").classList.toggle("hidden", extraCount === 0);
+  document.getElementById("photo-extra-dropzone")?.classList.toggle("loaded", extraCount > 0);
+  const exMeta = document.getElementById("photo-extra-meta");
+  if (exMeta) exMeta.textContent = extraCount > 0 ? `Đã chọn ${extraCount}/3 ảnh` : "0/3 phụ";
+  document.getElementById("btn-photo-clear-all")?.classList.toggle("hidden", extraCount === 0);
   updateEmptyHint();
 }
 
@@ -1492,7 +1504,7 @@ async function handlePhotoUpload(slotIndex: number, file: File): Promise<void> {
   }
 }
 
-async function handleExtraPhotoFiles(files: FileList): Promise<void> {
+async function handleExtraPhotoFiles(files: File[] | FileList): Promise<void> {
   const chosen = Array.from(files).slice(0, 3);
   for (let i = 0; i < chosen.length; i++) {
     await handlePhotoUpload(2 + i, chosen[i]);
@@ -1727,16 +1739,20 @@ function wireEvents(): void {
     });
   });
 
-  // Audio & video upload triggers
-  $("video-dropzone").addEventListener("click", () => $("video-input").click());
-  $("video-input").addEventListener("change", (e) => {
-    const f = (e.target as HTMLInputElement).files?.[0];
+  // Audio & video upload triggers (reset input.value safely so re-selecting same file works)
+  document.getElementById("video-dropzone")?.addEventListener("click", () => document.getElementById("video-input")?.click());
+  document.getElementById("video-input")?.addEventListener("change", (e) => {
+    const inp = e.target as HTMLInputElement;
+    const f = inp.files?.[0];
+    inp.value = "";
     if (f) void handleVideoFile(f);
   });
-  $("audio-dropzone").addEventListener("click", () => $("audio-input").click());
-  $("dual-audio-dropzone").addEventListener("click", () => $("audio-input").click());
-  $("audio-input").addEventListener("change", (e) => {
-    const f = (e.target as HTMLInputElement).files?.[0];
+  document.getElementById("audio-dropzone")?.addEventListener("click", () => document.getElementById("audio-input")?.click());
+  document.getElementById("dual-audio-dropzone")?.addEventListener("click", () => document.getElementById("audio-input")?.click());
+  document.getElementById("audio-input")?.addEventListener("change", (e) => {
+    const inp = e.target as HTMLInputElement;
+    const f = inp.files?.[0];
+    inp.value = "";
     if (f) void handleAudioFile(f);
   });
 
@@ -1784,21 +1800,27 @@ function wireEvents(): void {
   $("btn-save-vault").addEventListener("click", () => void saveVaultHandler());
   $("btn-dual-save-vault").addEventListener("click", () => void saveVaultHandler());
 
-  // Photo uploads & drag reorder
-  $("photo-top-dropzone").addEventListener("click", () => $("photo-top-input").click());
-  $("photo-top-input").addEventListener("change", (e) => {
-    const f = (e.target as HTMLInputElement).files?.[0];
+  // Photo uploads & drag reorder (reset input.value safely so re-selecting same file works)
+  document.getElementById("photo-top-dropzone")?.addEventListener("click", () => document.getElementById("photo-top-input")?.click());
+  document.getElementById("photo-top-input")?.addEventListener("change", (e) => {
+    const inp = e.target as HTMLInputElement;
+    const f = inp.files?.[0];
+    inp.value = "";
     if (f) void handlePhotoUpload(0, f);
   });
-  $("photo-bottom-dropzone").addEventListener("click", () => $("photo-bottom-input").click());
-  $("photo-bottom-input").addEventListener("change", (e) => {
-    const f = (e.target as HTMLInputElement).files?.[0];
+  document.getElementById("photo-bottom-dropzone")?.addEventListener("click", () => document.getElementById("photo-bottom-input")?.click());
+  document.getElementById("photo-bottom-input")?.addEventListener("change", (e) => {
+    const inp = e.target as HTMLInputElement;
+    const f = inp.files?.[0];
+    inp.value = "";
     if (f) void handlePhotoUpload(1, f);
   });
-  $("photo-extra-dropzone").addEventListener("click", () => $("photo-extra-input").click());
-  $("photo-extra-input").addEventListener("change", (e) => {
-    const fl = (e.target as HTMLInputElement).files;
-    if (fl && fl.length > 0) void handleExtraPhotoFiles(fl);
+  document.getElementById("photo-extra-dropzone")?.addEventListener("click", () => document.getElementById("photo-extra-input")?.click());
+  document.getElementById("photo-extra-input")?.addEventListener("change", (e) => {
+    const inp = e.target as HTMLInputElement;
+    const files = inp.files ? Array.from(inp.files) : [];
+    inp.value = "";
+    if (files.length > 0) void handleExtraPhotoFiles(files);
   });
   $("btn-photo-clear-all").addEventListener("click", () => {
     for (let i = 2; i < 5; i++) {
