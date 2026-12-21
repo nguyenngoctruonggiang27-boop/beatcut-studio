@@ -224,9 +224,10 @@
           </div>
         </section>
 
-        <div class="status-line">
-          <span id="progress-msg">Sẵn sàng</span>
+        <div class="status-line" style="align-items:center;gap:8px;">
+          <span id="progress-msg" style="flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">Sẵn sàng</span>
           <span id="progress-stat">0%</span>
+          <button id="btn-cancel-hl" class="btn btn-danger btn-xs hidden" type="button">Hủy</button>
         </div>
         <button id="btn-save-album" class="btn btn-primary btn-full hidden" type="button">Tải video về máy</button>
         <div id="audio-diag" class="audio-diag hidden"></div>

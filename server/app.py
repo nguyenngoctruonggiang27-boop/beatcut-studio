@@ -11,6 +11,7 @@ import os
 import re
 import secrets
 import signal
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -51,7 +52,15 @@ from assembler.dual_photo_renderer import (
 from assembler.lut_generator import ensure_builtin_luts
 from assembler.preview_renderer import render_preview_mp4
 from assembler.styles import STYLE_PRESETS
-from bootstrap.ffmpeg_utils import ProcessRegistry, ProbeResult, find_ffmpeg, probe_media, run_ffmpeg
+from bootstrap.ffmpeg_utils import (
+    FFmpegCancelledError,
+    ProcessRegistry,
+    ProbeResult,
+    cancel_ffmpeg_job,
+    find_ffmpeg,
+    probe_media,
+    run_ffmpeg,
+)
 from bootstrap.safe_fs import PROJECT_ROOT, ensure_dir, safe_delete_temp
 from bootstrap.shortcut import create_desktop_shortcut
 from beat_engine.analyzer import analyze_beats
@@ -420,7 +429,8 @@ class SaveROIReq(BaseModel):
 
 
 class ExportPreviewReq(BaseModel):
-    resolution: str = Field(default="720p_fast", pattern="^(720p_fast|original|720p|1080p)$")
+    resolution: str = Field(default="720p_fast", pattern="^(preview_480p|preview|480p|720p_fast|original|720p|1080p)$")
+    mode: str = Field(default="hd", pattern="^(preview|hd)$")
     game_audio_offset_ms: int | None = Field(default=None, ge=-600, le=600)
     game_volume: float | None = Field(default=None, ge=0.0, le=2.0)
     music_volume: float | None = Field(default=None, ge=0.0, le=2.0)
@@ -429,6 +439,7 @@ class ExportPreviewReq(BaseModel):
     pan_x: float | None = Field(default=None, ge=-1.0, le=1.0)
     color_filter: ColorFilterId | None = None
     color_intensity: float | None = Field(default=None, ge=0.0, le=1.0)
+    custom_lut_path: str | None = None
 
 
 class UpdateSegmentsReq(BaseModel):
@@ -1475,18 +1486,12 @@ async def api_audio_auto_sync(req: AutoSyncReq, request: Request) -> dict[str, A
     return est.model_dump()
 
 
-@app.post("/api/export/preview")
-async def api_export_preview(req: ExportPreviewReq, request: Request) -> dict[str, Any]:
-    sess = _get_session(request)
-    sid = sess.session_id
-    spec = sess.timeline_spec if sid != "default" else (sess.timeline_spec or state.timeline_spec)
-    if spec is None or not spec.segments:
-        raise HTTPException(status_code=400, detail="Timeline trống, hãy phân tích và ghép nhịp trước.")
-    if sess.preview_path and Path(spec.video.path).resolve() == Path(sess.preview_path).resolve():
-        raise HTTPException(
-            status_code=400,
-            detail="Không được dùng lại Preview MP4 đã áp bộ lọc làm nguồn xuất mới.",
-        )
+HIGHLIGHT_JOBS_LOCK = threading.Lock()
+HIGHLIGHT_JOBS: dict[str, dict[str, Any]] = {}
+HIGHLIGHT_SESSION_ACTIVE_JOB: dict[str, str] = {}
+
+
+def _apply_highlight_overrides(spec: Any, req: ExportPreviewReq) -> None:
     if req.game_audio_offset_ms is not None:
         spec.game_audio_offset_ms = req.game_audio_offset_ms
     if req.game_volume is not None:
@@ -1504,22 +1509,210 @@ async def api_export_preview(req: ExportPreviewReq, request: Request) -> dict[st
     if req.color_intensity is not None:
         spec.color_intensity = req.color_intensity
 
+
+@app.post("/api/highlight/render")
+async def api_highlight_render(req: ExportPreviewReq, request: Request) -> dict[str, Any]:
+    sess = _get_session(request)
+    sid = sess.session_id
+    base_spec = sess.timeline_spec if sid != "default" else (sess.timeline_spec or state.timeline_spec)
+    if base_spec is None or not base_spec.segments:
+        raise HTTPException(status_code=400, detail="Timeline trống, hãy quét cắt cảnh trước.")
+    if sess.preview_path and Path(base_spec.video.path).resolve() == Path(sess.preview_path).resolve():
+        raise HTTPException(
+            status_code=400,
+            detail="Không được dùng lại video đã lưu làm nguồn xuất mới.",
+        )
+
+    spec = base_spec.model_copy(deep=True)
+    _apply_highlight_overrides(spec, req)
+
+    # Cancel any prior active highlight render for this session (0 zombie ffmpeg)
+    with HIGHLIGHT_JOBS_LOCK:
+        prev_job_id = HIGHLIGHT_SESSION_ACTIVE_JOB.pop(sid, None)
+        prev_job = HIGHLIGHT_JOBS.get(prev_job_id) if prev_job_id else None
+    if prev_job_id and prev_job and prev_job.get("state") in ("queued", "running"):
+        ev = prev_job.get("_cancel_event")
+        if isinstance(ev, threading.Event):
+            ev.set()
+        cancel_ffmpeg_job(prev_job_id)
+        with HIGHLIGHT_JOBS_LOCK:
+            prev_job["state"] = "cancelled"
+            prev_job["stage_text"] = "Đã hủy quá trình xử lý"
+
+    resolution = "preview_480p" if req.mode == "preview" else req.resolution
+    out_dir = sess.exports_dir if sid != "default" else EXPORTS_DIR
+    ensure_dir(out_dir)
+    prefix = "hl_preview" if req.mode == "preview" else "highlight"
+    out_name = f"{prefix}_{uuid.uuid4().hex[:8]}.mp4"
+    out_path = out_dir / out_name
+    total_sec = float(sum(s.target_duration_sec for s in spec.segments) or spec.total_duration_sec)
+    job_id = uuid.uuid4().hex[:12]
+    cancel_event = threading.Event()
+
+    job_record: dict[str, Any] = {
+        "job_id": job_id,
+        "state": "queued",
+        "percent": 0,
+        "speed": "",
+        "eta_sec": None,
+        "current_sec": 0.0,
+        "total_sec": round(total_sec, 3),
+        "stage_text": "Đang chuẩn bị video...",
+        "output_url": None,
+        "download_url": None,
+        "preview_id": None,
+        "error_message": None,
+        "error_detail": None,
+        "_cancel_event": cancel_event,
+    }
+    with HIGHLIGHT_JOBS_LOCK:
+        HIGHLIGHT_JOBS[job_id] = job_record
+        HIGHLIGHT_SESSION_ACTIVE_JOB[sid] = job_id
+
+    state.set_progress("export_preview", 0.0, "Đang chuẩn bị video...", sid=sid)
+
+    def _telemetry_update(info: dict[str, Any]) -> None:
+        pct_i = int(round(float(info.get("percent", 0))))
+        with HIGHLIGHT_JOBS_LOCK:
+            if job_record["state"] == "cancelled":
+                return
+            job_record["state"] = "running"
+            job_record["percent"] = max(0, min(99, pct_i)) if info.get("percent", 0) < 100 else 100
+            job_record["speed"] = str(info.get("speed") or "")
+            job_record["eta_sec"] = info.get("eta_sec")
+            job_record["current_sec"] = float(info.get("current_sec") or 0.0)
+            job_record["stage_text"] = str(info.get("stage_text") or f"Đang ghép video... {pct_i}%")
+        state.set_progress("export_preview", float(job_record["percent"]), job_record["stage_text"], sid=sid)
+
+    def _worker() -> None:
+        try:
+            with HIGHLIGHT_JOBS_LOCK:
+                if cancel_event.is_set() or job_record["state"] == "cancelled":
+                    job_record["state"] = "cancelled"
+                    return
+                job_record["state"] = "running"
+                job_record["stage_text"] = "Đang ghép video... 0%"
+            render_preview_mp4(
+                spec,
+                out_path,
+                resolution=resolution,
+                telemetry_cb=_telemetry_update,
+                job_id=job_id,
+                cancel_event=cancel_event,
+                watchdog_sec=15.0,
+                custom_lut_path=req.custom_lut_path,
+            )
+            if cancel_event.is_set():
+                with HIGHLIGHT_JOBS_LOCK:
+                    job_record["state"] = "cancelled"
+                    job_record["stage_text"] = "Đã hủy quá trình xử lý"
+                return
+            if not out_path.is_file() or out_path.stat().st_size <= 0:
+                raise RuntimeError("Không tạo được file video đầu ra.")
+
+            pid = state.register_media(out_path, sid=sid)
+            sess.preview_id = pid
+            sess.preview_path = out_path
+            if sid == "default":
+                state.preview_id = pid
+                state.preview_path = out_path
+            with HIGHLIGHT_JOBS_LOCK:
+                job_record["state"] = "done"
+                job_record["percent"] = 100
+                job_record["eta_sec"] = 0
+                job_record["current_sec"] = round(total_sec, 3)
+                job_record["stage_text"] = "Hoàn tất xử lý video!"
+                job_record["preview_id"] = pid
+                job_record["output_url"] = f"/api/media/{pid}"
+                job_record["download_url"] = f"/api/media/{pid}?download=1"
+            state.set_progress("export_preview", 100.0, "Hoàn tất xử lý video!", sid=sid)
+            state.add_log(f"Render xong Highlight ({resolution}): {out_name}", sid=sid)
+        except FFmpegCancelledError:
+            with HIGHLIGHT_JOBS_LOCK:
+                job_record["state"] = "cancelled"
+                job_record["stage_text"] = "Đã hủy quá trình xử lý"
+            state.set_progress("ready", 0.0, "Đã hủy quá trình xử lý", sid=sid)
+        except Exception as exc:
+            detail = str(exc)
+            first_line = detail.splitlines()[0] if detail else "Lỗi xử lý video."
+            with HIGHLIGHT_JOBS_LOCK:
+                if job_record["state"] != "cancelled":
+                    job_record["state"] = "error"
+                    job_record["error_message"] = first_line
+                    job_record["error_detail"] = detail
+                    job_record["stage_text"] = f"Lỗi: {first_line}"
+            state.set_progress("error", 0.0, f"Lỗi: {first_line}", sid=sid)
+            state.add_log(f"Lỗi render Highlight: {detail}", sid=sid)
+        finally:
+            with HIGHLIGHT_JOBS_LOCK:
+                if HIGHLIGHT_SESSION_ACTIVE_JOB.get(sid) == job_id:
+                    HIGHLIGHT_SESSION_ACTIVE_JOB.pop(sid, None)
+            gc.collect()
+
+    threading.Thread(target=_worker, name=f"hl-render-{job_id}", daemon=True).start()
+    return {
+        "job_id": job_id,
+        "state": "queued",
+        "total_sec": round(total_sec, 3),
+        "mode": req.mode,
+    }
+
+
+@app.get("/api/highlight/status/{job_id}")
+async def api_highlight_status(job_id: str) -> dict[str, Any]:
+    with HIGHLIGHT_JOBS_LOCK:
+        job = HIGHLIGHT_JOBS.get(job_id)
+        if not job:
+            raise HTTPException(status_code=404, detail="Không tìm thấy tiến trình render.")
+        return {k: v for k, v in job.items() if not k.startswith("_")}
+
+
+@app.post("/api/highlight/cancel/{job_id}")
+async def api_highlight_cancel(job_id: str) -> dict[str, Any]:
+    with HIGHLIGHT_JOBS_LOCK:
+        job = HIGHLIGHT_JOBS.get(job_id)
+        if not job:
+            raise HTTPException(status_code=404, detail="Không tìm thấy tiến trình render.")
+        ev = job.get("_cancel_event")
+        if isinstance(ev, threading.Event):
+            ev.set()
+        job["state"] = "cancelled"
+        job["stage_text"] = "Đã hủy quá trình xử lý"
+    killed = cancel_ffmpeg_job(job_id)
+    return {"job_id": job_id, "state": "cancelled", "killed": killed, "ok": True}
+
+
+@app.post("/api/export/preview")
+async def api_export_preview(req: ExportPreviewReq, request: Request) -> dict[str, Any]:
+    sess = _get_session(request)
+    sid = sess.session_id
+    spec = sess.timeline_spec if sid != "default" else (sess.timeline_spec or state.timeline_spec)
+    if spec is None or not spec.segments:
+        raise HTTPException(status_code=400, detail="Timeline trống, hãy phân tích và ghép nhịp trước.")
+    if sess.preview_path and Path(spec.video.path).resolve() == Path(sess.preview_path).resolve():
+        raise HTTPException(
+            status_code=400,
+            detail="Không được dùng lại Preview MP4 đã áp bộ lọc làm nguồn xuất mới.",
+        )
+    _apply_highlight_overrides(spec, req)
+
     out_dir = sess.exports_dir if sid != "default" else EXPORTS_DIR
     ensure_dir(out_dir)
     out_name = f"preview_{uuid.uuid4().hex[:8]}.mp4"
     out_path = out_dir / out_name
-    state.set_progress("export_preview", 2.0, "Đang chuẩn bị render Preview MP4...", sid=sid)
+    state.set_progress("export_preview", 0.0, "Đang chuẩn bị video...", sid=sid)
     state.add_log(f"Bắt đầu render Preview MP4 ({req.resolution})...", sid=sid)
     try:
         async with state.job_queue.slot(
-            on_wait=lambda pos: state.set_progress("queue", 1.0, f"Đang xếp hàng vị trí #{pos}...", sid=sid)
+            on_wait=lambda pos: state.set_progress("queue", 0.0, f"Đang xếp hàng vị trí #{pos}...", sid=sid)
         ):
             await asyncio.to_thread(
                 render_preview_mp4,
                 spec,
                 out_path,
-                resolution=req.resolution,
+                resolution="preview_480p" if req.mode == "preview" else req.resolution,
                 progress_cb=lambda pct, msg: state.set_progress("export_preview", pct, msg, sid=sid),
+                custom_lut_path=req.custom_lut_path,
             )
     except Exception as exc:
         state.set_progress("error", 0.0, f"Lỗi render Preview MP4: {exc}", sid=sid)

@@ -26,15 +26,27 @@ def _escape_ffmpeg_filter_path(path: Path) -> str:
     return s
 
 
-def build_color_filter_chain(preset: ColorFilterId, intensity: float = 0.75) -> str:
+def build_color_filter_chain(
+    preset: ColorFilterId,
+    intensity: float = 0.75,
+    *,
+    lut_filename: str | None = None,
+    fast_single_stream: bool = False,
+) -> str:
     """Return single-pass CPU-light FFmpeg video filter chain scaled smoothly by `intensity` (0..1)."""
     a = max(0.0, min(1.0, float(intensity)))
-    if preset == "none" or a <= 0.01:
+    if (preset == "none" and not lut_filename) or a <= 0.01:
         return ""
+
+    if lut_filename:
+        safe_name = lut_filename.replace("\\", "/").replace("'", r"\'").replace(":", r"\:")
+        return f"format=gbrp,lut3d=file={safe_name}:interp=trilinear,vignette=PI/6,format=yuv420p"
 
     if preset == "ig_plum_rose_matte":
         cube_path = get_lut_cube_path("ig_plum_rose_matte", intensity=a)
         lut_esc = _escape_ffmpeg_filter_path(cube_path)
+        if fast_single_stream:
+            return f"format=gbrp,lut3d=file='{lut_esc}':interp=trilinear,vignette=PI/6,format=yuv420p"
         haze_opacity = max(0.01, round(0.10 * a, 3))
         return (
             f"format=gbrp,lut3d=file='{lut_esc}':interp=trilinear,"

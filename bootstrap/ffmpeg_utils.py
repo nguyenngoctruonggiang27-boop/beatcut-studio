@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import collections
 import json
 import os
 import shutil
@@ -11,7 +12,7 @@ import time
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Iterator
+from typing import Any, Callable, Iterator
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 LOCAL_BIN_DIR = PROJECT_ROOT / "bin"
@@ -275,8 +276,259 @@ def resolve_safe_fps(v_stream: dict | None, duration_sec: float) -> tuple[float,
     return round(fps, 3), round(avg_fps or fps, 3), round(raw_r_fps, 3), is_vfr
 
 
+class FFmpegCancelledError(RuntimeError):
+    """Raised when a monitored FFmpeg job is cancelled by the user."""
+
+
+ACTIVE_FFMPEG_JOBS: dict[str, subprocess.Popen[bytes]] = {}
+ACTIVE_FFMPEG_LOCK = threading.Lock()
+
+
+def kill_process_tree(proc: subprocess.Popen[bytes] | None) -> None:
+    """Force-terminate an FFmpeg process and any child processes (Windows taskkill /F /T)."""
+    if proc is None:
+        return
+    pid = getattr(proc, "pid", None)
+    if proc.poll() is None:
+        try:
+            if os.name == "nt" and pid:
+                subprocess.run(
+                    ["taskkill", "/F", "/T", "/PID", str(pid)],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    shell=False,
+                    timeout=5.0,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000),
+                )
+        except Exception:
+            pass
+        try:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=2.0)
+        except Exception:
+            pass
+    for stream in (proc.stdout, proc.stderr, proc.stdin):
+        try:
+            if stream:
+                stream.close()
+        except Exception:
+            pass
+    ProcessRegistry.unregister(proc)
+
+
+def cancel_ffmpeg_job(job_id: str) -> bool:
+    """Kill the active FFmpeg subprocess associated with `job_id` immediately."""
+    with ACTIVE_FFMPEG_LOCK:
+        proc = ACTIVE_FFMPEG_JOBS.pop(job_id, None)
+    if proc is None:
+        return False
+    kill_process_tree(proc)
+    return True
+
+
+def run_ffmpeg_monitored(
+    args: list[str],
+    *,
+    duration_sec: float | None = None,
+    progress_cb: Callable[[float, str], None] | None = None,
+    telemetry_cb: Callable[[dict[str, Any]], None] | None = None,
+    timeout: float | None = 300.0,
+    watchdog_sec: float = 15.0,
+    cwd: str | Path | None = None,
+    job_id: str | None = None,
+    cancel_event: threading.Event | None = None,
+    output_path: str | Path | None = None,
+) -> str:
+    """Run FFmpeg with parallel non-blocking stdout/stderr readers, stall watchdog, and instant cancel."""
+    cmd = [
+        find_ffmpeg(),
+        "-hide_banner",
+        "-nostdin",
+        "-loglevel",
+        "warning",
+        "-progress",
+        "pipe:1",
+        "-nostats",
+        *args,
+    ]
+    proc = subprocess.Popen(
+        cmd,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        cwd=str(cwd) if cwd is not None else None,
+        shell=False,
+        creationflags=_windows_creationflags(),
+    )
+    ProcessRegistry.register(proc)
+    if job_id:
+        with ACTIVE_FFMPEG_LOCK:
+            ACTIVE_FFMPEG_JOBS[job_id] = proc
+
+    stderr_ring: collections.deque[str] = collections.deque(maxlen=30)
+    stderr_lock = threading.Lock()
+    state_lock = threading.Lock()
+    last_progress_mono = time.monotonic()
+    last_out_time_us = -1
+    cur_speed_str = ""
+    cur_speed_val = 0.0
+    cur_out_us = 0
+    started_mono = time.monotonic()
+
+    def _emit_telemetry(pct: float, stage_text: str, *, speed: str = "", eta_sec: int | None = None, cur_sec: float = 0.0) -> None:
+        if telemetry_cb is not None:
+            telemetry_cb(
+                {
+                    "percent": pct,
+                    "speed": speed,
+                    "eta_sec": eta_sec,
+                    "current_sec": round(cur_sec, 3),
+                    "total_sec": round(float(duration_sec or 0.0), 3),
+                    "stage_text": stage_text,
+                }
+            )
+        if progress_cb is not None:
+            progress_cb(pct, stage_text)
+
+    def _read_stderr() -> None:
+        if proc.stderr is None:
+            return
+        try:
+            for raw in iter(proc.stderr.readline, b""):
+                line = raw.decode("utf-8", errors="replace").rstrip()
+                if line:
+                    with stderr_lock:
+                        stderr_ring.append(line)
+        except Exception:
+            pass
+
+    def _read_progress() -> None:
+        nonlocal last_progress_mono, last_out_time_us, cur_speed_str, cur_speed_val, cur_out_us
+        if proc.stdout is None:
+            return
+        try:
+            for raw in iter(proc.stdout.readline, b""):
+                line = raw.decode("utf-8", errors="replace").strip()
+                if not line or "=" not in line:
+                    continue
+                key, val = line.split("=", 1)
+                if key == "speed":
+                    raw_sp = val.strip()
+                    with state_lock:
+                        cur_speed_str = raw_sp if raw_sp != "N/A" else ""
+                        if raw_sp.endswith("x"):
+                            try:
+                                cur_speed_val = max(0.0, float(raw_sp[:-1].strip()))
+                            except ValueError:
+                                cur_speed_val = 0.0
+                elif key == "out_time_us" or key == "out_time_ms":
+                    try:
+                        parsed = int(val.strip())
+                    except ValueError:
+                        continue
+                    us = parsed if key == "out_time_us" else parsed
+                    with state_lock:
+                        cur_out_us = max(cur_out_us, us)
+                        if us > last_out_time_us:
+                            last_out_time_us = us
+                            last_progress_mono = time.monotonic()
+                        sp_str = cur_speed_str
+                        sp_val = cur_speed_val
+                    if duration_sec and duration_sec > 0.0:
+                        cur_sec = max(0.0, us / 1_000_000.0)
+                        pct = min(99, max(0, int(round((cur_sec / duration_sec) * 100.0))))
+                        eta: int | None = None
+                        if sp_val > 0.05 and cur_sec < duration_sec:
+                            eta = max(0, int(round((duration_sec - cur_sec) / sp_val)))
+                        if eta is not None and sp_str:
+                            msg = f"Đang ghép video... {pct}% · Tốc độ {sp_str} · Còn ~{eta} giây"
+                        else:
+                            msg = f"Đang ghép video... {pct}%"
+                        _emit_telemetry(float(pct), msg, speed=sp_str, eta_sec=eta, cur_sec=cur_sec)
+                elif key == "progress" and val == "end":
+                    with state_lock:
+                        last_progress_mono = time.monotonic()
+                        sp_str = cur_speed_str
+                        cur_sec = max(0.0, cur_out_us / 1_000_000.0)
+                    _emit_telemetry(99.0, "Đang hoàn tất đóng gói video...", speed=sp_str, eta_sec=0, cur_sec=cur_sec)
+        except Exception:
+            pass
+
+    stderr_thread = threading.Thread(target=_read_stderr, daemon=True)
+    stdout_thread = threading.Thread(target=_read_progress, daemon=True)
+    stderr_thread.start()
+    stdout_thread.start()
+
+    try:
+        while True:
+            if cancel_event is not None and cancel_event.is_set():
+                kill_process_tree(proc)
+                stderr_thread.join(timeout=1.5)
+                stdout_thread.join(timeout=1.5)
+                raise FFmpegCancelledError("Đã hủy quá trình xử lý.")
+            if proc.poll() is not None:
+                break
+            now = time.monotonic()
+            with state_lock:
+                idle_sec = now - last_progress_mono
+            if watchdog_sec > 0.0 and idle_sec > watchdog_sec:
+                kill_process_tree(proc)
+                stderr_thread.join(timeout=1.5)
+                stdout_thread.join(timeout=1.5)
+                with stderr_lock:
+                    tail5 = "\n".join(list(stderr_ring)[-5:])
+                raise TimeoutError(
+                    f"Quá trình xử lý đứng yên quá {int(watchdog_sec)} giây không có khung hình mới."
+                    + (f"\n{tail5}" if tail5 else "")
+                )
+            if timeout is not None and (now - started_mono) > timeout:
+                kill_process_tree(proc)
+                stderr_thread.join(timeout=1.5)
+                stdout_thread.join(timeout=1.5)
+                with stderr_lock:
+                    tail5 = "\n".join(list(stderr_ring)[-5:])
+                raise TimeoutError(
+                    f"Quá trình xử lý vượt quá giới hạn {int(timeout)} giây."
+                    + (f"\n{tail5}" if tail5 else "")
+                )
+            time.sleep(0.15)
+
+        rc = proc.wait(timeout=3.0)
+        stderr_thread.join(timeout=2.0)
+        stdout_thread.join(timeout=2.0)
+        with stderr_lock:
+            stderr_lines = list(stderr_ring)
+        stderr_text = "\n".join(stderr_lines)
+
+        if cancel_event is not None and cancel_event.is_set():
+            raise FFmpegCancelledError("Đã hủy quá trình xử lý.")
+        if rc != 0:
+            tail = "\n".join(stderr_lines[-15:])
+            raise RuntimeError(f"FFmpeg trả về mã lỗi {rc}:\n{tail}" if tail else f"FFmpeg trả về mã lỗi {rc}.")
+        if output_path is not None:
+            out_p = Path(output_path)
+            if not out_p.is_file() or out_p.stat().st_size <= 0:
+                tail = "\n".join(stderr_lines[-10:])
+                raise RuntimeError(f"File video đầu ra trống hoặc chưa được tạo.{(' ' + tail) if tail else ''}")
+        _emit_telemetry(
+            100.0,
+            "Hoàn tất xử lý video!",
+            speed=cur_speed_str,
+            eta_sec=0,
+            cur_sec=float(duration_sec or 0.0),
+        )
+        return stderr_text
+    finally:
+        if job_id:
+            with ACTIVE_FFMPEG_LOCK:
+                ACTIVE_FFMPEG_JOBS.pop(job_id, None)
+        kill_process_tree(proc)
+
+
 def get_safe_ffmpeg_threads() -> int:
-    """Cap FFmpeg thread count so PC stays responsive and 2-vCPU Docker runs smoothly."""
+    """Cap FFmpeg thread count so PC stays responsive (up to 6 threads on multi-core desktops)."""
     env_val = os.environ.get("BEATCUT_FFMPEG_THREADS", "").strip()
     if env_val:
         try:
@@ -288,7 +540,7 @@ def get_safe_ffmpeg_threads() -> int:
     cpu = os.cpu_count() or 2
     if cpu <= 2:
         return max(1, cpu)
-    return max(2, min(4, cpu // 2))
+    return max(2, min(6, cpu))
 
 
 def get_software_h264_args() -> list[str]:

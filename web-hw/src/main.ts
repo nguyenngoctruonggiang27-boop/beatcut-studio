@@ -2559,24 +2559,28 @@ function wireEvents(): void {
     const btnHl = $<HTMLButtonElement>("btn-export");
     const btnDual = $<HTMLButtonElement>("btn-dual-export");
     const btnCancel = $<HTMLButtonElement>("btn-cancel");
+    const btnCancelHl = document.getElementById("btn-cancel-hl");
+    const ac = new AbortController();
+    state.exportAbort = ac;
+    setProgress(0, "Đang chuẩn bị video...");
     btnHl.disabled = true;
     btnDual.disabled = true;
     btnCancel.classList.remove("hidden");
-    const ac = new AbortController();
-    state.exportAbort = ac;
+    btnCancelHl?.classList.remove("hidden");
     const wake = await acquireWakeLock();
     try {
       const { res, filename } = await task(ac.signal);
       handleExportResult(res, filename);
     } catch (err) {
-      const msg = (err as Error).message;
+      const msg = ac.signal.aborted ? "Đã hủy quá trình xử lý" : (err as Error).message;
       setProgress(0, msg);
-      showToast(msg, true);
+      showToast(msg, !ac.signal.aborted);
     } finally {
       releaseWakeLock(wake);
       btnHl.disabled = false;
       btnDual.disabled = false;
       btnCancel.classList.add("hidden");
+      btnCancelHl?.classList.add("hidden");
       state.exportAbort = null;
     }
   };
@@ -2667,6 +2671,7 @@ function wireEvents(): void {
   });
 
   $("btn-cancel").addEventListener("click", () => state.exportAbort?.abort());
+  document.getElementById("btn-cancel-hl")?.addEventListener("click", () => state.exportAbort?.abort());
   const triggerDownload = () => {
     if (!state.exportedBlob || !state.exportedUrl) return;
     const a = document.createElement("a");

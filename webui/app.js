@@ -1874,27 +1874,94 @@
     }
   }
 
-  async function exportPreview() {
+  function formatHighlightProgressText(st) {
+    const pct = Math.max(0, Math.min(100, Math.round(Number(st.percent || 0))));
+    if (st.state === "queued") return "Đang chuẩn bị video...";
+    if (st.state === "done") return "Hoàn tất xử lý video!";
+    if (st.state === "cancelled") return "Đã hủy quá trình xử lý";
+    const sp = String(st.speed || "").trim();
+    const eta = st.eta_sec != null && Number.isFinite(Number(st.eta_sec)) ? Math.max(0, Math.round(Number(st.eta_sec))) : null;
+    if (sp && eta != null && pct > 0 && pct < 100) {
+      return `Đang ghép video... ${pct}% · Tốc độ ${sp} · Còn ~${eta} giây`;
+    }
+    return `Đang ghép video... ${pct}%`;
+  }
+
+  function stopHighlightPolling() {
+    if (appState.hlPollTimer) {
+      clearInterval(appState.hlPollTimer);
+      appState.hlPollTimer = null;
+    }
+  }
+
+  async function cancelHighlightRender() {
+    const jobId = appState.activeHighlightJobId;
+    stopHighlightPolling();
+    appState.activeHighlightJobId = null;
+    const btnPrev = $("btn-preview-highlight");
+    const btnHd = $("btn-export-preview");
+    const mBtn = $("btn-mobile-export");
+    const btnCancel = $("btn-cancel-highlight");
+    const lbl = $("hl-btn-label");
+    if (btnCancel) btnCancel.classList.add("hidden");
+    if (btnPrev) btnPrev.disabled = false;
+    if (btnHd) btnHd.disabled = false;
+    if (mBtn) mBtn.disabled = false;
+    if (lbl) lbl.textContent = "Lưu Video (HD)";
+    if (btnPrev) btnPrev.textContent = "Xem trước nhanh (480p)";
+    if (mBtn) mBtn.textContent = "Lưu Video Nhẹ";
+    $("progress-pct").textContent = "0%";
+    $("progress-fill").style.width = "0%";
+    $("progress-msg").textContent = "Đã hủy quá trình xử lý";
+    if (jobId) {
+      await apiJson(`/api/highlight/cancel/${encodeURIComponent(jobId)}`, { method: "POST" }).catch(() => {});
+    }
+    showToast("Đã hủy quá trình xử lý");
+  }
+
+  async function exportPreview(mode = "hd") {
     if (!appState.timeline || !appState.timeline.segments.length) {
-      showToast("Chưa quét cắt banner, hãy bấm '3. Xử lý Video' trước!", true);
+      showToast("Chưa quét cắt cảnh, hãy bấm 'Tự cắt cảnh thừa 1.0x' trước!", true);
       return;
     }
+    const isPrev = mode === "preview";
+    const btnPrev = $("btn-preview-highlight");
     const btn = $("btn-export-preview");
     const mBtn = $("btn-mobile-export");
-    const origText = btn.textContent;
+    const btnCancel = $("btn-cancel-highlight");
+    const lbl = $("hl-btn-label");
+    const errBox = $("hl-error-box");
+    const errMsg = $("hl-error-msg");
+    const errPre = $("hl-error-detail-pre");
+
+    stopHighlightPolling();
+    if (appState.activeHighlightJobId) {
+      const oldId = appState.activeHighlightJobId;
+      appState.activeHighlightJobId = null;
+      await apiJson(`/api/highlight/cancel/${encodeURIComponent(oldId)}`, { method: "POST" }).catch(() => {});
+    }
+
+    // MUST reset to 0% immediately BEFORE calling the render API
+    $("progress-pct").textContent = "0%";
+    $("progress-fill").style.width = "0%";
+    $("progress-msg").textContent = "Đang chuẩn bị video...";
+    if (errBox) errBox.classList.add("hidden");
+    if (errPre) { errPre.classList.add("hidden"); errPre.textContent = ""; }
+    if (btnCancel) btnCancel.classList.remove("hidden");
+    if (btnPrev) btnPrev.disabled = true;
     btn.disabled = true;
     mBtn.disabled = true;
-    btn.textContent = "Đang render Preview...";
-    mBtn.textContent = "Đang render MP4...";
-    $("progress-msg").textContent = "Đang render Preview MP4 (1.0x)...";
-    $("progress-pct").textContent = "5%";
-    $("progress-fill").style.width = "5%";
+    if (isPrev && btnPrev) btnPrev.textContent = "Đang chuẩn bị...";
+    if (!isPrev && lbl) lbl.textContent = "Đang chuẩn bị...";
+    mBtn.textContent = "Đang xử lý...";
+
     try {
-      const res = await apiJson("/api/export/preview", {
+      const startRes = await apiJson("/api/highlight/render", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          resolution: $("export-quality") ? $("export-quality").value : "720p_fast",
+          mode: isPrev ? "preview" : "hd",
+          resolution: isPrev ? "preview_480p" : ($("export-quality") ? $("export-quality").value : "720p_fast"),
           game_audio_offset_ms: Number($("game-offset-ms").value || 0),
           game_volume: Number($("vol-game").value) / 100,
           music_volume: Number($("vol-music").value) / 100,
@@ -1905,26 +1972,81 @@
           color_intensity: Number($("color-intensity").value) / 100,
         }),
       });
-      appState.previewId = res.preview_id;
-      appState.previewUrl = `${res.preview_url}?t=${Date.now()}`;
-      appState.downloadUrl = res.download_url || `${res.preview_url}?download=1`;
+      const jobId = startRes.job_id;
+      appState.activeHighlightJobId = jobId;
+
+      const finalStatus = await new Promise((resolve, reject) => {
+        const pollOnce = async () => {
+          if (appState.activeHighlightJobId !== jobId) {
+            stopHighlightPolling();
+            resolve({ state: "cancelled" });
+            return;
+          }
+          try {
+            const st = await apiJson(`/api/highlight/status/${encodeURIComponent(jobId)}`);
+            if (appState.activeHighlightJobId !== jobId) return;
+            const pct = Math.max(0, Math.min(100, Math.round(Number(st.percent || 0))));
+            $("progress-pct").textContent = `${pct}%`;
+            $("progress-fill").style.width = `${pct}%`;
+            $("progress-msg").textContent = formatHighlightProgressText(st);
+            if (!isPrev && lbl) lbl.textContent = `Đang ghép... ${pct}%`;
+            if (isPrev && btnPrev) btnPrev.textContent = `Đang xem trước... ${pct}%`;
+
+            if (st.state === "done" || st.state === "cancelled" || st.state === "error") {
+              stopHighlightPolling();
+              resolve(st);
+            }
+          } catch (pollErr) {
+            stopHighlightPolling();
+            reject(pollErr);
+          }
+        };
+        void pollOnce();
+        appState.hlPollTimer = setInterval(() => void pollOnce(), 400);
+      });
+
+      if (finalStatus.state === "cancelled") {
+        return;
+      }
+      if (finalStatus.state === "error") {
+        const cleanMsg = finalStatus.error_message || "Không thể xử lý video này.";
+        if (errMsg) errMsg.textContent = cleanMsg;
+        if (errPre) errPre.textContent = finalStatus.error_detail || cleanMsg;
+        if (errBox) errBox.classList.remove("hidden");
+        throw new Error(cleanMsg);
+      }
+
+      appState.previewId = finalStatus.preview_id;
+      appState.previewUrl = `${finalStatus.output_url}?t=${Date.now()}`;
+      appState.downloadUrl = finalStatus.download_url || `${finalStatus.output_url}?download=1`;
       $("tab-preview").disabled = false;
-      $("progress-msg").textContent = "Render Preview MP4 hoàn tất!";
+      $("progress-msg").textContent = isPrev ? "Đã xong bản xem trước nhanh!" : "Hoàn tất lưu video!";
       $("progress-pct").textContent = "100%";
       $("progress-fill").style.width = "100%";
       switchStageTab("preview", { forceReload: true, autoPlay: true });
       revealSaveButtons();
       playExportChime();
-      showToast("Đã render xong Preview MP4! Có thể Lưu video về máy.");
+      showToast(isPrev ? "Đã xong bản xem trước nhanh 480p!" : "Đã xử lý xong video! Có thể tải về máy.");
     } catch (err) {
-      const msg = `Lỗi xuất Preview MP4: ${err.message}`;
-      $("progress-msg").textContent = msg;
-      showToast(msg, true);
+      const msg = err.message || "Lỗi xử lý video.";
+      $("progress-msg").textContent = `Lỗi: ${msg}`;
+      $("progress-pct").textContent = "0%";
+      $("progress-fill").style.width = "0%";
+      if (errBox && errBox.classList.contains("hidden")) {
+        if (errMsg) errMsg.textContent = msg;
+        if (errPre) errPre.textContent = String(err.stack || msg);
+        errBox.classList.remove("hidden");
+      }
+      showToast(`Lỗi xử lý video: ${msg}`, true);
     } finally {
+      stopHighlightPolling();
+      appState.activeHighlightJobId = null;
+      if (btnCancel) btnCancel.classList.add("hidden");
+      if (btnPrev) { btnPrev.disabled = false; btnPrev.textContent = "Xem trước nhanh (480p)"; }
       btn.disabled = false;
       mBtn.disabled = false;
-      btn.textContent = origText;
-      mBtn.textContent = "Xuất MP4 Chuẩn iOS/Android";
+      if (lbl) lbl.textContent = "Lưu Video (HD)";
+      mBtn.textContent = "Lưu Video Nhẹ";
     }
   }
 
@@ -3238,8 +3360,13 @@
 
     // Main PC Standalone Actions
     $("btn-analyze-all")?.addEventListener("click", analyzeInstantCut);
-    $("btn-export-preview")?.addEventListener("click", exportPreview);
-    $("btn-mobile-export")?.addEventListener("click", exportPreview);
+    $("btn-preview-highlight")?.addEventListener("click", () => void exportPreview("preview"));
+    $("btn-export-preview")?.addEventListener("click", () => void exportPreview("hd"));
+    $("btn-mobile-export")?.addEventListener("click", () => void exportPreview("hd"));
+    $("btn-cancel-highlight")?.addEventListener("click", () => void cancelHighlightRender());
+    $("btn-hl-error-detail")?.addEventListener("click", () => {
+      $("hl-error-detail-pre")?.classList.toggle("hidden");
+    });
     $("btn-save-video")?.addEventListener("click", saveVideoToDevice);
     $("btn-mobile-save")?.addEventListener("click", saveVideoToDevice);
     $("btn-open-advanced-hl")?.addEventListener("click", () => {

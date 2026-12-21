@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import uuid
 from pathlib import Path
-from typing import Callable
+import threading
+from typing import Any, Callable
 
 from assembler.aligner import compute_subparts_for_segment
 from assembler.linear_renderer import render_instant_clean_mp4
@@ -156,14 +157,29 @@ def render_preview_mp4(
     *,
     resolution: str = "720p",
     progress_cb: Callable[[float, str], None] | None = None,
+    telemetry_cb: Callable[[dict[str, Any]], None] | None = None,
+    job_id: str | None = None,
+    cancel_event: threading.Event | None = None,
+    watchdog_sec: float = 15.0,
+    custom_lut_path: str | Path | None = None,
 ) -> Path:
-    """Render TimelineSpec to a CFR 60fps MP4 with exact audio sync and low RAM."""
+    """Render TimelineSpec to a CFR MP4 with exact audio sync, watchdog, cancel & low RAM."""
     find_ffmpeg()
     if not spec.segments:
         raise ValueError("Timeline không có phân đoạn nào để render.")
 
     if spec.style_preset == "instant_clean_cut":
-        return render_instant_clean_mp4(spec, output_path, resolution=resolution, progress_cb=progress_cb)
+        return render_instant_clean_mp4(
+            spec,
+            output_path,
+            resolution=resolution,
+            progress_cb=progress_cb,
+            telemetry_cb=telemetry_cb,
+            job_id=job_id,
+            cancel_event=cancel_event,
+            watchdog_sec=watchdog_sec,
+            custom_lut_path=custom_lut_path,
+        )
 
     out_file = Path(output_path)
     ensure_dir(out_file.parent)

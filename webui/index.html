@@ -220,6 +220,7 @@
           <div class="step-head">
             <span class="step-title">3. Lưu Video</span>
           </div>
+          <button class="btn btn-secondary btn-full" id="btn-preview-highlight" type="button">Xem trước nhanh (480p)</button>
           <button class="btn-export-primary" id="btn-export-preview" type="button">
             <span class="btn-prog-fill" id="progress-fill"></span>
             <span class="btn-prog-label" id="hl-btn-label">Lưu Video (HD)</span>
@@ -227,9 +228,17 @@
           <button class="btn btn-secondary btn-full hidden" id="btn-mobile-export" type="button">Lưu Video Nhẹ</button>
         </section>
 
-        <div class="status-line">
-          <span id="progress-msg">Sẵn sàng</span>
+        <div class="status-line" style="align-items:center;gap:8px;">
+          <span id="progress-msg" style="flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">Sẵn sàng</span>
           <span id="progress-pct">0%</span>
+          <button class="btn btn-danger btn-xs hidden" id="btn-cancel-highlight" type="button">Hủy</button>
+        </div>
+        <div class="audio-diag error hidden" id="hl-error-box">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;">
+            <span id="hl-error-msg">Lỗi xử lý video.</span>
+            <button class="btn btn-ghost btn-xs" id="btn-hl-error-detail" type="button">Chi tiết</button>
+          </div>
+          <pre id="hl-error-detail-pre" class="hidden" style="margin-top:6px;white-space:pre-wrap;font-size:10.5px;max-height:110px;overflow:auto;"></pre>
         </div>
         <button class="btn btn-primary btn-full hidden" id="btn-save-video" type="button">Tải video về máy</button>
         <button class="btn btn-primary btn-full hidden" id="btn-mobile-save" type="button">Lưu về máy</button>
