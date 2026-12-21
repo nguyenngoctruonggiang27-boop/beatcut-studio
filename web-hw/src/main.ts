@@ -73,6 +73,8 @@ import {
 } from "./engine/studioTimelineStore";
 import { playSfxPreview } from "./engine/sfxSynth";
 import { StudioEditorUI } from "./ui/studioEditorUi";
+import { syncDualTimingUI } from "./ui/timingSync";
+import { bindDebouncedRangeSlider } from "./ui/sliderDebounce";
 import type {
   ArchetypeChoice,
   AspectMode,
@@ -153,6 +155,7 @@ interface AppState {
   exportAbort: AbortController | null;
   syncStopFn: (() => void) | null;
   musicAudioEl: HTMLAudioElement | null;
+  musicObjectUrl: string | null;
   auditionAudio: { ctx: AudioContext; src: AudioBufferSourceNode } | null;
   deferredPrompt: (Event & { prompt?: () => Promise<void> }) | null;
   vaultTracks: FavoriteTrackMeta[];
@@ -263,6 +266,7 @@ const state: AppState = {
   exportAbort: null,
   syncStopFn: null,
   musicAudioEl: null,
+  musicObjectUrl: null,
   auditionAudio: null,
   deferredPrompt: null,
   vaultTracks: [],
@@ -301,6 +305,30 @@ const state: AppState = {
 
 const forceFallbackAudio =
   new URLSearchParams(window.location.search).get("forceFallbackAudio") === "1";
+
+function configureIosPlaybackAudioSession(): void {
+  if (typeof navigator !== "undefined" && "audioSession" in navigator) {
+    try {
+      (navigator as unknown as { audioSession: { type: string } }).audioSession.type = "playback";
+    } catch {
+      // ignore unsupported audioSession
+    }
+  }
+}
+
+function getPreviewAudioEl(): HTMLAudioElement | null {
+  return document.getElementById("preview-music-audio") as HTMLAudioElement | null;
+}
+
+function syncSettingsDrawerScope(): void {
+  const isHighlight = state.activeScreen === "highlight";
+  document.querySelectorAll<HTMLElement>("#advanced-drawer [data-settings-scope='photo']").forEach((el) => {
+    el.classList.toggle("hidden", isHighlight);
+  });
+  document.querySelectorAll<HTMLElement>("#advanced-drawer [data-settings-scope='highlight']").forEach((el) => {
+    el.classList.toggle("hidden", !isHighlight);
+  });
+}
 
 function showToast(msg: string, isError = false): void {
   const box = $("toast-box");
@@ -397,6 +425,7 @@ function playExportDoneChime(): void {
 }
 
 function setupEnvironmentAndPWA(): void {
+  configureIosPlaybackAudioSession();
   const ua = navigator.userAgent || "";
   const isInAppWebView = /Zalo|FBAN|FBAV|Messenger|Instagram|Line|TikTok/i.test(ua);
   const missingWebCodecs =
@@ -626,7 +655,18 @@ function applyGeneratedTemplate(item: GeneratedTemplate, resetHistory = false): 
   $("template-match-summary").textContent = item.isBestMatch
     ? `Gợi ý: ${item.blueprint.name}`
     : item.blueprint.name;
-  $("dual-climax-badge").textContent = `Cao trào ${item.project.audioTrack.dropTime.toFixed(1)}s`;
+  const synced = syncDualTimingUI({
+    durationSec: item.project.durationSec,
+    musicStartOffset: item.project.audioTrack.musicStartOffset,
+    musicDurationSec: state.musicAudio?.duration ?? 0,
+    dropTimeInClip: item.project.audioTrack.dropTime,
+    kickCount: state.dualKickTimes.length,
+    hasMusic: Boolean(state.musicAudio),
+  });
+  state.dualDropTime = synced.dropTimeInClip;
+  state.dualMusicStartOffset = synced.musicStartOffset;
+  item.project.audioTrack.dropTime = synced.dropTimeInClip;
+  item.project.audioTrack.musicStartOffset = synced.musicStartOffset;
 
   renderTemplateGallery();
   renderDualPreviewFrame(state.dualCurrentTimeSec);
@@ -837,6 +877,14 @@ function renderDualPreviewFrame(tSec?: number): void {
 
 function stopDualPreview(): void {
   const dp = state.dualPlay;
+  const audioEl = getPreviewAudioEl();
+  if (audioEl && !audioEl.paused) {
+    try {
+      audioEl.pause();
+    } catch {
+      // ignore
+    }
+  }
   if (!dp) return;
   cancelAnimationFrame(dp.rafId);
   try {
@@ -856,36 +904,71 @@ function startDualPreview(): void {
     stopDualPreview();
     return;
   }
+  configureIosPlaybackAudioSession();
+  const project = timelineStore.getProject();
+  const dur = project.durationSec;
+  const startOffset = state.dualCurrentTimeSec >= dur - 0.1 ? 0 : state.dualCurrentTimeSec;
+
+  // Synchronously kick off HTML5 <audio> inside the user tap gesture BEFORE any validation/tab work
+  // so iOS Safari allows playback even when hardware mute switch is on.
+  const audioEl = getPreviewAudioEl();
+  let usingHtmlAudio = false;
+  if (audioEl && state.musicObjectUrl) {
+    try {
+      const audioDur = Math.max(0.1, state.musicAudio?.duration || audioEl.duration || dur);
+      const offsetInAudio = (project.audioTrack.musicStartOffset + startOffset) % audioDur;
+      const targetVol = Math.max(0, Math.min(1, Number($<HTMLInputElement>("dual-vol-music").value) / 100));
+      audioEl.muted = false;
+      audioEl.volume = targetVol;
+      audioEl.loop = Boolean(project.audioTrack.loopShortMusic);
+      try {
+        audioEl.currentTime = offsetInAudio;
+      } catch {
+        // Safari may reject currentTime before loadedmetadata
+      }
+      const playPromise = audioEl.play();
+      if (playPromise && typeof playPromise.catch === "function") {
+        playPromise.catch(() => {
+          // ignore autoplay rejection in non-gesture contexts
+        });
+      }
+      usingHtmlAudio = true;
+    } catch {
+      usingHtmlAudio = false;
+    }
+  }
+
   if (!state.topBitmap && !state.bottomBitmap) {
+    if (audioEl && usingHtmlAudio) audioEl.pause();
     showToast("Hãy chọn ít nhất 1 ảnh trước!", true);
     return;
   }
   switchTab("live");
 
-  const project = timelineStore.getProject();
-  const dur = project.durationSec;
-  const startOffset = state.dualCurrentTimeSec >= dur - 0.1 ? 0 : state.dualCurrentTimeSec;
   let ctx: AudioContext | null = null;
   let source: AudioBufferSourceNode | null = null;
-
-  if (state.musicAudio) {
+  const needsSfxCtx = project.sfxBlocks.length > 0;
+  if (needsSfxCtx || (!usingHtmlAudio && state.musicAudio)) {
     try {
       const AudioCtx =
         window.AudioContext ||
         (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
       ctx = new AudioCtx();
-      source = ctx.createBufferSource();
-      source.buffer = state.musicAudio;
-      source.loop = true;
-      const gain = ctx.createGain();
-      const targetVol = Math.min(1.5, Number($<HTMLInputElement>("dual-vol-music").value) / 100);
-      gain.gain.setValueAtTime(0, ctx.currentTime);
-      gain.gain.linearRampToValueAtTime(targetVol, ctx.currentTime + 0.04);
-      source.connect(gain);
-      gain.connect(ctx.destination);
-      const audioDur = Math.max(0.1, state.musicAudio.duration);
-      const offsetInAudio = (project.audioTrack.musicStartOffset + startOffset) % audioDur;
-      source.start(0, offsetInAudio);
+      if (ctx.state === "suspended") void ctx.resume().catch(() => {});
+      if (!usingHtmlAudio && state.musicAudio) {
+        source = ctx.createBufferSource();
+        source.buffer = state.musicAudio;
+        source.loop = true;
+        const gain = ctx.createGain();
+        const targetVol = Math.min(1.5, Number($<HTMLInputElement>("dual-vol-music").value) / 100);
+        gain.gain.setValueAtTime(0, ctx.currentTime);
+        gain.gain.linearRampToValueAtTime(targetVol, ctx.currentTime + 0.04);
+        source.connect(gain);
+        gain.connect(ctx.destination);
+        const audioDur = Math.max(0.1, state.musicAudio.duration);
+        const offsetInAudio = (project.audioTrack.musicStartOffset + startOffset) % audioDur;
+        source.start(0, offsetInAudio);
+      }
     } catch {
       // visual-only fallback
     }
@@ -996,6 +1079,7 @@ function switchScreen(screen: ScreenMode): void {
   $("quick-cap-group").classList.toggle("hidden", screen !== "templates");
   $("dual-climax-badge").classList.toggle("hidden", screen !== "templates");
   $("cutmap-card").classList.toggle("hidden", screen !== "highlight");
+  syncSettingsDrawerScope();
 
   switchTab("live");
   updateEmptyHint();
@@ -1011,25 +1095,26 @@ function switchScreen(screen: ScreenMode): void {
 
 function applyDualWindowFromOffset(offsetSec: number, preferredGlobalDrop?: number): void {
   const analysis = state.dualFullAnalysis;
-  const dropSlider = $<HTMLInputElement>("dual-drop-time");
-  const startSlider = $<HTMLInputElement>("dual-music-start");
   const dur = state.dualDurationSec;
 
   if (!analysis) {
     state.dualMusicStartOffset = 0;
-    state.dualDropTime = Math.min(Number(dropSlider.max), Number((dur * 0.42).toFixed(1)));
+    const synced = syncDualTimingUI({
+      durationSec: dur,
+      musicStartOffset: 0,
+      musicDurationSec: 0,
+      dropTimeInClip: Number((dur * 0.42).toFixed(1)),
+      kickCount: 0,
+      hasMusic: false,
+    });
+    state.dualDropTime = synced.dropTimeInClip;
     const fallbackGrid = pickMusicKeyframes([], state.dualDropTime, dur, undefined, 0.02, 0, state.dualBeatDensity);
     state.dualBpm = fallbackGrid.bpm;
     state.dualPhoto1KeyTimes = fallbackGrid.photo1KeyTimes;
     state.dualPhoto2BeatTimes = fallbackGrid.photo2BeatTimes;
     state.dualKickTimes = [];
     state.dualBeatTimes = fallbackGrid.beatTimes;
-    startSlider.value = "0";
-    $("dual-music-start-val").textContent = "0:00.0";
-    dropSlider.value = state.dualDropTime.toFixed(1);
-    $("dual-drop-val").textContent = `${state.dualDropTime.toFixed(1)}s`;
     $("btn-dual-next-drop").classList.add("hidden");
-    $("dual-beat-info").textContent = "Chưa nạp nhạc";
     regenerateTemplatesForCurrentMusic();
     return;
   }
@@ -1041,18 +1126,22 @@ function applyDualWindowFromOffset(offsetSec: number, preferredGlobalDrop?: numb
     state.dualBeatDensity,
     analysis.aiDirection
   );
-  state.dualMusicStartOffset = sliced.musicStartOffset;
   state.dualBpm = sliced.bpm;
   state.dualPhoto1KeyTimes = sliced.photo1KeyTimes;
   state.dualPhoto2BeatTimes = sliced.photo2BeatTimes;
   state.dualKickTimes = sliced.kickTimes;
   state.dualBeatTimes = sliced.beatTimes;
-  state.dualDropTime = Math.min(Number(dropSlider.max), Math.max(0.5, sliced.dropTime));
 
-  startSlider.value = state.dualMusicStartOffset.toFixed(1);
-  $("dual-music-start-val").textContent = formatMinSec(state.dualMusicStartOffset);
-  dropSlider.value = state.dualDropTime.toFixed(1);
-  $("dual-drop-val").textContent = `${state.dualDropTime.toFixed(1)}s`;
+  const synced = syncDualTimingUI({
+    durationSec: dur,
+    musicStartOffset: sliced.musicStartOffset,
+    musicDurationSec: state.musicAudio?.duration ?? 0,
+    dropTimeInClip: sliced.dropTime,
+    kickCount: state.dualKickTimes.length,
+    hasMusic: Boolean(state.musicAudio),
+  });
+  state.dualMusicStartOffset = synced.musicStartOffset;
+  state.dualDropTime = synced.dropTimeInClip;
 
   const cands = analysis.dropCandidates;
   const nextBtn = $("btn-dual-next-drop");
@@ -1063,7 +1152,6 @@ function applyDualWindowFromOffset(offsetSec: number, preferredGlobalDrop?: numb
     nextBtn.classList.add("hidden");
   }
 
-  $("dual-beat-info").textContent = `${state.dualKickTimes.length} nhịp trống · Cao trào ${state.dualDropTime.toFixed(1)}s`;
   regenerateTemplatesForCurrentMusic();
 }
 
@@ -1265,10 +1353,12 @@ function syncAudioLoadedUI(name: string): void {
   state.dualDurationMode = smart.mode;
   state.dualCustomDurationSec = smart.clipDurationSec;
 
+  $("audio-dropzone").classList.remove("error");
   $("audio-dropzone").classList.add("loaded");
   $("audio-label").textContent = name;
   $("audio-meta").textContent = `Đoạn hay nhất từ ${state.musicStartSec.toFixed(1)}s (${dur.toFixed(1)}s)`;
 
+  $("dual-audio-dropzone").classList.remove("error");
   $("dual-audio-dropzone").classList.add("loaded");
   $("dual-audio-label").textContent = name;
   $("dual-audio-meta").textContent =
@@ -1299,6 +1389,22 @@ async function decodeAndLoadMusicBuffer(
   if (!buf) throw new Error("Không tìm thấy âm thanh hợp lệ trong file.");
   state.musicAudio = buf;
   state.musicSourceFile = file;
+  if (state.musicObjectUrl) {
+    URL.revokeObjectURL(state.musicObjectUrl);
+    state.musicObjectUrl = null;
+  }
+  state.musicObjectUrl = URL.createObjectURL(file);
+  const previewAudioEl = getPreviewAudioEl();
+  if (previewAudioEl) {
+    previewAudioEl.src = state.musicObjectUrl;
+    previewAudioEl.preload = "auto";
+    previewAudioEl.muted = false;
+    try {
+      previewAudioEl.load();
+    } catch {
+      // ignore load() errors in test envs
+    }
+  }
   state.musicTracks = extRes.tracks;
   state.musicAudibleIndices = extRes.audibleTrackIndices;
   state.musicSelectedTrack = extRes.selectedTrackIndex;
@@ -1476,8 +1582,37 @@ async function handleAudioFile(file: File): Promise<void> {
     setProgress(100, `Đã tự dựng kho mẫu cho ${file.name}`);
     showToast("Đã phân tích nhịp trống & dựng xong các mẫu phù hợp!");
   } catch (err) {
+    const errMsg = (err as Error).message || "Không đọc được file nhạc này.";
+    state.musicAudio = null;
+    state.dualFullAnalysis = null;
+    state.dualKickTimes = [];
+    if (state.musicObjectUrl) {
+      URL.revokeObjectURL(state.musicObjectUrl);
+      state.musicObjectUrl = null;
+    }
+    const audioEl = getPreviewAudioEl();
+    if (audioEl) {
+      audioEl.pause();
+      audioEl.removeAttribute("src");
+    }
+    $("dual-audio-dropzone").classList.remove("loaded");
+    $("dual-audio-dropzone").classList.add("error");
+    $("dual-audio-label").textContent = file.name;
+    $("dual-audio-meta").textContent = errMsg;
+    $("audio-dropzone").classList.remove("loaded");
+    $("audio-dropzone").classList.add("error");
+    $("audio-meta").textContent = errMsg;
+    syncDualTimingUI({
+      durationSec: state.dualDurationSec,
+      musicStartOffset: 0,
+      musicDurationSec: 0,
+      dropTimeInClip: state.dualDropTime,
+      kickCount: 0,
+      hasMusic: false,
+      errorMessage: errMsg,
+    });
     setProgress(0, "Lỗi đọc nhạc");
-    showToast((err as Error).message, true);
+    showToast(errMsg, true);
   }
 }
 
@@ -1722,6 +1857,7 @@ function populateColorSelects(): void {
 function wireEvents(): void {
   populateColorSelects();
   applyPersistedSettings();
+  syncSettingsDrawerScope();
 
   $("mode-tab-templates").addEventListener("click", () => switchScreen("templates"));
   $("mode-tab-editor").addEventListener("click", () => switchScreen("editor"));
@@ -1757,6 +1893,31 @@ function wireEvents(): void {
   });
 
   $("btn-quick-audition").addEventListener("click", () => {
+    configureIosPlaybackAudioSession();
+    const audioEl = getPreviewAudioEl();
+    if (audioEl && state.musicObjectUrl) {
+      if (!audioEl.paused && !state.dualPlay) {
+        audioEl.pause();
+        $("btn-quick-audition").innerHTML = "&#9654; Nghe thử";
+        return;
+      }
+      stopDualPreview();
+      const audioDur = Math.max(0.1, state.musicAudio?.duration || audioEl.duration || 30);
+      audioEl.muted = false;
+      audioEl.volume = Math.max(0, Math.min(1, Number($<HTMLInputElement>("dual-vol-music").value) / 100));
+      try {
+        audioEl.currentTime = state.dualMusicStartOffset % audioDur;
+      } catch {
+        // ignore before metadata loaded
+      }
+      const p = audioEl.play();
+      if (p && typeof p.catch === "function") p.catch(() => {});
+      $("btn-quick-audition").textContent = "Dừng nghe";
+      audioEl.onended = () => {
+        $("btn-quick-audition").innerHTML = "&#9654; Nghe thử";
+      };
+      return;
+    }
     if (!state.musicAudio) return;
     if (state.auditionAudio) {
       try {
@@ -1868,11 +2029,20 @@ function wireEvents(): void {
     });
   });
   $("dual-custom-duration").addEventListener("input", () => {
-    stopDualPreview();
-    state.dualDurationMode = "custom";
-    state.dualCustomDurationSec = Number($<HTMLInputElement>("dual-custom-duration").value) || 20;
-    persistCurrentSettings();
-    recomputeDualDurationAndBeats();
+    $("dual-custom-duration-val").textContent = `${Number($<HTMLInputElement>("dual-custom-duration").value).toFixed(1)}s`;
+  });
+  bindDebouncedRangeSlider($<HTMLInputElement>("dual-custom-duration"), {
+    debounceMs: 120,
+    onPreviewLabel: (v) => {
+      $("dual-custom-duration-val").textContent = `${v.toFixed(1)}s`;
+    },
+    onCommit: (v) => {
+      stopDualPreview();
+      state.dualDurationMode = "custom";
+      state.dualCustomDurationSec = v || 20;
+      persistCurrentSettings();
+      recomputeDualDurationAndBeats();
+    },
   });
   $("btn-dual-next-drop").addEventListener("click", () => {
     stopDualPreview();
@@ -1917,9 +2087,25 @@ function wireEvents(): void {
   dualCanvas.addEventListener("pointercancel", endDrag);
 
   $("btn-dual-play").addEventListener("click", startDualPreview);
-  $<HTMLInputElement>("dual-seek-bar").addEventListener("input", () => {
-    stopDualPreview();
-    renderDualPreviewFrame(Number($<HTMLInputElement>("dual-seek-bar").value));
+  bindDebouncedRangeSlider($<HTMLInputElement>("dual-seek-bar"), {
+    debounceMs: 120,
+    onPreviewLabel: (v) => {
+      stopDualPreview();
+      $("timecode-text").textContent = `${formatShortMMSS(v)} / ${formatShortMMSS(timelineStore.getProject().durationSec)}`;
+    },
+    onCommit: (v) => {
+      stopDualPreview();
+      renderDualPreviewFrame(v);
+      const audioEl = getPreviewAudioEl();
+      if (audioEl && state.musicObjectUrl) {
+        const audioDur = Math.max(0.1, state.musicAudio?.duration || audioEl.duration || 30);
+        try {
+          audioEl.currentTime = (timelineStore.getProject().audioTrack.musicStartOffset + v) % audioDur;
+        } catch {
+          // ignore
+        }
+      }
+    },
   });
 
   const setCompare = (active: boolean) => {
@@ -1950,8 +2136,15 @@ function wireEvents(): void {
   const advDrawer = $("advanced-drawer");
   const capModal = $("caption-modal");
   const tplModal = $("save-template-modal");
-  $("btn-open-settings").addEventListener("click", () => advDrawer.classList.remove("hidden"));
-  $("btn-open-advanced-hl").addEventListener("click", () => advDrawer.classList.remove("hidden"));
+  const openSettingsDrawer = () => {
+    stopDualPreview();
+    const srcVid = $<HTMLVideoElement>("source-video");
+    if (!srcVid.paused) srcVid.pause();
+    syncSettingsDrawerScope();
+    advDrawer.classList.remove("hidden");
+  };
+  $("btn-open-settings").addEventListener("click", openSettingsDrawer);
+  $("btn-open-advanced-hl").addEventListener("click", openSettingsDrawer);
   $("btn-close-advanced").addEventListener("click", () => advDrawer.classList.add("hidden"));
   advDrawer.addEventListener("click", (e) => {
     if (e.target === advDrawer) advDrawer.classList.add("hidden");
@@ -2055,40 +2248,112 @@ function wireEvents(): void {
     $("lut-filename").textContent = parsed.title;
     renderCurrentVideoFrame();
   });
-  $("color-intensity").addEventListener("input", () => {
-    $("color-intensity-val").textContent = `${$<HTMLInputElement>("color-intensity").value}%`;
-    persistCurrentSettings();
-    renderCurrentVideoFrame();
+  bindDebouncedRangeSlider($<HTMLInputElement>("color-intensity"), {
+    debounceMs: 120,
+    onPreviewLabel: (v) => {
+      $("color-intensity-val").textContent = `${Math.round(v)}%`;
+    },
+    onCommit: () => {
+      persistCurrentSettings();
+      renderCurrentVideoFrame();
+    },
   });
-  $("dual-vol-music").addEventListener("input", () => {
-    const v = $<HTMLInputElement>("dual-vol-music").value;
-    $("dual-vol-music-val").textContent = `${v}%`;
-    const p = timelineStore.getProject();
-    p.audioTrack.volume = Number(v) / 100;
-    persistCurrentSettings();
+  bindDebouncedRangeSlider($<HTMLInputElement>("dual-color-intensity"), {
+    debounceMs: 120,
+    onPreviewLabel: (v) => {
+      $("dual-color-intensity-val").textContent = `${Math.round(v)}%`;
+    },
+    onCommit: (v) => {
+      const p = timelineStore.getProject();
+      if (p.mediaClips[0]) p.mediaClips[0].colorIntensity = v / 100;
+      persistCurrentSettings();
+      renderDualPreviewFrame();
+    },
   });
-  $("dual-music-start").addEventListener("input", () => {
-    applyDualWindowFromOffset(Number($<HTMLInputElement>("dual-music-start").value));
+  bindDebouncedRangeSlider($<HTMLInputElement>("dual-flash-pct"), {
+    debounceMs: 120,
+    onPreviewLabel: (v) => {
+      $("dual-flash-pct-val").textContent = `${Math.round(v)}%`;
+    },
+    onCommit: (v) => {
+      state.dualFlashPercent = Math.max(0, Math.min(40, Math.round(v)));
+      const p = timelineStore.getProject();
+      p.flashIntensity = state.dualFlashPercent / 100;
+      persistCurrentSettings();
+      renderDualPreviewFrame();
+    },
   });
-  $("dual-drop-time").addEventListener("input", () => {
-    const val = Number($<HTMLInputElement>("dual-drop-time").value);
-    $("dual-drop-val").textContent = `${val.toFixed(1)}s`;
-    state.dualDropTime = val;
-    if (state.dualFullAnalysis?.workMono && state.dualFullAnalysis.workSampleRate) {
-      const sr = state.dualFullAnalysis.workSampleRate;
-      const i0 = Math.max(0, Math.floor(state.dualMusicStartOffset * sr));
-      const i1 = Math.min(state.dualFullAnalysis.workMono.length, Math.ceil((state.dualMusicStartOffset + state.dualDurationSec) * sr));
-      const slice = state.dualFullAnalysis.workMono.subarray(i0, Math.max(i0 + 512, i1));
-      const q = buildQuantizedKickGrid(slice, sr, {
-        dropTime: val,
-        clipDurationSec: state.dualDurationSec,
-        beatDensity: state.dualBeatDensity,
+  bindDebouncedRangeSlider($<HTMLInputElement>("dual-vol-music"), {
+    debounceMs: 120,
+    onPreviewLabel: (v) => {
+      $("dual-vol-music-val").textContent = `${Math.round(v)}%`;
+      const audioEl = getPreviewAudioEl();
+      if (audioEl) audioEl.volume = Math.max(0, Math.min(1, v / 100));
+    },
+    onCommit: (v) => {
+      const p = timelineStore.getProject();
+      p.audioTrack.volume = v / 100;
+      persistCurrentSettings();
+    },
+  });
+  bindDebouncedRangeSlider($<HTMLInputElement>("dual-music-start"), {
+    debounceMs: 120,
+    onPreviewLabel: (v) => {
+      $("dual-music-start-val").textContent = formatMinSec(v);
+    },
+    onCommit: (v) => {
+      applyDualWindowFromOffset(v);
+      const audioEl = getPreviewAudioEl();
+      if (audioEl && audioEl.paused && state.musicObjectUrl) {
+        try {
+          audioEl.currentTime = state.dualMusicStartOffset;
+        } catch {
+          // ignore
+        }
+      }
+    },
+  });
+  bindDebouncedRangeSlider($<HTMLInputElement>("dual-drop-time"), {
+    debounceMs: 120,
+    onPreviewLabel: (v) => {
+      const lbl = `${v.toFixed(1)}s`;
+      $("dual-drop-val").textContent = lbl;
+      $("dual-climax-badge").textContent = `Cao trào ${lbl}`;
+    },
+    onCommit: (val) => {
+      const synced = syncDualTimingUI({
+        durationSec: state.dualDurationSec,
+        musicStartOffset: state.dualMusicStartOffset,
+        musicDurationSec: state.musicAudio?.duration ?? 0,
+        dropTimeInClip: val,
+        kickCount: state.dualKickTimes.length,
+        hasMusic: Boolean(state.musicAudio),
       });
-      state.dualBpm = q.bpm;
-      state.dualPhoto1KeyTimes = q.motionGridTimes;
-      state.dualKickTimes = q.kickTimes;
-    }
-    regenerateTemplatesForCurrentMusic();
+      state.dualDropTime = synced.dropTimeInClip;
+      if (state.dualFullAnalysis?.workMono && state.dualFullAnalysis.workSampleRate) {
+        const sr = state.dualFullAnalysis.workSampleRate;
+        const i0 = Math.max(0, Math.floor(state.dualMusicStartOffset * sr));
+        const i1 = Math.min(state.dualFullAnalysis.workMono.length, Math.ceil((state.dualMusicStartOffset + state.dualDurationSec) * sr));
+        const slice = state.dualFullAnalysis.workMono.subarray(i0, Math.max(i0 + 512, i1));
+        const q = buildQuantizedKickGrid(slice, sr, {
+          dropTime: state.dualDropTime,
+          clipDurationSec: state.dualDurationSec,
+          beatDensity: state.dualBeatDensity,
+        });
+        state.dualBpm = q.bpm;
+        state.dualPhoto1KeyTimes = q.motionGridTimes;
+        state.dualKickTimes = q.kickTimes;
+      }
+      syncDualTimingUI({
+        durationSec: state.dualDurationSec,
+        musicStartOffset: state.dualMusicStartOffset,
+        musicDurationSec: state.musicAudio?.duration ?? 0,
+        dropTimeInClip: state.dualDropTime,
+        kickCount: state.dualKickTimes.length,
+        hasMusic: Boolean(state.musicAudio),
+      });
+      regenerateTemplatesForCurrentMusic();
+    },
   });
   ["aspect-mode", "toggle-safezone", "impact-mode", "quality-preset", "loop-short-music", "dual-quality"].forEach((id) => {
     $(id).addEventListener("change", () => {

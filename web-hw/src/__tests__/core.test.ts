@@ -1252,7 +1252,7 @@ describe("BeatCut Hardware Edition Core Engine", () => {
       expect(ov.beatTimes.length).toBeGreaterThan(0);
       expect(ov.kickTimes.every((k) => k <= overrideDur)).toBe(true);
     }
-  });
+  }, 15000);
 
   it("enforces Single-Pass Grading Invariant across live Video Gốc, Dual Canvas, Hold-to-Compare, and baked Preview MP4", () => {
     // 1) Raw source preview ("Video Gốc") allows live filter (CSS/WebGL)

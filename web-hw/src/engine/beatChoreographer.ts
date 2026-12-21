@@ -249,6 +249,96 @@ export interface QuantizedKickGridOptions {
  * - Max +-18ms micro-snap to nearest true kick flux peak
  * - Emits slow 2-beat motionGridTimes[] (~0.85-1.05s) for calm Photo 1 drift
  */
+function computeMonoRms(mono: Float32Array): number {
+  if (mono.length === 0) return 0;
+  let sumSq = 0;
+  let count = 0;
+  const stride = Math.max(1, Math.floor(mono.length / 20000));
+  for (let i = 0; i < mono.length; i += stride) {
+    const v = Number.isFinite(mono[i]) ? mono[i] : 0;
+    sumSq += v * v;
+    count++;
+  }
+  return Math.sqrt(sumSq / Math.max(1, count));
+}
+
+function detectFallbackEnergyBeats(
+  mono: Float32Array,
+  sampleRate: number,
+  cutT: number,
+  dur: number,
+  step: number
+): number[] {
+  const sr = Math.max(8000, sampleRate);
+  const frameLen = Math.max(64, Math.round(0.02 * sr));
+  const frameDt = frameLen / sr;
+  const maxSamples = Math.min(mono.length, Math.ceil(dur * sr));
+  const nFrames = Math.floor(maxSamples / frameLen);
+  if (nFrames < 6) return [];
+
+  const rmsEnv = new Float32Array(nFrames);
+  const fluxEnv = new Float32Array(nFrames);
+  let maxRms = 1e-6;
+  let maxFlux = 1e-6;
+  for (let f = 0; f < nFrames; f++) {
+    const s0 = f * frameLen;
+    let sq = 0;
+    for (let i = 0; i < frameLen; i++) {
+      const v = Number.isFinite(mono[s0 + i]) ? mono[s0 + i] : 0;
+      sq += v * v;
+    }
+    rmsEnv[f] = Math.sqrt(sq / frameLen);
+    if (rmsEnv[f] > maxRms) maxRms = rmsEnv[f];
+    if (f > 0) {
+      fluxEnv[f] = Math.max(0, rmsEnv[f] - rmsEnv[f - 1]);
+      if (fluxEnv[f] > maxFlux) maxFlux = fluxEnv[f];
+    }
+  }
+
+  const beats: number[] = [];
+  const minGap = 0.25;
+  const winHalf = Math.max(6, Math.round(0.45 / frameDt));
+  for (let f = 1; f < nFrames - 1; f++) {
+    const t = f * frameDt;
+    if (t < 0.05 || t > dur - 0.05) continue;
+    if (fluxEnv[f] < fluxEnv[f - 1] || fluxEnv[f] <= fluxEnv[f + 1]) continue;
+    if (rmsEnv[f] < 0.16 * maxRms) continue;
+    let sum = 0;
+    let cnt = 0;
+    for (let k = Math.max(0, f - winHalf); k <= Math.min(nFrames - 1, f + winHalf); k++) {
+      sum += fluxEnv[k];
+      cnt++;
+    }
+    const localMean = sum / Math.max(1, cnt);
+    if (fluxEnv[f] > Math.max(0.06 * maxFlux, localMean * 1.25)) {
+      const tRound = Number(t.toFixed(3));
+      if (beats.length === 0 || tRound - beats[beats.length - 1] >= minGap) {
+        beats.push(tRound);
+      }
+    }
+  }
+
+  if (beats.length > 0) return beats;
+
+  // Steady audible track with weak transients: anchor quantized grid points above RMS floor to cutT
+  const floor = Math.max(0.008, 0.25 * maxRms);
+  const safeStep = Math.max(0.32, Math.min(0.62, step));
+  const kStart = Math.ceil((0.05 - cutT) / safeStep);
+  const kEnd = Math.floor((dur - 0.05 - cutT) / safeStep);
+  for (let k = kStart; k <= kEnd; k++) {
+    const gt = cutT + k * safeStep;
+    if (gt < 0.05 || gt > dur - 0.05) continue;
+    const f = Math.min(nFrames - 1, Math.max(0, Math.round(gt / frameDt)));
+    if (rmsEnv[f] >= floor) {
+      const tRound = Number(gt.toFixed(3));
+      if (beats.length === 0 || tRound - beats[beats.length - 1] >= minGap) {
+        beats.push(tRound);
+      }
+    }
+  }
+  return beats;
+}
+
 export function buildQuantizedKickGrid(
   mono: Float32Array,
   sampleRate: number,
@@ -310,7 +400,9 @@ export function buildQuantizedKickGrid(
   const motionGridTimes = [0, ...mRev.reverse(), cutT];
 
   if (!env || env.p95KickEnergy < 0.025 || env.p95Flux <= 1e-6) {
-    return { bpm, beatPeriodSec: Number(step.toFixed(4)), kickTimes: [], motionGridTimes };
+    const fallbackKicks =
+      computeMonoRms(mono) > 0.01 ? detectFallbackEnergyBeats(mono, sampleRate, cutT, dur, step) : [];
+    return { bpm, beatPeriodSec: Number(step.toFixed(4)), kickTimes: fallbackKicks, motionGridTimes };
   }
 
   const { hopDt, nFrames, kickRms, kickRms40, midRms40, kickFlux, p95KickEnergy, p95Flux } = env;
@@ -388,6 +480,16 @@ export function buildQuantizedKickGrid(
     if (kickTimes.length === 0 || finalT - kickTimes[kickTimes.length - 1] >= 0.16) {
       kickTimes.push(finalT);
     }
+  }
+
+  if (kickTimes.length === 0 && computeMonoRms(mono) > 0.01) {
+    const fallbackKicks = detectFallbackEnergyBeats(mono, sampleRate, cutT, dur, step);
+    return {
+      bpm,
+      beatPeriodSec: Number(step.toFixed(4)),
+      kickTimes: fallbackKicks,
+      motionGridTimes,
+    };
   }
 
   return {

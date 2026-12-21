@@ -251,6 +251,7 @@
 
         <div class="viewport" id="viewport">
           <video id="source-video" playsinline webkit-playsinline muted hidden></video>
+          <audio id="preview-music-audio" playsinline webkit-playsinline preload="auto" style="display:none"></audio>
           <canvas id="preview-canvas" class="hidden" title="Nhấn giữ để xem video gốc"></canvas>
           <canvas id="dual-preview-canvas" width="540" height="960"></canvas>
           <video id="exported-video" controls playsinline webkit-playsinline class="hidden"></video>
@@ -411,7 +412,7 @@
         <button id="btn-close-advanced" class="btn btn-ghost btn-xs" type="button">&times; Đóng</button>
       </div>
       <div class="modal-body">
-        <div class="adv-section">
+        <div class="adv-section" data-settings-scope="photo">
           <span class="step-title">Chất Lượng &amp; Nhạc</span>
           <div class="field-grid">
             <div>
@@ -445,11 +446,11 @@
             <input type="range" id="dual-vol-music" min="0" max="150" value="100" />
             <span id="dual-vol-music-val">100%</span>
           </div>
-          <label class="toggle-row" for="loop-short-music"><input type="checkbox" id="loop-short-music" checked /><span>Tự lặp nếu nhạc ngắn hơn video</span></label>
+          <label class="toggle-row mobile-hide-secondary" for="loop-short-music"><input type="checkbox" id="loop-short-music" checked /><span>Tự lặp nếu nhạc ngắn hơn video</span></label>
           <span class="dz-sub" id="dual-beat-info">Chưa nạp nhạc</span>
         </div>
 
-        <div class="adv-section">
+        <div class="adv-section" data-settings-scope="photo">
           <span class="step-title">Tùy Chọn Màu &amp; Ảnh</span>
           <label class="field-label" for="dual-color-filter">Tông màu mặc định</label>
           <select id="dual-color-filter" class="input-select"></select>
@@ -458,21 +459,21 @@
             <input type="range" id="dual-color-intensity" min="0" max="100" value="85" />
             <span id="dual-color-intensity-val">85%</span>
           </div>
-          <div id="custom-lut-row" class="toolbar-inline hidden">
+          <div id="custom-lut-row" class="toolbar-inline hidden mobile-hide-secondary">
             <input type="file" id="lut-input" accept=".cube" hidden />
             <button id="btn-pick-lut" class="btn btn-ghost btn-xs" type="button">Chọn file màu ngoài</button>
             <span id="lut-filename" class="dz-sub">Chưa chọn</span>
           </div>
-          <div class="slider-row">
+          <div class="slider-row mobile-hide-secondary">
             <span>Độ nháy theo nhịp</span>
             <input type="range" id="dual-flash-pct" min="0" max="40" step="1" value="19" />
             <span id="dual-flash-pct-val">19%</span>
           </div>
-          <label class="toggle-row" for="dual-p2-clean"><input type="checkbox" id="dual-p2-clean" checked /><span>Ảnh sau giữ màu gốc rõ nét</span></label>
-          <label class="toggle-row" for="dual-p2-tilt"><input type="checkbox" id="dual-p2-tilt" checked /><span>Ảnh sau nghiêng nhẹ theo nhịp</span></label>
-          <label class="toggle-row" for="dual-vignette"><input type="checkbox" id="dual-vignette" checked /><span>Tối 4 góc nhẹ</span></label>
-          <label class="toggle-row" for="fx-light-leak"><input type="checkbox" id="fx-light-leak" checked /><span>Cháy phim cam mở đầu</span></label>
-          <label class="toggle-row" for="fx-dust"><input type="checkbox" id="fx-dust" checked /><span>Hạt bụi lấp lánh</span></label>
+          <label class="toggle-row mobile-hide-secondary" for="dual-p2-clean"><input type="checkbox" id="dual-p2-clean" checked /><span>Ảnh sau giữ màu gốc rõ nét</span></label>
+          <label class="toggle-row mobile-hide-secondary" for="dual-p2-tilt"><input type="checkbox" id="dual-p2-tilt" checked /><span>Ảnh sau nghiêng nhẹ theo nhịp</span></label>
+          <label class="toggle-row mobile-hide-secondary" for="dual-vignette"><input type="checkbox" id="dual-vignette" checked /><span>Tối 4 góc nhẹ</span></label>
+          <label class="toggle-row mobile-hide-secondary" for="fx-light-leak"><input type="checkbox" id="fx-light-leak" checked /><span>Cháy phim cam mở đầu</span></label>
+          <label class="toggle-row mobile-hide-secondary" for="fx-dust"><input type="checkbox" id="fx-dust" checked /><span>Hạt bụi lấp lánh</span></label>
 
           <!-- Hidden compatibility selects kept cleanly inside closed settings modal -->
           <select id="dual-archetype" class="hidden">
@@ -500,7 +501,7 @@
           </select>
         </div>
 
-        <div class="adv-section">
+        <div class="adv-section" data-settings-scope="highlight">
           <span class="step-title">Cắt Highlight Nâng Cao</span>
           <div class="field-grid">
             <div>
@@ -510,7 +511,7 @@
                 <option value="1080p_original">Gốc / 1080p</option>
               </select>
             </div>
-            <div>
+            <div class="mobile-hide-secondary">
               <label class="field-label" for="impact-mode">Hiệu ứng chuyển đoạn</label>
               <select id="impact-mode" class="input-select">
                 <option value="none" selected>Tắt</option>
@@ -519,12 +520,12 @@
               </select>
             </div>
           </div>
-          <div id="pan-x-row" class="slider-row hidden">
+          <div id="pan-x-row" class="slider-row hidden mobile-hide-secondary">
             <span>Dịch khung ngang</span>
             <input type="range" id="pan-x" min="-100" max="100" value="0" />
             <span id="pan-x-val">0%</span>
           </div>
-          <label class="toggle-row" for="toggle-safezone"><input type="checkbox" id="toggle-safezone" /><span>Hiện khung an toàn TikTok</span></label>
+          <label class="toggle-row mobile-hide-secondary" for="toggle-safezone"><input type="checkbox" id="toggle-safezone" /><span>Hiện khung an toàn TikTok</span></label>
           <div class="slider-row">
             <span>Âm lượng Game</span>
             <input type="range" id="vol-game" min="0" max="150" value="35" />
@@ -555,7 +556,7 @@
           </div>
         </div>
 
-        <div class="adv-section">
+        <div class="adv-section mobile-hide-secondary" data-settings-scope="photo">
           <span class="step-title">Trợ Lý AI &amp; Tự Nghe Nhạc Viết Chữ</span>
           <div id="ai-preset-bar" class="ai-preset-bar">
             <button type="button" class="btn btn-ghost btn-xs active" data-ai-preset="flash">Nhanh</button>

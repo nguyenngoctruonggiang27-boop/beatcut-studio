@@ -1694,6 +1694,16 @@
     updatePanAndSafeZoneUI();
   }
 
+  function syncPcSettingsScope() {
+    const isHL = appState.activeMode === "highlight";
+    document.querySelectorAll("#settings-modal [data-settings-scope='photo']").forEach((el) => {
+      el.classList.toggle("hidden", isHL);
+    });
+    document.querySelectorAll("#settings-modal [data-settings-scope='highlight']").forEach((el) => {
+      el.classList.toggle("hidden", !isHL);
+    });
+  }
+
   function switchPcMode(mode) {
     if (appState.activeMode === mode) return;
     stopDualPreview();
@@ -1723,6 +1733,7 @@
     $("main-transport-bar")?.classList.toggle("hidden", isEd);
     $("dual-stage-cta-group")?.classList.toggle("hidden", isHL);
     $("timeline-dock")?.classList.toggle("hidden", !isHL);
+    syncPcSettingsScope();
 
     if (isEd) pcRenderEditorAll();
     switchStageTab(appState.activeTab === "preview" && appState.previewUrl ? "preview" : "source");
@@ -2954,40 +2965,62 @@
       applyDualWindowFromOffset(cand.musicStartOffset, cand.globalDropTime);
       showToast(`Đã chuyển sang ${cand.label}`);
     });
+    let musicStartCommitTimer = null;
     $("dual-music-start").addEventListener("input", () => {
-      stopDualPreview();
-      applyDualWindowFromOffset(Number($("dual-music-start").value));
-    });
-    $("dual-drop-time").addEventListener("input", () => {
-      stopDualPreview();
-      appState.dualDropTime = Number($("dual-drop-time").value);
-      $("dual-drop-val").textContent = `${appState.dualDropTime.toFixed(1)}s`;
+      const v = Number($("dual-music-start").value);
       const hw = window.BeatCutDualHW;
-      const pickFn = hw?.pickMusicKeyframes || hw?.buildBpmBeatGrid;
-      if (pickFn) {
-        const g = pickFn(
-          appState.dualFullAnalysis
-            ? appState.dualFullAnalysis.allBeatTimes
-                .filter((b) => b >= appState.dualMusicStartOffset + 0.1 && b <= appState.dualMusicStartOffset + appState.dualDurationSec - 0.1)
-                .map((b) => Number((b - appState.dualMusicStartOffset).toFixed(3)))
-            : appState.dualBeatTimes,
-          appState.dualDropTime,
-          appState.dualDurationSec,
-          appState.dualFullAnalysis?.onsetEnv || appState.dualFullAnalysis?.bassFluxEnv,
-          appState.dualFullAnalysis?.envFrameDt || 0.02,
-          appState.dualMusicStartOffset,
-          appState.dualBeatDensity
-        );
-        appState.dualBpm = g.bpm;
-        appState.dualPhoto1KeyTimes = g.photo1KeyTimes;
-        appState.dualPhoto2BeatTimes = g.photo2BeatTimes;
-        appState.dualBeatTimes = g.beatTimes;
-        setText("dual-climax-badge", `Cao trào ${appState.dualDropTime.toFixed(1)}s`);
-        setText("dual-beat-info", formatDualBeatSummary());
-        pcSyncUserTemplatesAndGallery();
-      }
-      renderDualPreviewFrame(appState.dualDropTime);
+      setText("dual-music-start-val", hw?.formatMinSec ? hw.formatMinSec(v) : `${v.toFixed(1)}s`);
     });
+    $("dual-music-start").addEventListener("change", () => {
+      if (musicStartCommitTimer) clearTimeout(musicStartCommitTimer);
+      musicStartCommitTimer = setTimeout(() => {
+        musicStartCommitTimer = null;
+        stopDualPreview();
+        applyDualWindowFromOffset(Number($("dual-music-start").value));
+      }, 120);
+    });
+    let dropCommitTimer = null;
+    const commitPcDropTime = () => {
+      if (dropCommitTimer) clearTimeout(dropCommitTimer);
+      dropCommitTimer = setTimeout(() => {
+        dropCommitTimer = null;
+        stopDualPreview();
+        const dropVal = Number($("dual-drop-time").value);
+        appState.dualDropTime = dropVal;
+        setText("dual-drop-val", `${dropVal.toFixed(1)}s`);
+        setText("dual-climax-badge", `Cao trào ${dropVal.toFixed(1)}s`);
+        const hw = window.BeatCutDualHW;
+        const pickFn = hw?.pickMusicKeyframes || hw?.buildBpmBeatGrid;
+        if (pickFn) {
+          const g = pickFn(
+            appState.dualFullAnalysis
+              ? appState.dualFullAnalysis.allBeatTimes
+                  .filter((b) => b >= appState.dualMusicStartOffset + 0.1 && b <= appState.dualMusicStartOffset + appState.dualDurationSec - 0.1)
+                  .map((b) => Number((b - appState.dualMusicStartOffset).toFixed(3)))
+              : appState.dualBeatTimes,
+            appState.dualDropTime,
+            appState.dualDurationSec,
+            appState.dualFullAnalysis?.onsetEnv || appState.dualFullAnalysis?.bassFluxEnv,
+            appState.dualFullAnalysis?.envFrameDt || 0.02,
+            appState.dualMusicStartOffset,
+            appState.dualBeatDensity
+          );
+          appState.dualBpm = g.bpm;
+          appState.dualPhoto1KeyTimes = g.photo1KeyTimes;
+          appState.dualPhoto2BeatTimes = g.photo2BeatTimes;
+          appState.dualBeatTimes = g.beatTimes;
+          setText("dual-beat-info", formatDualBeatSummary());
+        }
+        pcSyncUserTemplatesAndGallery();
+        renderDualPreviewFrame(appState.dualCurrentTimeSec);
+      }, 120);
+    };
+    $("dual-drop-time").addEventListener("input", () => {
+      const v = Number($("dual-drop-time").value);
+      setText("dual-drop-val", `${v.toFixed(1)}s`);
+      setText("dual-climax-badge", `Cao trào ${v.toFixed(1)}s`);
+    });
+    $("dual-drop-time").addEventListener("change", commitPcDropTime);
     $("dual-vol-music").addEventListener("input", () => {
       const v = $("dual-vol-music").value;
       $("dual-vol-music-val").textContent = `${v}%`;
@@ -3209,7 +3242,11 @@
     $("btn-mobile-export")?.addEventListener("click", exportPreview);
     $("btn-save-video")?.addEventListener("click", saveVideoToDevice);
     $("btn-mobile-save")?.addEventListener("click", saveVideoToDevice);
-    $("btn-open-advanced-hl")?.addEventListener("click", () => $("settings-modal")?.classList.remove("hidden"));
+    $("btn-open-advanced-hl")?.addEventListener("click", () => {
+      stopDualPreview();
+      syncPcSettingsScope();
+      $("settings-modal")?.classList.remove("hidden");
+    });
 
     $("watch-toggle").addEventListener("change", async () => {
       try {
@@ -3230,6 +3267,8 @@
 
     // Settings + Tunnel QR + PIN
     $("btn-settings").addEventListener("click", async () => {
+      stopDualPreview();
+      syncPcSettingsScope();
       $("settings-modal").classList.remove("hidden");
       if (health.mode !== "cloud" && !health.is_external) {
         const st = await apiJson("/api/tunnel/status").catch(() => null);

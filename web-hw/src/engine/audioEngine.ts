@@ -517,10 +517,26 @@ export async function decodeAudioBufferFromArrayBuffer(rawBuf: ArrayBuffer): Pro
     window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
 
   const copy = rawBuf.slice(0);
+  const decodeWithCtx = (ctx: BaseAudioContext): Promise<AudioBuffer> =>
+    new Promise<AudioBuffer>((resolve, reject) => {
+      try {
+        const p = ctx.decodeAudioData(
+          copy.slice(0),
+          (decoded) => resolve(decoded),
+          (err) => reject(err || new Error("Không giải mã được track âm thanh."))
+        );
+        if (p && typeof p.then === "function") {
+          p.then(resolve, reject);
+        }
+      } catch (err) {
+        reject(err);
+      }
+    });
+
   if (OfflineCtx) {
     try {
       const off = new OfflineCtx(2, 48000, 48000);
-      return await off.decodeAudioData(copy.slice(0));
+      return await decodeWithCtx(off);
     } catch {
       // Fallback to AudioContext
     }
@@ -528,7 +544,7 @@ export async function decodeAudioBufferFromArrayBuffer(rawBuf: ArrayBuffer): Pro
   if (!AudioCtx) throw new Error("Trình duyệt không hỗ trợ Web Audio API.");
   const ctx = new AudioCtx();
   try {
-    return await ctx.decodeAudioData(copy);
+    return await decodeWithCtx(ctx);
   } finally {
     await ctx.close().catch(() => {});
   }
@@ -740,6 +756,9 @@ export async function extractAudioFromMediaFile(
     pcApiBase?: string;
     sourceMediaId?: string;
     skipPcApi?: boolean;
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    mediabunnyLoader?: () => Promise<any>;
+    webAudioDecoder?: (file: File) => Promise<AudioBuffer | null>;
   }
 ): Promise<AudioExtractionResult> {
   const pcModeGlobal =
@@ -805,7 +824,7 @@ export async function extractAudioFromMediaFile(
 
   let mbFailureReason = "";
   try {
-    const mb = await import("mediabunny");
+    const mb = options?.mediabunnyLoader ? await options.mediabunnyLoader() : await import("mediabunny");
     const input = new mb.Input({
       formats: mb.ALL_FORMATS,
       source: new mb.BlobSource(file),
@@ -920,6 +939,10 @@ export async function extractAudioFromMediaFile(
       if (finalPcm.left.length <= 16) {
         throw new Error("Track âm thanh giải mã ra rỗng.");
       }
+      const finalStats = computeStereoRmsAndPeakDb(finalPcm.left, finalPcm.right);
+      if (finalStats.isSilent) {
+        throw new Error("Mediabunny trả về buffer rỗng hoặc im lặng.");
+      }
       const audioBuffer = stereoPcmToAudioBuffer(finalPcm);
       return {
         audioBuffer,
@@ -938,7 +961,9 @@ export async function extractAudioFromMediaFile(
 
   // Tier 3: Legacy Safari / missing AudioDecoder fallback
   try {
-    const legacyBuf = await decodeAudioFromFile(file);
+    const legacyBuf = options?.webAudioDecoder
+      ? await options.webAudioDecoder(file)
+      : await decodeAudioFromFile(file);
     if (legacyBuf && legacyBuf.length > 0) {
       const pcm = audioBufferToStereoPCM(legacyBuf);
       const stereoBuf = stereoPcmToAudioBuffer(pcm);
@@ -952,6 +977,7 @@ export async function extractAudioFromMediaFile(
         sourceEngine: "legacy_web_audio",
       };
     }
+    throw new Error("Không giải mã được dữ liệu âm thanh (buffer rỗng).");
   } catch (legacyErr) {
     const legacyMsg = legacyErr instanceof Error ? legacyErr.message : String(legacyErr);
     const ext = file.name.split(".").pop()?.toLowerCase() || "";
