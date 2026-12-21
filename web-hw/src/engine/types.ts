@@ -295,6 +295,8 @@ export interface ExportOptions {
   gameAudio: AudioBuffer | null;
   musicAudio: AudioBuffer | null;
   musicStartSec: number;
+  musicStartMode?: "auto" | "manual";
+  respectExactMusicStart?: boolean;
   gameVolume: number;
   musicVolume: number;
   gameAudioOffsetMs: number;
@@ -316,6 +318,8 @@ export interface DualPhotoExportOptions {
   bottomTransform: PhotoTransform;
   musicAudio: AudioBuffer | null;
   musicStartSec: number;
+  musicStartMode?: "auto" | "manual";
+  respectExactMusicStart?: boolean;
   musicVolume: number;
   loopShortMusic: boolean;
   forceFallbackAudio?: boolean;

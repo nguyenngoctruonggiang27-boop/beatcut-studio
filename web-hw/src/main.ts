@@ -75,6 +75,12 @@ import { playSfxPreview } from "./engine/sfxSynth";
 import { StudioEditorUI } from "./ui/studioEditorUi";
 import { syncDualTimingUI } from "./ui/timingSync";
 import { bindDebouncedRangeSlider } from "./ui/sliderDebounce";
+import {
+  formatManualLockLabel,
+  lockManualMusicStart,
+  resetMusicStartToAuto,
+  type MusicStartLockMode,
+} from "./ui/musicStartLock";
 import type {
   ArchetypeChoice,
   AspectMode,
@@ -147,6 +153,7 @@ interface AppState {
   musicSelectedTrack: number | "mix";
   musicScan: MusicScanResult | null;
   musicStartSec: number;
+  hlMusicLockMode: MusicStartLockMode;
   customLutContent: string | null;
   gpu: WebGL2ColorProcessor | null;
   splitGpu: PhotoMotionRenderer | null;
@@ -178,6 +185,7 @@ interface AppState {
   dualCustomDurationSec: number;
   dualCurrentTimeSec: number;
   dualMusicStartOffset: number;
+  dualMusicLockMode: MusicStartLockMode;
   dualBeatDensity: BeatDensity;
   dualFlashPercent: number;
   dualFullAnalysis: FullTrackDualAnalysis | null;
@@ -258,6 +266,7 @@ const state: AppState = {
   musicSelectedTrack: 0,
   musicScan: null,
   musicStartSec: 0,
+  hlMusicLockMode: "auto",
   customLutContent: null,
   gpu: null,
   splitGpu: null,
@@ -287,6 +296,7 @@ const state: AppState = {
   dualCustomDurationSec: 20.0,
   dualCurrentTimeSec: 0,
   dualMusicStartOffset: 0,
+  dualMusicLockMode: "auto",
   dualBeatDensity: "1x",
   dualFlashPercent: 19,
   dualFullAnalysis: null,
@@ -318,6 +328,20 @@ function configureIosPlaybackAudioSession(): void {
 
 function getPreviewAudioEl(): HTMLAudioElement | null {
   return document.getElementById("preview-music-audio") as HTMLAudioElement | null;
+}
+
+function syncMusicLockBadgesUI(): void {
+  const dualRow = document.getElementById("dual-music-lock-row");
+  const dualBadge = document.getElementById("dual-music-lock-badge");
+  const isDualManual = state.dualMusicLockMode === "manual";
+  if (dualRow) dualRow.classList.toggle("hidden", !isDualManual);
+  if (dualBadge && isDualManual) dualBadge.textContent = formatManualLockLabel(state.dualMusicStartOffset);
+
+  const hlRow = document.getElementById("hl-music-lock-row");
+  const hlBadge = document.getElementById("hl-music-lock-badge");
+  const isHlManual = state.hlMusicLockMode === "manual";
+  if (hlRow) hlRow.classList.toggle("hidden", !isHlManual);
+  if (hlBadge && isHlManual) hlBadge.textContent = formatManualLockLabel(state.musicStartSec);
 }
 
 function syncSettingsDrawerScope(): void {
@@ -657,7 +681,7 @@ function applyGeneratedTemplate(item: GeneratedTemplate, resetHistory = false): 
     : item.blueprint.name;
   const synced = syncDualTimingUI({
     durationSec: item.project.durationSec,
-    musicStartOffset: item.project.audioTrack.musicStartOffset,
+    musicStartOffset: state.dualMusicLockMode === "manual" ? state.dualMusicStartOffset : item.project.audioTrack.musicStartOffset,
     musicDurationSec: state.musicAudio?.duration ?? 0,
     dropTimeInClip: item.project.audioTrack.dropTime,
     kickCount: state.dualKickTimes.length,
@@ -667,6 +691,7 @@ function applyGeneratedTemplate(item: GeneratedTemplate, resetHistory = false): 
   state.dualMusicStartOffset = synced.musicStartOffset;
   item.project.audioTrack.dropTime = synced.dropTimeInClip;
   item.project.audioTrack.musicStartOffset = synced.musicStartOffset;
+  syncMusicLockBadgesUI();
 
   renderTemplateGallery();
   renderDualPreviewFrame(state.dualCurrentTimeSec);
@@ -1231,18 +1256,23 @@ function recomputeDualDurationAndBeats(): void {
     const analysis = analyzeFullTrackForDualPhoto(mono, state.musicAudio.sampleRate, dur);
     state.dualFullAnalysis = analysis;
     state.dualActiveCandIdx = 0;
-    const startMode = $<HTMLSelectElement>("dual-music-mode").value as DualMusicStartMode;
-    if (startMode === "auto_drop") {
-      const c0 = analysis.dropCandidates[0];
-      const useOffset =
-        state.musicAudio.duration < 30.0 && state.dualDurationMode === "full" ? 0 : c0.musicStartOffset;
-      applyDualWindowFromOffset(useOffset, c0.globalDropTime);
+    // Supreme Manual Lock: NEVER overwrite user's manual musicStartOffset during duration/template rebuilds
+    if (state.dualMusicLockMode === "manual") {
+      applyDualWindowFromOffset(state.dualMusicStartOffset);
     } else {
-      applyDualWindowFromOffset(0);
+      const startMode = $<HTMLSelectElement>("dual-music-mode").value as DualMusicStartMode;
+      if (startMode === "auto_drop") {
+        const c0 = analysis.dropCandidates[0];
+        const useOffset =
+          state.musicAudio.duration < 30.0 && state.dualDurationMode === "full" ? 0 : c0.musicStartOffset;
+        applyDualWindowFromOffset(useOffset, c0.globalDropTime);
+      } else {
+        applyDualWindowFromOffset(0);
+      }
     }
   } else {
     state.dualFullAnalysis = null;
-    applyDualWindowFromOffset(0);
+    applyDualWindowFromOffset(state.dualMusicLockMode === "manual" ? state.dualMusicStartOffset : 0);
   }
 }
 
@@ -1412,8 +1442,12 @@ async function decodeAndLoadMusicBuffer(
   const mono = audioBufferToMono(buf);
   const targetDur = state.track?.durationSec || 0;
   state.musicScan = scanMusicPCM(mono, buf.sampleRate, targetDur);
+  // Only reset manual locks when a BRAND NEW music file is loaded
+  state.dualMusicLockMode = "auto";
+  state.hlMusicLockMode = "auto";
   state.musicStartSec = state.musicScan.hypeDropStartSec;
   syncAudioLoadedUI(name);
+  syncMusicLockBadgesUI();
   renderMusicTrackPills();
 }
 
@@ -2302,7 +2336,12 @@ function wireEvents(): void {
       $("dual-music-start-val").textContent = formatMinSec(v);
     },
     onCommit: (v) => {
-      applyDualWindowFromOffset(v);
+      const trackDur = state.musicAudio?.duration ?? 0;
+      const locked = lockManualMusicStart(v, trackDur);
+      state.dualMusicLockMode = locked.mode;
+      state.dualMusicStartOffset = locked.startSec;
+      applyDualWindowFromOffset(locked.startSec);
+      syncMusicLockBadgesUI();
       const audioEl = getPreviewAudioEl();
       if (audioEl && audioEl.paused && state.musicObjectUrl) {
         try {
@@ -2312,6 +2351,81 @@ function wireEvents(): void {
         }
       }
     },
+  });
+  $("dual-music-start").addEventListener("blur", () => {
+    const v = Number($<HTMLInputElement>("dual-music-start").value);
+    const locked = lockManualMusicStart(v, state.musicAudio?.duration ?? 0);
+    state.dualMusicLockMode = locked.mode;
+    state.dualMusicStartOffset = locked.startSec;
+    applyDualWindowFromOffset(locked.startSec);
+    syncMusicLockBadgesUI();
+  });
+  document.getElementById("btn-dual-music-auto")?.addEventListener("click", () => {
+    const c0 = state.dualFullAnalysis?.dropCandidates[0];
+    const autoSec = c0 ? c0.musicStartOffset : 0;
+    const reset = resetMusicStartToAuto(autoSec, state.musicAudio?.duration ?? 0);
+    state.dualMusicLockMode = reset.mode;
+    state.dualMusicStartOffset = reset.startSec;
+    $<HTMLSelectElement>("dual-music-mode").value = "auto_drop";
+    applyDualWindowFromOffset(reset.startSec, c0?.globalDropTime);
+    syncMusicLockBadgesUI();
+    showToast("Đã bật lại tự động chọn đoạn vào nhạc.");
+  });
+  const musicCanvasEl = document.getElementById("music-canvas") as HTMLCanvasElement | null;
+  if (musicCanvasEl) {
+    let draggingHlMusic = false;
+    const pickHlMusicAt = (evt: PointerEvent) => {
+      const dur = state.musicScan?.durationSec ?? state.musicAudio?.duration ?? 0;
+      if (dur <= 0) return;
+      const rect = musicCanvasEl.getBoundingClientRect();
+      const ratio = Math.max(0, Math.min(1, (evt.clientX - rect.left) / Math.max(1, rect.width)));
+      const locked = lockManualMusicStart(ratio * dur, dur);
+      state.hlMusicLockMode = locked.mode;
+      state.musicStartSec = locked.startSec;
+      drawMusicWaveform();
+      syncMusicLockBadgesUI();
+      $("audio-meta").textContent = `${formatManualLockLabel(locked.startSec)} / ${dur.toFixed(1)}s`;
+    };
+    musicCanvasEl.addEventListener("pointerdown", (e) => { draggingHlMusic = true; pickHlMusicAt(e); });
+    window.addEventListener("pointermove", (e) => { if (draggingHlMusic) pickHlMusicAt(e); });
+    window.addEventListener("pointerup", () => { draggingHlMusic = false; });
+  }
+  document.getElementById("btn-hl-music-auto")?.addEventListener("click", () => {
+    const autoSec = state.musicScan?.hypeDropStartSec ?? 0;
+    const reset = resetMusicStartToAuto(autoSec, state.musicAudio?.duration ?? 0);
+    state.hlMusicLockMode = reset.mode;
+    state.musicStartSec = reset.startSec;
+    drawMusicWaveform();
+    syncMusicLockBadgesUI();
+    showToast("Đã bật lại tự động chọn đoạn vào nhạc.");
+  });
+  document.getElementById("btn-preview-music")?.addEventListener("click", () => {
+    configureIosPlaybackAudioSession();
+    const audioEl = getPreviewAudioEl();
+    if (!audioEl || !state.musicObjectUrl) return;
+    const btn = $("btn-preview-music");
+    if (!audioEl.paused && !state.dualPlay) {
+      audioEl.pause();
+      btn.textContent = "Nghe thử 5s";
+      return;
+    }
+    stopDualPreview();
+    audioEl.muted = false;
+    audioEl.volume = Math.max(0, Math.min(1, Number($<HTMLInputElement>("vol-music").value) / 100));
+    try {
+      audioEl.currentTime = Math.max(0, state.musicStartSec || 0);
+    } catch {
+      // ignore
+    }
+    void audioEl.play()?.then(() => {
+      btn.textContent = "Dừng nghe";
+      setTimeout(() => {
+        if (!state.dualPlay) {
+          audioEl.pause();
+          btn.textContent = "Nghe thử 5s";
+        }
+      }, 5000);
+    }).catch(() => {});
   });
   bindDebouncedRangeSlider($<HTMLInputElement>("dual-drop-time"), {
     debounceMs: 120,
@@ -2602,6 +2716,8 @@ function wireEvents(): void {
         bottomTransform: { ...(state.bottomBitmap ? state.bottomTransform : state.topTransform) },
         musicAudio: state.musicAudio,
         musicStartSec: project.audioTrack.musicStartOffset,
+        musicStartMode: state.dualMusicLockMode,
+        respectExactMusicStart: true,
         musicVolume: project.audioTrack.volume,
         loopShortMusic: project.audioTrack.loopShortMusic,
         forceFallbackAudio,
@@ -2653,6 +2769,8 @@ function wireEvents(): void {
         gameAudio: state.gameAudio,
         musicAudio: state.musicAudio,
         musicStartSec: state.musicStartSec,
+        musicStartMode: state.hlMusicLockMode,
+        respectExactMusicStart: state.hlMusicLockMode === "manual",
         gameVolume: Number($<HTMLInputElement>("vol-game").value) / 100,
         musicVolume: Number($<HTMLInputElement>("vol-music").value) / 100,
         gameAudioOffsetMs: Number($<HTMLInputElement>("game-offset-ms").value || 0),

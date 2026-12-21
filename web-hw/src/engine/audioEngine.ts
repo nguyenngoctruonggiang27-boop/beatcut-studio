@@ -1358,6 +1358,7 @@ export async function renderMixedAudioPCM(opts: {
   gameAudio: AudioBuffer | null;
   musicAudio: AudioBuffer | null;
   musicStartSec: number;
+  respectExactMusicStart?: boolean;
   gameVolume: number;
   musicVolume: number;
   gameAudioOffsetMs: number;
@@ -1369,6 +1370,7 @@ export async function renderMixedAudioPCM(opts: {
     gamePCM: opts.gameAudio ? audioBufferToStereoPCM(opts.gameAudio) : null,
     musicPCM: opts.musicAudio ? audioBufferToStereoPCM(opts.musicAudio) : null,
     musicStartSec: opts.musicStartSec,
+    respectExactMusicStart: opts.respectExactMusicStart,
     gameVolume: opts.gameVolume,
     musicVolume: opts.musicVolume,
     gameAudioOffsetMs: opts.gameAudioOffsetMs,

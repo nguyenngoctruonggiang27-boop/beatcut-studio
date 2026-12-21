@@ -434,6 +434,8 @@ class ExportPreviewReq(BaseModel):
     game_audio_offset_ms: int | None = Field(default=None, ge=-600, le=600)
     game_volume: float | None = Field(default=None, ge=0.0, le=2.0)
     music_volume: float | None = Field(default=None, ge=0.0, le=2.0)
+    music_start_mode: str | None = Field(default=None)
+    music_start_sec: float | None = Field(default=None, ge=0.0)
     aspect_mode: AspectMode | None = None
     impact_mode: ImpactMode | None = None
     pan_x: float | None = Field(default=None, ge=-1.0, le=1.0)
@@ -1508,6 +1510,15 @@ def _apply_highlight_overrides(spec: Any, req: ExportPreviewReq) -> None:
         spec.color_filter = req.color_filter
     if req.color_intensity is not None:
         spec.color_intensity = req.color_intensity
+    # Manual Music Trim Lock: ALWAYS honor explicit music_start_sec without auto-detect overwrite
+    if req.music_start_mode == "manual" or req.music_start_sec is not None:
+        if req.music_start_sec is not None:
+            raw_start = max(0.0, float(req.music_start_sec))
+            audio_dur = float(spec.audio.duration_sec) if spec.audio and spec.audio.duration_sec else 0.0
+            if audio_dur > 1.0:
+                raw_start = min(raw_start, max(0.0, audio_dur - 1.0))
+            spec.audio_offset_sec = round(raw_start, 3)
+        spec.music_start_mode = "manual"
 
 
 @app.post("/api/highlight/render")

@@ -35,6 +35,7 @@
     musicMimeType: "audio/mpeg",
     musicScan: null,
     musicStartSec: 0,
+    hlMusicLockMode: "auto",
     musicPreviewTimer: null,
     previewId: null,
     previewUrl: null,
@@ -66,6 +67,7 @@
     dualDropTime: 6.0,
     dualCurrentTimeSec: 0,
     dualMusicStartOffset: 0,
+    dualMusicLockMode: "auto",
     dualBeatDensity: "1x",
     dualFlashPercent: 19,
     dualFullAnalysis: null,
@@ -467,9 +469,35 @@
     $("safezone-overlay").classList.toggle("hidden", !showSZ);
   }
 
+  function formatPcMinSec(sec) {
+    const s = Math.max(0, Number(sec) || 0);
+    const m = Math.floor(s / 60);
+    const r = s - m * 60;
+    return `${m}:${r < 10 ? "0" : ""}${r.toFixed(1)}`;
+  }
+
+  function syncPcMusicLockBadgesUI() {
+    const dualRow = $("dual-music-lock-row");
+    const dualBadge = $("dual-music-lock-badge");
+    const isDualManual = appState.dualMusicLockMode === "manual";
+    if (dualRow) dualRow.classList.toggle("hidden", !isDualManual);
+    if (dualBadge && isDualManual) dualBadge.textContent = `Thủ công (${formatPcMinSec(appState.dualMusicStartOffset)})`;
+
+    const hlRow = $("hl-music-lock-row");
+    const hlBadge = $("hl-music-lock-badge");
+    const isHlManual = appState.hlMusicLockMode === "manual";
+    if (hlRow) hlRow.classList.toggle("hidden", !isHlManual);
+    if (hlBadge && isHlManual) hlBadge.textContent = `Thủ công (${formatPcMinSec(appState.musicStartSec)})`;
+  }
+
   function updateMusicStartFromMode() {
     const scan = appState.musicScan;
     if (!scan) return;
+    if (appState.hlMusicLockMode === "manual") {
+      syncPcMusicLockBadgesUI();
+      $("music-start-label").textContent = `Thủ công (${formatPcMinSec(appState.musicStartSec)}) / ${Number(scan.duration_sec || 0).toFixed(1)}s`;
+      return;
+    }
     const mode = $("music-start-mode").value;
     if (mode === "hype_drop") {
       appState.musicStartSec = Number(scan.hype_drop_start_sec || 0);
@@ -477,6 +505,7 @@
       appState.musicStartSec = Number(scan.vocal_or_beat_in_sec || scan.silence_end_sec || 0);
     }
     $("music-start-label").textContent = `Vào nhạc: ${appState.musicStartSec.toFixed(1)}s / ${Number(scan.duration_sec || 0).toFixed(1)}s`;
+    syncPcMusicLockBadgesUI();
   }
 
   function drawMusicScanner() {
@@ -1001,7 +1030,9 @@
       appState.dualFullAnalysis = analysis;
       appState.dualActiveCandIdx = 0;
       const startMode = $("dual-music-mode").value;
-      if (startMode === "auto_drop") {
+      if (appState.dualMusicLockMode === "manual") {
+        applyDualWindowFromOffset(appState.dualMusicStartOffset);
+      } else if (startMode === "auto_drop") {
         const c0 = analysis.dropCandidates[0];
         const useOffset =
           appState.musicAudioBuffer.duration < 30.0 && appState.dualDurationMode === "full"
@@ -1481,6 +1512,9 @@
     appState.selectedAudioTrack =
       data.selected_track_index === "mix" ? "mix" : Number(data.selected_track_index ?? 0);
     appState.musicScan = data.music_scan || null;
+    appState.dualMusicLockMode = "auto";
+    appState.hlMusicLockMode = "auto";
+    syncPcMusicLockBadgesUI();
     if (appState.musicScan) {
       updateMusicStartFromMode();
       $("music-scan-box").classList.remove("hidden");
@@ -1807,14 +1841,14 @@
           project_name: "BeatCut_AnNgay",
           game_volume: Number($("vol-game").value) / 100,
           music_volume: Number($("vol-music").value) / 100,
+          music_start_mode: appState.hlMusicLockMode === "manual" ? "manual" : ($("music-start-mode").value || "hype_drop"),
+          music_start_sec: Number(appState.musicStartSec || 0),
           aspect_mode: $("aspect-mode").value || "original",
           impact_mode: $("impact-mode").value || "none",
           pan_x: Number($("pan-x").value || 0) / 100,
           color_filter: $("color-filter").value || "none",
           color_intensity: Number($("color-intensity").value) / 100,
           game_audio_offset_ms: Number($("game-offset-ms").value || 0),
-          music_start_mode: $("music-start-mode").value || "hype_drop",
-          music_start_sec: appState.musicStartSec,
         }),
       });
       appState.timeline = res.timeline;
@@ -1840,14 +1874,14 @@
           project_name: "BeatCut_AnNgay",
           game_volume: Number($("vol-game").value) / 100,
           music_volume: Number($("vol-music").value) / 100,
+          music_start_mode: appState.hlMusicLockMode === "manual" ? "manual" : ($("music-start-mode").value || "hype_drop"),
+          music_start_sec: Number(appState.musicStartSec || 0),
           aspect_mode: $("aspect-mode").value || "original",
           impact_mode: $("impact-mode").value || "none",
           pan_x: Number($("pan-x").value || 0) / 100,
           color_filter: $("color-filter").value || "none",
           color_intensity: Number($("color-intensity").value) / 100,
           game_audio_offset_ms: Number($("game-offset-ms").value || 0),
-          music_start_mode: $("music-start-mode").value || "hype_drop",
-          music_start_sec: appState.musicStartSec,
         }),
       });
       appState.timeline = res.timeline;
@@ -1965,6 +1999,8 @@
           game_audio_offset_ms: Number($("game-offset-ms").value || 0),
           game_volume: Number($("vol-game").value) / 100,
           music_volume: Number($("vol-music").value) / 100,
+          music_start_mode: appState.hlMusicLockMode === "manual" ? "manual" : ($("music-start-mode").value || "hype_drop"),
+          music_start_sec: Number(appState.musicStartSec || 0),
           aspect_mode: $("aspect-mode").value || "original",
           impact_mode: $("impact-mode").value || "none",
           pan_x: Number($("pan-x").value || 0) / 100,
@@ -3088,18 +3124,34 @@
       showToast(`Đã chuyển sang ${cand.label}`);
     });
     let musicStartCommitTimer = null;
+    const commitPcManualMusicStart = (val) => {
+      if (musicStartCommitTimer) clearTimeout(musicStartCommitTimer);
+      musicStartCommitTimer = setTimeout(() => {
+        musicStartCommitTimer = null;
+        stopDualPreview();
+        const maxOff = appState.musicAudioBuffer ? Math.max(0, appState.musicAudioBuffer.duration - 1.0) : Math.max(0, val);
+        const clamped = Math.max(0, Math.min(maxOff, Number(val) || 0));
+        appState.dualMusicLockMode = "manual";
+        appState.dualMusicStartOffset = clamped;
+        applyDualWindowFromOffset(clamped);
+        syncPcMusicLockBadgesUI();
+      }, 120);
+    };
     $("dual-music-start").addEventListener("input", () => {
       const v = Number($("dual-music-start").value);
       const hw = window.BeatCutDualHW;
       setText("dual-music-start-val", hw?.formatMinSec ? hw.formatMinSec(v) : `${v.toFixed(1)}s`);
     });
-    $("dual-music-start").addEventListener("change", () => {
-      if (musicStartCommitTimer) clearTimeout(musicStartCommitTimer);
-      musicStartCommitTimer = setTimeout(() => {
-        musicStartCommitTimer = null;
-        stopDualPreview();
-        applyDualWindowFromOffset(Number($("dual-music-start").value));
-      }, 120);
+    ["change", "pointerup", "touchend", "blur"].forEach((ev) => {
+      $("dual-music-start").addEventListener(ev, () => commitPcManualMusicStart(Number($("dual-music-start").value)));
+    });
+    $("btn-dual-music-auto")?.addEventListener("click", () => {
+      appState.dualMusicLockMode = "auto";
+      $("dual-music-mode").value = "auto_drop";
+      const c0 = appState.dualFullAnalysis?.dropCandidates?.[0];
+      if (c0) applyDualWindowFromOffset(c0.musicStartOffset, c0.globalDropTime);
+      syncPcMusicLockBadgesUI();
+      showToast("Đã bật lại tự động chọn đoạn vào nhạc.");
     });
     let dropCommitTimer = null;
     const commitPcDropTime = () => {
@@ -3310,6 +3362,7 @@
     });
 
     $("music-start-mode").addEventListener("change", () => {
+      appState.hlMusicLockMode = $("music-start-mode").value === "manual" ? "manual" : "auto";
       updateMusicStartFromMode();
       drawMusicScanner();
       savePcSettings();
@@ -3321,12 +3374,22 @@
       const rect = scanCanvas.getBoundingClientRect();
       const ratio = Math.max(0, Math.min(1, (evt.clientX - rect.left) / Math.max(1, rect.width)));
       appState.musicStartSec = Number((ratio * appState.musicScan.duration_sec).toFixed(2));
+      appState.hlMusicLockMode = "manual";
       $("music-start-mode").value = "manual";
       drawMusicScanner();
+      syncPcMusicLockBadgesUI();
     };
-    scanCanvas.addEventListener("mousedown", (e) => { draggingMusic = true; pickMusicTime(e); });
-    window.addEventListener("mousemove", (e) => { if (draggingMusic) pickMusicTime(e); });
-    window.addEventListener("mouseup", () => { draggingMusic = false; });
+    scanCanvas.addEventListener("pointerdown", (e) => { draggingMusic = true; pickMusicTime(e); });
+    window.addEventListener("pointermove", (e) => { if (draggingMusic) pickMusicTime(e); });
+    window.addEventListener("pointerup", () => { draggingMusic = false; });
+    $("btn-hl-music-auto")?.addEventListener("click", () => {
+      appState.hlMusicLockMode = "auto";
+      $("music-start-mode").value = "hype_drop";
+      updateMusicStartFromMode();
+      drawMusicScanner();
+      syncPcMusicLockBadgesUI();
+      showToast("Đã bật lại tự động chọn đoạn vào nhạc.");
+    });
 
     $("btn-preview-music-5s").addEventListener("click", () => {
       if (!appState.audioUrl) return;

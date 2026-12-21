@@ -207,6 +207,7 @@ export async function exportHardwareMp4(opts: ExportOptions): Promise<ExportResu
       gameAudio: opts.gameAudio,
       musicAudio: opts.musicAudio,
       musicStartSec: opts.musicStartSec,
+      respectExactMusicStart: opts.respectExactMusicStart ?? opts.musicStartMode === "manual",
       gameVolume: opts.gameVolume,
       musicVolume: opts.musicVolume,
       gameAudioOffsetMs: opts.gameAudioOffsetMs,

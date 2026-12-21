@@ -372,18 +372,20 @@ def build_instant_ffmpeg_command(
     if has_music:
         music_idx = k
         m_start = max(0.0, float(spec.audio_offset_sec))
-        rem_audio = max(0.0, float(spec.audio.duration_sec) - m_start)
-        if spec.audio.duration_sec > 0.2 and rem_audio < (total_dur - 0.1):
+        audio_dur = float(spec.audio.duration_sec or 0.0)
+        if audio_dur > 1.0:
+            m_start = min(m_start, max(0.0, audio_dur - 1.0))
+        rem_audio = max(0.0, audio_dur - m_start)
+        if audio_dur > 0.2 and rem_audio < (total_dur - 0.1):
             input_args.extend(["-stream_loop", "-1"])
-        if m_start > 0.01:
-            input_args.extend(["-ss", f"{m_start:.6f}"])
+        # Sample-accurate cut directly via atrim=start=<m_start>:duration=<total_dur> (never atrim=0!)
         input_args.extend(["-i", spec.audio.path])
 
         fade_in_clause = "afade=t=in:st=0:d=0.25," if m_start > 0.1 else ""
         fade_dur = min(1.5, max(0.2, total_dur * 0.25))
         fade_st = max(0.0, total_dur - fade_dur)
         chains.append(
-            f"[{music_idx}:a]aresample=48000,atrim=0:{total_dur:.6f},asetpts=PTS-STARTPTS,"
+            f"[{music_idx}:a]aresample=48000,atrim=start={m_start:.6f}:duration={total_dur:.6f},asetpts=PTS-STARTPTS,"
             f"{fade_in_clause}afade=t=out:st={fade_st:.3f}:d={fade_dur:.3f},"
             f"volume={spec.music_volume:.3f}[amusic]"
         )
