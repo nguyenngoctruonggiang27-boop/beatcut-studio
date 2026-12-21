@@ -85,7 +85,7 @@ def test_adaptive_fps_direct_cut_and_720p_fast_quality(tmp_path: Path) -> None:
 
 
 def test_encoder_detection_and_cloud_fallback(monkeypatch) -> None:
-    assert 1 <= get_safe_ffmpeg_threads() <= 4
+    assert 1 <= get_safe_ffmpeg_threads() <= 6
     detect_best_video_encoder.cache_clear()
     enc_name, enc_args = detect_best_video_encoder()
     assert enc_name in ("h264_qsv", "h264_mf", "libx264")

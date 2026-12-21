@@ -121,7 +121,10 @@
         <section class="step-block" style="flex:1;min-height:0;">
           <div class="step-head">
             <span class="step-title">2. Kho Mẫu Tự Sinh</span>
-            <span class="dz-meta" id="template-match-summary">Tự chọn theo nhịp</span>
+            <div class="toolbar-inline">
+              <span class="dz-meta" id="template-match-summary">Tự chọn theo nhịp</span>
+              <button class="btn btn-ghost btn-xs" id="btn-open-customize-dual" type="button">Tùy chỉnh</button>
+            </div>
           </div>
 
           <div id="template-category-pills" class="cat-pills">
@@ -416,13 +419,14 @@
   </div>
 
   <!-- CLOSED-BY-DEFAULT SETTINGS MODAL (Cài đặt — Trợ lý AI, Tự nghe nhạc viết chữ, QR, Watch Folder) -->
-  <div class="modal-backdrop hidden" id="settings-modal">
+  <div class="modal-backdrop hidden" id="settings-modal" data-modal-mode="settings">
     <div class="modal-card" style="max-width:560px">
       <div class="modal-head">
-        <h3>Cài Đặt Ứng Dụng</h3>
+        <h3 id="settings-modal-title">Cài đặt ứng dụng</h3>
         <button class="btn btn-ghost btn-xs" id="btn-close-settings">&times; Đóng</button>
       </div>
       <div class="modal-body">
+        <div id="settings-customize-group" data-modal-group="customize">
         <div class="adv-section" data-settings-scope="photo">
           <span class="step-title">Chất Lượng &amp; Nhạc</span>
           <div class="dual-photo-grid">
@@ -566,7 +570,7 @@
           </div>
         </div>
 
-        <div class="adv-section mobile-hide-secondary" data-settings-scope="photo">
+        <div class="adv-section" data-settings-scope="photo">
           <span class="step-title">Trợ Lý AI &amp; Tự Nghe Nhạc Viết Chữ</span>
           <div id="ai-preset-bar" class="ai-preset-bar">
             <button type="button" class="btn btn-ghost btn-xs active" data-ai-preset="flash">Nhanh</button>
@@ -594,7 +598,9 @@
             <button class="btn btn-ghost btn-xs" id="btn-dual-ai-scan" type="button">Quét bằng AI</button>
           </div>
         </div>
+        </div>
 
+        <div id="settings-system-group" data-modal-group="settings">
         <div class="setting-row pc-only">
           <div class="setting-head-row">
             <span class="setting-title">Tự động theo dõi thư mục (./drop_zone/)</span>
@@ -630,6 +636,7 @@
           <span class="setting-title">Trạng thái &amp; Nhật ký</span>
           <span class="setting-desc" id="settings-session-info">Phiên: --</span>
           <div class="log-box" id="log-box"></div>
+        </div>
         </div>
       </div>
     </div>

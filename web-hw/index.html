@@ -129,7 +129,10 @@
         <section class="step-block" style="flex:1;min-height:0;">
           <div class="step-head">
             <span class="step-title">2. Kho Mẫu Tự Sinh</span>
-            <span id="template-match-summary" class="dz-sub">Tự chọn theo nhịp</span>
+            <div class="toolbar-inline">
+              <span id="template-match-summary" class="dz-sub">Tự chọn theo nhịp</span>
+              <button id="btn-open-customize-dual" class="btn btn-ghost btn-xs" type="button">Tùy chỉnh</button>
+            </div>
           </div>
 
           <div id="template-category-pills" class="cat-pills">
@@ -252,7 +255,7 @@
 
         <div class="viewport" id="viewport">
           <video id="source-video" playsinline webkit-playsinline muted hidden></video>
-          <audio id="preview-music-audio" playsinline webkit-playsinline preload="auto" style="display:none"></audio>
+          <audio id="preview-music-audio" playsinline webkit-playsinline preload="auto" hidden></audio>
           <canvas id="preview-canvas" class="hidden" title="Nhấn giữ để xem video gốc"></canvas>
           <canvas id="dual-preview-canvas" width="540" height="960"></canvas>
           <video id="exported-video" controls playsinline webkit-playsinline class="hidden"></video>
@@ -405,14 +408,15 @@
     </div>
   </div>
 
-  <!-- CLOSED-BY-DEFAULT SETTINGS MODAL (Cài đặt — Trợ lý AI, Tự nghe nhạc viết chữ, Nâng cao) -->
-  <div id="advanced-drawer" class="studio-drawer-backdrop hidden" role="dialog" aria-modal="true" aria-label="Cài đặt">
+  <!-- CLOSED-BY-DEFAULT SETTINGS MODAL (Tùy chỉnh & Cài đặt ứng dụng) -->
+  <div id="advanced-drawer" class="studio-drawer-backdrop hidden" data-modal-mode="settings" role="dialog" aria-modal="true" aria-label="Cài đặt">
     <div class="studio-drawer">
       <div class="modal-head">
-        <span class="modal-title">Cài Đặt Ứng Dụng</span>
+        <span id="advanced-drawer-title" class="modal-title">Cài đặt ứng dụng</span>
         <button id="btn-close-advanced" class="btn btn-ghost btn-xs" type="button">&times; Đóng</button>
       </div>
       <div class="modal-body">
+        <div id="web-settings-customize-group" data-modal-group="customize">
         <div class="adv-section" data-settings-scope="photo">
           <span class="step-title">Chất Lượng &amp; Nhạc</span>
           <div class="field-grid">
@@ -516,7 +520,7 @@
                 <option value="1080p_original">Gốc / 1080p</option>
               </select>
             </div>
-            <div class="mobile-hide-secondary">
+            <div>
               <label class="field-label" for="impact-mode">Hiệu ứng chuyển đoạn</label>
               <select id="impact-mode" class="input-select">
                 <option value="none" selected>Tắt</option>
@@ -530,7 +534,7 @@
             <input type="range" id="pan-x" min="-100" max="100" value="0" />
             <span id="pan-x-val">0%</span>
           </div>
-          <label class="toggle-row mobile-hide-secondary" for="toggle-safezone"><input type="checkbox" id="toggle-safezone" /><span>Hiện khung an toàn TikTok</span></label>
+          <label class="toggle-row" for="toggle-safezone"><input type="checkbox" id="toggle-safezone" /><span>Hiện khung an toàn TikTok</span></label>
           <div class="slider-row">
             <span>Âm lượng Game</span>
             <input type="range" id="vol-game" min="0" max="150" value="35" />
@@ -565,7 +569,7 @@
           </div>
         </div>
 
-        <div class="adv-section mobile-hide-secondary" data-settings-scope="photo">
+        <div class="adv-section" data-settings-scope="photo">
           <span class="step-title">Trợ Lý AI &amp; Tự Nghe Nhạc Viết Chữ</span>
           <div id="ai-preset-bar" class="ai-preset-bar">
             <button type="button" class="btn btn-ghost btn-xs active" data-ai-preset="flash">Nhanh</button>
@@ -590,6 +594,29 @@
           <div class="toolbar-inline">
             <input type="password" id="dual-ai-key" class="input-select" placeholder="Mã khóa mở rộng" autocomplete="off" style="flex:1" />
             <button id="btn-dual-ai-scan" class="btn btn-ghost btn-xs" type="button">Quét bằng AI</button>
+          </div>
+        </div>
+        </div>
+
+        <div id="web-settings-system-group" data-modal-group="settings" class="hidden">
+          <div class="adv-section">
+            <span class="step-title">Cài ứng dụng ra màn hình</span>
+            <span id="web-pwa-status" class="dz-sub">Đang kiểm tra khả năng cài đặt...</span>
+            <div class="toolbar-inline">
+              <button id="btn-settings-pwa-install" class="btn btn-primary btn-xs" type="button">Cài ứng dụng</button>
+            </div>
+          </div>
+          <div class="adv-section">
+            <span class="step-title">Khôi phục cài đặt gốc</span>
+            <span id="web-vault-summary" class="dz-sub">Đang kiểm tra kho nhạc đã lưu...</span>
+            <div class="toolbar-inline">
+              <button id="btn-reset-web-prefs" class="btn btn-ghost btn-xs" type="button">Khôi phục mặc định</button>
+            </div>
+          </div>
+          <div class="adv-section">
+            <span class="step-title">Trạng thái thiết bị &amp; Nhật ký</span>
+            <span id="web-settings-device-info" class="dz-sub">Đang kiểm tra thiết bị...</span>
+            <div id="web-log-box" class="dz-sub" style="max-height:140px;overflow-y:auto;white-space:pre-wrap;background:rgba(9,11,16,0.55);border:1px solid rgba(255,255,255,0.1);border-radius:8px;padding:8px;font-size:11px;line-height:1.45;">Chưa có hoạt động nào.</div>
           </div>
         </div>
       </div>

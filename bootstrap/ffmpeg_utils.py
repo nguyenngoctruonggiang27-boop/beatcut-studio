@@ -81,48 +81,25 @@ class ProcessRegistry:
         killed = 0
         for p in procs:
             if p.poll() is None:
-                try:
-                    p.terminate()
-                    p.wait(timeout=timeout)
-                except Exception:
-                    try:
-                        p.kill()
-                        p.wait(timeout=1.0)
-                    except Exception:
-                        pass
+                kill_process_tree(p)
                 killed += 1
-            cls.unregister(p)
+            else:
+                cls.unregister(p)
         return killed
 
 
 def terminate_process(proc: subprocess.Popen[bytes] | None) -> None:
     if proc is None:
         return
-    try:
-        if proc.stdout:
-            proc.stdout.close()
-    except Exception:
-        pass
-    try:
-        if proc.stderr:
-            proc.stderr.close()
-    except Exception:
-        pass
-    try:
-        if proc.stdin:
-            proc.stdin.close()
-    except Exception:
-        pass
     if proc.poll() is None:
+        kill_process_tree(proc)
+        return
+    for stream in (proc.stdout, proc.stderr, proc.stdin):
         try:
-            proc.terminate()
-            proc.wait(timeout=2.0)
+            if stream:
+                stream.close()
         except Exception:
-            try:
-                proc.kill()
-                proc.wait(timeout=1.0)
-            except Exception:
-                pass
+            pass
     ProcessRegistry.unregister(proc)
 
 

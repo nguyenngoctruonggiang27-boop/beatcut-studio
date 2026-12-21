@@ -237,7 +237,8 @@ def test_instant_linear_impact_and_blur_bg():
     )
     args = build_instant_ffmpeg_command(spec, "out.mp4", resolution="720p_fast")
     fc = args[args.index("-filter_complex") + 1]
-    assert "boxblur=24:6" in fc
+    assert "force_original_aspect_ratio=decrease" in fc
+    assert "pad=720:1280" in fc
     assert "720:1280" in fc
     assert "crop=w=720:h=1280" in fc  # zoom_punch applied on segment 1
 

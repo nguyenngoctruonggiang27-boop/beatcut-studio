@@ -21,7 +21,7 @@ from scipy.ndimage import maximum_filter1d
 from scipy.signal import butter, find_peaks, sosfiltfilt
 
 from beat_engine.analyzer import decode_audio_mono
-from bootstrap.ffmpeg_utils import probe_media, run_ffmpeg
+from bootstrap.ffmpeg_utils import kill_process_tree, probe_media, run_ffmpeg
 from bootstrap.safe_fs import PROJECT_ROOT, atomic_write_json, ensure_dir, safe_delete_temp
 from detector.foote_drop import detect_foote_drops
 
@@ -130,11 +130,7 @@ class SequentialSubprocessRunner:
         try:
             while proc.poll() is None:
                 if (time.monotonic() - t0) > timeout_sec:
-                    try:
-                        proc.kill()
-                        proc.wait(timeout=2.0)
-                    except Exception:
-                        pass
+                    kill_process_tree(proc)
                     raise TimeoutError(f"Worker {module} vượt quá giới hạn {timeout_sec:.0f}s.")
                 rss_mb = _sample_tree_rss_mb(child_ps)
                 if rss_mb > peak_rss_mb:
@@ -148,6 +144,8 @@ class SequentialSubprocessRunner:
 
             rc = proc.wait(timeout=5.0)
         finally:
+            if proc.poll() is None:
+                kill_process_tree(proc)
             t_out.join(timeout=2.0)
             t_err.join(timeout=2.0)
             for s in (proc.stdout, proc.stderr):

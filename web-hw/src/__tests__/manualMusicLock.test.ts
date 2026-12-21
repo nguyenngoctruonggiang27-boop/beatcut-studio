@@ -76,6 +76,22 @@ describe("Manual Music Trim Lock", () => {
     expect(unlocked.startSec).toBe(5.2);
   });
 
+  it("ignores AI / drop-candidate updates while locked manual, and unlocks cleanly on explicit mode/drop switch", () => {
+    const trackDur = 90.0;
+    const manualState = lockManualMusicStart(31.2, trackDur);
+    const afterAiSuggestion = resolveLockedMusicStart(manualState, 12.4, trackDur);
+    expect(afterAiSuggestion.mode).toBe("manual");
+    expect(afterAiSuggestion.startSec).toBe(31.2);
+
+    const afterTemplateSwitch = resolveLockedMusicStart(afterAiSuggestion, 4.0, trackDur);
+    expect(afterTemplateSwitch.mode).toBe("manual");
+    expect(afterTemplateSwitch.startSec).toBe(31.2);
+
+    const afterNextDrop = resetMusicStartToAuto(42.0, trackDur);
+    expect(afterNextDrop.mode).toBe("auto");
+    expect(afterNextDrop.startSec).toBe(42.0);
+  });
+
   it("slices exact 1200 Hz segment at 18.0s when mixing PCM with respectExactMusicStart=true", () => {
     const sr = 16000;
     const totalLen = sr * 30;

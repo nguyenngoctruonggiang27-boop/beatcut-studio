@@ -250,8 +250,6 @@ def _capcut_lut_roots() -> list[Path]:
             except Exception:
                 pass
     return roots
-    sid = state.session_manager.resolve_session_id(request)
-    return state.session_manager.get_or_create(sid)
 
 
 def _get_session(request: Request) -> SessionData:
@@ -1338,8 +1336,11 @@ async def api_instant_analyze(req: InstantAnalyzeReq, request: Request) -> dict[
 
             resolved_audio_offset = 0.0
             if audio_info and audio_info.path:
-                if req.music_start_mode == "manual" and req.music_start_sec is not None:
-                    resolved_audio_offset = float(req.music_start_sec)
+                if req.music_start_mode == "manual":
+                    raw_start = max(0.0, float(req.music_start_sec or 0.0))
+                    if audio_info.duration_sec and audio_info.duration_sec > 1.0:
+                        raw_start = min(raw_start, max(0.0, audio_info.duration_sec - 1.0))
+                    resolved_audio_offset = raw_start
                 elif req.music_start_mode == "hype_drop":
                     scan = await asyncio.to_thread(
                         scan_music_smart,
@@ -1614,6 +1615,7 @@ async def api_highlight_render(req: ExportPreviewReq, request: Request) -> dict[
                 custom_lut_path=req.custom_lut_path,
             )
             if cancel_event.is_set():
+                safe_delete_temp(out_path)
                 with HIGHLIGHT_JOBS_LOCK:
                     job_record["state"] = "cancelled"
                     job_record["stage_text"] = "Đã hủy quá trình xử lý"
@@ -1639,11 +1641,13 @@ async def api_highlight_render(req: ExportPreviewReq, request: Request) -> dict[
             state.set_progress("export_preview", 100.0, "Hoàn tất xử lý video!", sid=sid)
             state.add_log(f"Render xong Highlight ({resolution}): {out_name}", sid=sid)
         except FFmpegCancelledError:
+            safe_delete_temp(out_path)
             with HIGHLIGHT_JOBS_LOCK:
                 job_record["state"] = "cancelled"
                 job_record["stage_text"] = "Đã hủy quá trình xử lý"
             state.set_progress("ready", 0.0, "Đã hủy quá trình xử lý", sid=sid)
         except Exception as exc:
+            safe_delete_temp(out_path)
             detail = str(exc)
             first_line = detail.splitlines()[0] if detail else "Lỗi xử lý video."
             with HIGHLIGHT_JOBS_LOCK:
@@ -1723,9 +1727,17 @@ async def api_export_preview(req: ExportPreviewReq, request: Request) -> dict[st
                 out_path,
                 resolution="preview_480p" if req.mode == "preview" else req.resolution,
                 progress_cb=lambda pct, msg: state.set_progress("export_preview", pct, msg, sid=sid),
+                watchdog_sec=15.0,
                 custom_lut_path=req.custom_lut_path,
             )
+        if not out_path.is_file() or out_path.stat().st_size <= 0:
+            raise RuntimeError("Không tạo được file video đầu ra.")
+    except FFmpegCancelledError as exc:
+        safe_delete_temp(out_path)
+        state.set_progress("ready", 0.0, "Đã hủy quá trình xử lý", sid=sid)
+        raise HTTPException(status_code=499, detail=str(exc)) from exc
     except Exception as exc:
+        safe_delete_temp(out_path)
         state.set_progress("error", 0.0, f"Lỗi render Preview MP4: {exc}", sid=sid)
         raise HTTPException(status_code=500, detail=str(exc)) from exc
     finally:
@@ -1850,8 +1862,10 @@ async def api_export_sync_test(req: SyncTestReq, request: Request) -> dict[str, 
                 out_path,
                 resolution="720p",
                 progress_cb=lambda pct, msg: state.set_progress("sync_test", pct, msg, sid=sid),
+                watchdog_sec=15.0,
             )
     except Exception as exc:
+        safe_delete_temp(out_path)
         state.set_progress("error", 0.0, f"Lỗi Thử Sync 5s: {exc}", sid=sid)
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 
@@ -2058,8 +2072,14 @@ async def api_analyze_neural(request: Request) -> dict[str, Any]:
         state.set_progress("neural", 100.0, "Phân tích nhịp Neural hoàn tất.", sid=sid)
         return result
     finally:
+        if audio_file is not None:
+            try:
+                await audio_file.close()
+            except Exception:
+                pass
         if created_tmp and tmp_dir.exists():
             safe_delete_temp(tmp_dir)
+        gc.collect()
 
 
 async def _handle_ai_config() -> dict[str, Any]:
@@ -2243,8 +2263,14 @@ async def api_lyrics_whisper(request: Request) -> dict[str, Any]:
             segments = await asyncio.to_thread(_transcribe_fallback)
         return {"segments": segments}
     finally:
+        if audio_file is not None:
+            try:
+                await audio_file.close()
+            except Exception:
+                pass
         if created_tmp and tmp_dir.exists():
             safe_delete_temp(tmp_dir)
+        gc.collect()
 
 
 @app.get("/api/capcut/luts")
@@ -2314,6 +2340,14 @@ async def api_dual_photo_save(
     except HTTPException:
         safe_delete_temp(out_path)
         raise
+    except Exception as exc:
+        safe_delete_temp(out_path)
+        raise HTTPException(status_code=500, detail=f"Lỗi lưu file MP4 2 Ảnh: {exc}") from exc
+    finally:
+        try:
+            await file.close()
+        except Exception:
+            pass
 
     pid = state.register_media(out_path, sid=sid)
     sess.preview_id = pid
@@ -2420,6 +2454,7 @@ async def api_dual_photo_export(
         state.set_progress("dual_photo", 5.0, "Đang render FFmpeg PC 2 Ảnh Theo Nhịp...", sid=sid)
         state.add_log(f"Xuất 2 Ảnh Theo Nhịp bằng FFmpeg PC ({quality}, {duration_sec:.1f}s)...", sid=sid)
 
+        dual_job_id = f"dual_{uuid.uuid4().hex[:8]}"
         async with state.job_queue.slot(
             on_wait=lambda pos: state.set_progress("queue", 1.0, f"Đang xếp hàng vị trí #{pos}...", sid=sid)
         ):
@@ -2454,11 +2489,24 @@ async def api_dual_photo_export(
                 recipe=parsed_recipe,
                 captions=parsed_captions,
                 progress_cb=lambda pct, msg: state.set_progress("dual_photo", pct, msg, sid=sid),
+                watchdog_sec=15.0,
+                job_id=dual_job_id,
             )
+    except FFmpegCancelledError as exc:
+        safe_delete_temp(out_path)
+        state.set_progress("ready", 0.0, "Đã hủy quá trình render 2 Ảnh.", sid=sid)
+        raise HTTPException(status_code=499, detail=str(exc)) from exc
     except Exception as exc:
+        safe_delete_temp(out_path)
         state.set_progress("error", 0.0, f"Lỗi render 2 Ảnh: {exc}", sid=sid)
         raise HTTPException(status_code=500, detail=str(exc)) from exc
     finally:
+        for up in (top_image, bottom_image, audio_file):
+            if up is not None:
+                try:
+                    await up.close()
+                except Exception:
+                    pass
         safe_delete_temp(job_dir)
         gc.collect()
 

@@ -65,7 +65,7 @@ window.BeatCutTimeline = (() => {
       ctx.fillRect(0, barY, w, barH);
       ctx.fillStyle = "#5a667e";
       ctx.font = "11.5px Segoe UI, sans-serif";
-      ctx.fillText("Bấm '3. Xử lý Video' để hiện bản đồ cắt (Click đoạn Xanh/Đỏ để đảo Giữ ↔ Cắt)", 12, barY + barH / 2 + 4);
+      ctx.fillText("Bấm 'Tự cắt cảnh thừa 1.0x' để hiện bản đồ cắt (Bấm đoạn Xanh/Đỏ để đảo Giữ ↔ Cắt)", 12, barY + barH / 2 + 4);
     } else {
       segments.forEach((seg, idx) => {
         const x0 = timeToX(seg.start, w);
@@ -99,6 +99,7 @@ window.BeatCutTimeline = (() => {
   }
 
   function init(wrap, canvas, callbacks = {}) {
+    if (!wrap || !canvas) return;
     wrapEl = wrap;
     canvasEl = canvas;
     ctx = canvas.getContext("2d");
@@ -106,7 +107,7 @@ window.BeatCutTimeline = (() => {
     onSegmentsChangeCb = callbacks.onSegmentsChange || null;
     window.addEventListener("resize", resize);
 
-    canvasEl.addEventListener("mousedown", (e) => {
+    canvasEl.addEventListener("pointerdown", (e) => {
       const rect = canvasEl.getBoundingClientRect();
       const x = e.clientX - rect.left;
       const t = xToTime(x, Math.max(1, rect.width));

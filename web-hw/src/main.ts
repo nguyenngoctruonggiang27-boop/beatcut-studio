@@ -47,6 +47,7 @@ import {
 } from "./engine/beatChoreographer";
 import { exportDualPhotoVideo, exportHardwareMp4 } from "./engine/exporter";
 import {
+  DEFAULT_USER_SETTINGS,
   deleteFavoriteTrack,
   getFavoriteTrack,
   listFavoriteTracks,
@@ -354,7 +355,26 @@ function syncSettingsDrawerScope(): void {
   });
 }
 
+const webLogEntries: string[] = [];
+
+function appendWebLog(msg: string, isError = false): void {
+  const clean = String(msg || "").trim();
+  if (!clean) return;
+  const now = new Date();
+  const hh = String(now.getHours()).padStart(2, "0");
+  const mm = String(now.getMinutes()).padStart(2, "0");
+  const ss = String(now.getSeconds()).padStart(2, "0");
+  webLogEntries.push(`[${hh}:${mm}:${ss}]${isError ? " [Lỗi]" : ""} ${clean}`);
+  if (webLogEntries.length > 20) webLogEntries.shift();
+  const logBox = document.getElementById("web-log-box");
+  if (logBox) {
+    logBox.textContent = webLogEntries.join("\n");
+    logBox.scrollTop = logBox.scrollHeight;
+  }
+}
+
 function showToast(msg: string, isError = false): void {
+  appendWebLog(msg, isError);
   const box = $("toast-box");
   const el = document.createElement("div");
   el.className = `toast${isError ? " error" : ""}`;
@@ -1105,6 +1125,9 @@ function switchScreen(screen: ScreenMode): void {
   $("dual-climax-badge").classList.toggle("hidden", screen !== "templates");
   $("cutmap-card").classList.toggle("hidden", screen !== "highlight");
   syncSettingsDrawerScope();
+  const showHlMusicBox = screen === "highlight" && Boolean(state.musicAudio);
+  document.getElementById("music-box")?.classList.toggle("hidden", !showHlMusicBox);
+  if (showHlMusicBox) drawMusicWaveform();
 
   switchTab("live");
   updateEmptyHint();
@@ -1401,8 +1424,9 @@ function syncAudioLoadedUI(name: string): void {
 
   $("btn-save-vault").classList.toggle("hidden", !state.musicRawFile);
   $("btn-dual-save-vault").classList.toggle("hidden", !state.musicRawFile);
-  $("music-box").classList.remove("hidden");
-  drawMusicWaveform();
+  const showHlMusicBox = state.activeScreen === "highlight" && Boolean(state.musicAudio);
+  document.getElementById("music-box")?.classList.toggle("hidden", !showHlMusicBox);
+  if (showHlMusicBox) drawMusicWaveform();
   persistCurrentSettings();
   recomputeDualDurationAndBeats();
 }
@@ -1636,6 +1660,7 @@ async function handleAudioFile(file: File): Promise<void> {
     $("audio-dropzone").classList.remove("loaded");
     $("audio-dropzone").classList.add("error");
     $("audio-meta").textContent = errMsg;
+    document.getElementById("music-box")?.classList.add("hidden");
     syncDualTimingUI({
       durationSec: state.dualDurationSec,
       musicStartOffset: 0,
@@ -1762,7 +1787,10 @@ function drawMusicWaveform(): void {
   ctx.moveTo(mx, 0);
   ctx.lineTo(mx, h);
   ctx.stroke();
-  $("music-start-text").textContent = `Vào nhạc: ${state.musicStartSec.toFixed(1)}s / ${dur.toFixed(1)}s`;
+  $("music-start-text").textContent =
+    state.hlMusicLockMode === "manual"
+      ? `${formatManualLockLabel(state.musicStartSec)} / ${dur.toFixed(1)}s`
+      : `Vào nhạc: ${state.musicStartSec.toFixed(1)}s / ${dur.toFixed(1)}s`;
 }
 
 function updateSafeZoneVisibility(): void {
@@ -2083,10 +2111,27 @@ function wireEvents(): void {
     const analysis = state.dualFullAnalysis;
     if (!analysis || analysis.dropCandidates.length < 2) return;
     state.dualActiveCandIdx = (state.dualActiveCandIdx + 1) % analysis.dropCandidates.length;
+    state.dualMusicLockMode = "auto";
     $<HTMLSelectElement>("dual-music-mode").value = "auto_drop";
     persistCurrentSettings();
     const cand = analysis.dropCandidates[state.dualActiveCandIdx];
     applyDualWindowFromOffset(cand.musicStartOffset, cand.globalDropTime);
+    syncMusicLockBadgesUI();
+  });
+  document.getElementById("dual-music-mode")?.addEventListener("change", () => {
+    stopDualPreview();
+    state.dualMusicLockMode = "auto";
+    persistCurrentSettings();
+    if (state.dualFullAnalysis) {
+      if ($<HTMLSelectElement>("dual-music-mode").value === "auto_drop") {
+        const cands = state.dualFullAnalysis.dropCandidates;
+        const cand = cands[state.dualActiveCandIdx % cands.length];
+        applyDualWindowFromOffset(cand.musicStartOffset, cand.globalDropTime);
+      } else {
+        applyDualWindowFromOffset(0);
+      }
+    }
+    syncMusicLockBadgesUI();
   });
 
   // Direct drag pan inside 9:16 canvas
@@ -2166,22 +2211,119 @@ function wireEvents(): void {
     });
   });
 
-  // Modals: Cài đặt, Chữ 2 dòng, Lưu làm Mẫu riêng
+  // Modals: Tùy chỉnh, Cài đặt ứng dụng, Chữ 2 dòng, Lưu làm Mẫu riêng
   const advDrawer = $("advanced-drawer");
   const capModal = $("caption-modal");
   const tplModal = $("save-template-modal");
-  const openSettingsDrawer = () => {
+
+  const refreshSystemSettingsPanel = () => {
+    const pwaStatusEl = document.getElementById("web-pwa-status");
+    const pwaInstallBtn = document.getElementById("btn-settings-pwa-install") as HTMLButtonElement | null;
+    const isStandalone =
+      window.matchMedia("(display-mode: standalone)").matches ||
+      (navigator as unknown as { standalone?: boolean }).standalone === true;
+    const isIos = /iPhone|iPad|iPod/i.test(navigator.userAgent || "");
+    if (pwaStatusEl) {
+      if (isStandalone) {
+        pwaStatusEl.textContent = "Ứng dụng đã được cài đặt trên thiết bị này.";
+      } else if (state.deferredPrompt?.prompt) {
+        pwaStatusEl.textContent = "Sẵn sàng cài đặt nhanh ra màn hình chính.";
+      } else if (isIos) {
+        pwaStatusEl.textContent = "Trên iPhone/iPad: bấm Chia sẻ → Thêm vào MH chính.";
+      } else {
+        pwaStatusEl.textContent = "Mở bằng Chrome hoặc Safari để cài ứng dụng ra màn hình.";
+      }
+    }
+    if (pwaInstallBtn) {
+      pwaInstallBtn.disabled = isStandalone;
+      pwaInstallBtn.textContent = isStandalone ? "Đã cài đặt" : "Cài ứng dụng";
+    }
+
+    const deviceInfoEl = document.getElementById("web-settings-device-info");
+    if (deviceInfoEl) {
+      const hasWebCodecs = typeof VideoEncoder !== "undefined" && typeof VideoDecoder !== "undefined";
+      const screenTag = `${window.innerWidth}×${window.innerHeight}`;
+      deviceInfoEl.textContent = `Xử lý video: ${hasWebCodecs ? "Sẵn sàng" : "Chế độ dự phòng"} · Màn hình ${screenTag}`;
+    }
+
+    const vaultSummaryEl = document.getElementById("web-vault-summary");
+    if (vaultSummaryEl) {
+      void listFavoriteTracks()
+        .then((tracks) => {
+          vaultSummaryEl.textContent = `Đã lưu ${tracks.length} bài nhạc trong kho cá nhân.`;
+        })
+        .catch(() => {
+          vaultSummaryEl.textContent = "Không đọc được số bài nhạc đã lưu.";
+        });
+    }
+  };
+
+  const openAdvancedDrawer = (mode: "customize" | "settings") => {
     stopDualPreview();
     const srcVid = $<HTMLVideoElement>("source-video");
     if (!srcVid.paused) srcVid.pause();
+    advDrawer.dataset.modalMode = mode;
+    const titleEl = document.getElementById("advanced-drawer-title");
+    if (titleEl) {
+      titleEl.textContent = mode === "customize" ? "Tùy chỉnh" : "Cài đặt ứng dụng";
+    }
+    document.getElementById("web-settings-customize-group")?.classList.toggle("hidden", mode !== "customize");
+    document.getElementById("web-settings-system-group")?.classList.toggle("hidden", mode !== "settings");
     syncSettingsDrawerScope();
     advDrawer.classList.remove("hidden");
+    if (mode === "settings") {
+      refreshSystemSettingsPanel();
+    } else if (state.activeScreen === "highlight" && state.musicAudio) {
+      document.getElementById("music-box")?.classList.remove("hidden");
+      drawMusicWaveform();
+      syncMusicLockBadgesUI();
+    }
   };
-  $("btn-open-settings").addEventListener("click", openSettingsDrawer);
-  $("btn-open-advanced-hl").addEventListener("click", openSettingsDrawer);
+
+  $("btn-open-settings").addEventListener("click", () => openAdvancedDrawer("settings"));
+  $("btn-open-advanced-hl").addEventListener("click", () => openAdvancedDrawer("customize"));
+  document.getElementById("btn-open-customize-dual")?.addEventListener("click", () => openAdvancedDrawer("customize"));
   $("btn-close-advanced").addEventListener("click", () => advDrawer.classList.add("hidden"));
   advDrawer.addEventListener("click", (e) => {
     if (e.target === advDrawer) advDrawer.classList.add("hidden");
+  });
+
+  document.getElementById("btn-settings-pwa-install")?.addEventListener("click", async () => {
+    if (state.deferredPrompt?.prompt) {
+      try {
+        await state.deferredPrompt.prompt();
+        state.deferredPrompt = null;
+        $("pwa-banner").classList.add("hidden");
+        refreshSystemSettingsPanel();
+      } catch {
+        showToast("Không thể mở hộp thoại cài đặt lúc này.", true);
+      }
+      return;
+    }
+    const isIos = /iPhone|iPad|iPod/i.test(navigator.userAgent || "");
+    showToast(
+      isIos
+        ? "Trên Safari: bấm Chia sẻ → Thêm vào MH chính."
+        : "Hãy dùng trình duyệt Chrome hoặc Safari để cài ứng dụng."
+    );
+  });
+
+  document.getElementById("btn-reset-web-prefs")?.addEventListener("click", () => {
+    saveUserSettings(DEFAULT_USER_SETTINGS);
+    applyPersistedSettings();
+    syncMusicLockBadgesUI();
+    persistCurrentSettings();
+    if (state.activeScreen === "highlight") renderCurrentVideoFrame();
+    else renderDualPreviewFrame();
+    refreshSystemSettingsPanel();
+    showToast("Đã khôi phục cài đặt mặc định.");
+  });
+
+  document.addEventListener("keydown", (e) => {
+    if (e.key !== "Escape") return;
+    if (!advDrawer.classList.contains("hidden")) advDrawer.classList.add("hidden");
+    if (!capModal.classList.contains("hidden")) capModal.classList.add("hidden");
+    if (!tplModal.classList.contains("hidden")) tplModal.classList.add("hidden");
   });
 
   $("btn-open-caption-modal").addEventListener("click", () => capModal.classList.remove("hidden"));
@@ -2232,34 +2374,42 @@ function wireEvents(): void {
       applyCaptionsFromTextarea();
       return;
     }
-    const out = await requestAiCaptions({
-      cfg,
-      lyrics: rawLyrics,
-      clipDur: timelineStore.getProject().durationSec,
-      dropTime: timelineStore.getProject().audioTrack.dropTime,
-      bpm: timelineStore.getProject().audioTrack.bpm,
-      caseMode: $<HTMLSelectElement>("caption-case").value as CaptionCaseMode,
-    });
-    if (out.captions && out.captions.length > 0) {
-      state.dualCaptions = out.captions;
-      const proj = timelineStore.getProject();
-      proj.captionBlocks = out.captions.map((c, idx) => ({
-        id: `cap_${idx + 1}`,
-        startSec: c.start,
-        endSec: c.end,
-        line1: c.line1,
-        line2: c.line2,
-        fontSizeScale: 1.0,
-        yPercent: 78,
-        style: "classic",
-      }));
-      timelineStore.setProject(proj);
-      state.captionRenderer?.invalidate();
-      renderCaptionList();
-      renderDualPreviewFrame();
-      showToast(`Đã chia xong ${out.captions.length} câu chữ chạy!`);
-    } else {
-      applyCaptionsFromTextarea();
+    const btn = $<HTMLButtonElement>("btn-caption-ai");
+    btn.disabled = true;
+    try {
+      const out = await requestAiCaptions({
+        cfg,
+        lyrics: rawLyrics,
+        clipDur: timelineStore.getProject().durationSec,
+        dropTime: timelineStore.getProject().audioTrack.dropTime,
+        bpm: timelineStore.getProject().audioTrack.bpm,
+        caseMode: $<HTMLSelectElement>("caption-case").value as CaptionCaseMode,
+      });
+      if (out.captions && out.captions.length > 0) {
+        state.dualCaptions = out.captions;
+        const proj = timelineStore.getProject();
+        proj.captionBlocks = out.captions.map((c, idx) => ({
+          id: `cap_${idx + 1}`,
+          startSec: c.start,
+          endSec: c.end,
+          line1: c.line1,
+          line2: c.line2,
+          fontSizeScale: 1.0,
+          yPercent: 78,
+          style: "classic",
+        }));
+        timelineStore.setProject(proj);
+        state.captionRenderer?.invalidate();
+        renderCaptionList();
+        renderDualPreviewFrame();
+        showToast(`Đã chia xong ${out.captions.length} câu chữ chạy!`);
+      } else {
+        applyCaptionsFromTextarea();
+      }
+    } catch (err) {
+      showToast((err as Error).message || "Không thể chia chữ bằng Trợ lý AI.", true);
+    } finally {
+      btn.disabled = false;
     }
   });
 
@@ -2386,9 +2536,18 @@ function wireEvents(): void {
       syncMusicLockBadgesUI();
       $("audio-meta").textContent = `${formatManualLockLabel(locked.startSec)} / ${dur.toFixed(1)}s`;
     };
-    musicCanvasEl.addEventListener("pointerdown", (e) => { draggingHlMusic = true; pickHlMusicAt(e); });
+    musicCanvasEl.addEventListener("pointerdown", (e) => {
+      draggingHlMusic = true;
+      try {
+        musicCanvasEl.setPointerCapture(e.pointerId);
+      } catch {
+        // ignore
+      }
+      pickHlMusicAt(e);
+    });
     window.addEventListener("pointermove", (e) => { if (draggingHlMusic) pickHlMusicAt(e); });
     window.addEventListener("pointerup", () => { draggingHlMusic = false; });
+    window.addEventListener("pointercancel", () => { draggingHlMusic = false; });
   }
   document.getElementById("btn-hl-music-auto")?.addEventListener("click", () => {
     const autoSec = state.musicScan?.hypeDropStartSec ?? 0;
@@ -2476,6 +2635,54 @@ function wireEvents(): void {
       if (state.activeScreen === "highlight") renderCurrentVideoFrame();
     });
   });
+  bindDebouncedRangeSlider($<HTMLInputElement>("vol-game"), {
+    debounceMs: 120,
+    onPreviewLabel: (v) => {
+      $("vol-game-val").textContent = `${Math.round(v)}%`;
+    },
+    onCommit: () => {
+      persistCurrentSettings();
+    },
+  });
+  bindDebouncedRangeSlider($<HTMLInputElement>("vol-music"), {
+    debounceMs: 120,
+    onPreviewLabel: (v) => {
+      $("vol-music-val").textContent = `${Math.round(v)}%`;
+      const audioEl = getPreviewAudioEl();
+      if (audioEl) audioEl.volume = Math.max(0, Math.min(1, v / 100));
+    },
+    onCommit: () => {
+      persistCurrentSettings();
+    },
+  });
+  bindDebouncedRangeSlider($<HTMLInputElement>("game-offset-ms"), {
+    debounceMs: 120,
+    onPreviewLabel: (v) => {
+      $("game-offset-ms-val").textContent = `${Math.round(v)}ms`;
+    },
+    onCommit: (v) => {
+      document.querySelectorAll<HTMLButtonElement>(".offset-chip").forEach((c) => {
+        c.classList.toggle("active", Number(c.dataset.offset) === Math.round(v));
+      });
+    },
+  });
+  document.querySelectorAll<HTMLButtonElement>(".offset-chip").forEach((chip) => {
+    chip.addEventListener("click", () => {
+      const off = Number(chip.dataset.offset || 0);
+      $<HTMLInputElement>("game-offset-ms").value = String(off);
+      $("game-offset-ms-val").textContent = `${off}ms`;
+      document.querySelectorAll<HTMLButtonElement>(".offset-chip").forEach((c) => c.classList.toggle("active", c === chip));
+    });
+  });
+  bindDebouncedRangeSlider($<HTMLInputElement>("pan-x"), {
+    debounceMs: 120,
+    onPreviewLabel: (v) => {
+      $("pan-x-val").textContent = `${Math.round(v)}%`;
+    },
+    onCommit: () => {
+      if (state.activeScreen === "highlight") renderCurrentVideoFrame();
+    },
+  });
 
   // AI settings inside modal
   const syncDsCfg = () => {
@@ -2501,10 +2708,18 @@ function wireEvents(): void {
     });
   });
   $("btn-ds-test").addEventListener("click", async () => {
-    syncDsCfg();
-    const res = await testAiConnection(loadAiConfig());
-    $("ds-status").textContent = res.message;
-    showToast(res.message, !res.ok);
+    const btn = $<HTMLButtonElement>("btn-ds-test");
+    btn.disabled = true;
+    try {
+      syncDsCfg();
+      const res = await testAiConnection(loadAiConfig());
+      $("ds-status").textContent = res.message;
+      showToast(res.message, !res.ok);
+    } catch (err) {
+      showToast((err as Error).message || "Không thể kiểm tra kết nối Trợ lý AI.", true);
+    } finally {
+      btn.disabled = false;
+    }
   });
   $("btn-ds-direct").addEventListener("click", async () => {
     syncDsCfg();
@@ -2512,35 +2727,61 @@ function wireEvents(): void {
       showToast("Hãy chọn nhạc trước khi nhờ Trợ lý AI!", true);
       return;
     }
-    const cfg = loadAiConfig();
-    const imgs = cfg.enableVision ? compressImagesForVision([state.topBitmap, state.bottomBitmap], 512, 0.72) : [];
-    const res = await directEditRecipeWithAi({
-      cfg,
-      telemetry: state.dualTelemetry,
-      photoCount: Math.max(1, getDualPhotoCount() || 2),
-      lyrics: $<HTMLTextAreaElement>("caption-input").value,
-      imageDataUrls: imgs,
-      offlineRecipe: state.dualRecipe,
-      clipDur: timelineStore.getProject().durationSec,
-      caseMode: $<HTMLSelectElement>("caption-case").value as CaptionCaseMode,
-    });
-    const matched = state.generatedTemplates.find((g) => g.blueprint.archetype === res.recipe.archetypeId);
-    if (matched) applyGeneratedTemplate(matched);
-    showToast(`Trợ lý AI đã gợi ý mẫu: ${matched?.blueprint.name || res.recipe.label}`);
+    const btn = $<HTMLButtonElement>("btn-ds-direct");
+    btn.disabled = true;
+    try {
+      const cfg = loadAiConfig();
+      const imgs = cfg.enableVision ? compressImagesForVision([state.topBitmap, state.bottomBitmap], 512, 0.72) : [];
+      const res = await directEditRecipeWithAi({
+        cfg,
+        telemetry: state.dualTelemetry,
+        photoCount: Math.max(1, getDualPhotoCount() || 2),
+        lyrics: $<HTMLTextAreaElement>("caption-input").value,
+        imageDataUrls: imgs,
+        offlineRecipe: state.dualRecipe,
+        clipDur: timelineStore.getProject().durationSec,
+        caseMode: $<HTMLSelectElement>("caption-case").value as CaptionCaseMode,
+      });
+      const matched = state.generatedTemplates.find((g) => g.blueprint.archetype === res.recipe.archetypeId);
+      if (matched) applyGeneratedTemplate(matched);
+      showToast(`Trợ lý AI đã gợi ý mẫu: ${matched?.blueprint.name || res.recipe.label}`);
+    } catch (err) {
+      showToast((err as Error).message || "Trợ lý AI gặp lỗi khi chọn mẫu.", true);
+    } finally {
+      btn.disabled = false;
+    }
   });
   $("btn-dual-ai-scan").addEventListener("click", async () => {
-    if (!state.musicAudio) return;
+    if (!state.musicAudio) {
+      showToast("Hãy chọn nhạc trước khi quét bằng AI!", true);
+      return;
+    }
     const key = $<HTMLInputElement>("dual-ai-key").value.trim();
-    if (!key) return;
-    const aiDir = await analyzeMusicWithGemini(
-      audioBufferToMono(state.musicAudio),
-      state.musicAudio.sampleRate,
-      state.dualDurationSec,
-      key
-    );
-    if (state.dualFullAnalysis) {
-      state.dualFullAnalysis.aiDirection = aiDir;
-      applyDualWindowFromOffset(aiDir.bestClipStartSec, aiDir.exactDropImpactSec);
+    if (!key) {
+      showToast("Hãy nhập mã khóa mở rộng trước!", true);
+      return;
+    }
+    const btn = $<HTMLButtonElement>("btn-dual-ai-scan");
+    btn.disabled = true;
+    try {
+      const aiDir = await analyzeMusicWithGemini(
+        audioBufferToMono(state.musicAudio),
+        state.musicAudio.sampleRate,
+        state.dualDurationSec,
+        key
+      );
+      if (state.dualFullAnalysis) {
+        state.dualFullAnalysis.aiDirection = aiDir;
+        const offsetToUse =
+          state.dualMusicLockMode === "manual" ? state.dualMusicStartOffset : aiDir.bestClipStartSec;
+        applyDualWindowFromOffset(offsetToUse, aiDir.exactDropImpactSec);
+        syncMusicLockBadgesUI();
+      }
+      showToast("Đã quét cấu trúc nhạc bằng AI.");
+    } catch (err) {
+      showToast((err as Error).message || "Không thể quét nhạc bằng AI lúc này.", true);
+    } finally {
+      btn.disabled = false;
     }
   });
 
@@ -2611,24 +2852,43 @@ function wireEvents(): void {
       showToast("Hãy chọn Video Game trước!", true);
       return;
     }
-    const res = await scanBannersHardware(state.track, (pct, msg) => setProgress(pct, msg));
-    state.badSegments = res.badSegments;
-    state.keepSegments = res.keepSegments;
-    state.segments = buildTimelineSegments(res.keepSegments, res.badSegments, state.track.durationSec);
-    state.selectedSegmentIdx = state.segments.length ? 0 : -1;
-    drawCutMap();
-    showToast(`Giữ ${res.keepSegments.length} đoạn sạch, bỏ ${res.badSegments.length} đoạn thừa.`);
+    const btn = $<HTMLButtonElement>("btn-scan-banners");
+    btn.disabled = true;
+    try {
+      const res = await scanBannersHardware(state.track, (pct, msg) => setProgress(pct, msg));
+      state.badSegments = res.badSegments;
+      state.keepSegments = res.keepSegments;
+      state.segments = buildTimelineSegments(res.keepSegments, res.badSegments, state.track.durationSec);
+      state.selectedSegmentIdx = state.segments.length ? 0 : -1;
+      drawCutMap();
+      showToast(`Giữ ${res.keepSegments.length} đoạn sạch, bỏ ${res.badSegments.length} đoạn thừa.`);
+    } catch (err) {
+      showToast((err as Error).message || "Không thể quét video lúc này.", true);
+    } finally {
+      btn.disabled = false;
+    }
   });
   $("btn-auto-sync").addEventListener("click", async () => {
-    if (!state.track) return;
-    const res = await estimateAutoSyncHardware(state.track, state.gameAudio, state.keepSegments[0]?.start || 0, (m) =>
-      setProgress(50, m)
-    );
-    if (res.reliable) {
-      $<HTMLInputElement>("game-offset-ms").value = String(res.recommendedOffsetMs);
-      $("game-offset-ms-val").textContent = `${res.recommendedOffsetMs}ms`;
+    if (!state.track) {
+      showToast("Hãy chọn Video Game trước!", true);
+      return;
     }
-    showToast(res.message, !res.reliable);
+    const btn = $<HTMLButtonElement>("btn-auto-sync");
+    btn.disabled = true;
+    try {
+      const res = await estimateAutoSyncHardware(state.track, state.gameAudio, state.keepSegments[0]?.start || 0, (m) =>
+        setProgress(50, m)
+      );
+      if (res.reliable) {
+        $<HTMLInputElement>("game-offset-ms").value = String(res.recommendedOffsetMs);
+        $("game-offset-ms-val").textContent = `${res.recommendedOffsetMs}ms`;
+      }
+      showToast(res.message, !res.reliable);
+    } catch (err) {
+      showToast((err as Error).message || "Không thể tự khớp tiếng súng.", true);
+    } finally {
+      btn.disabled = false;
+    }
   });
   $("btn-sync-5s").addEventListener("click", () => {
     if (!state.track) return;

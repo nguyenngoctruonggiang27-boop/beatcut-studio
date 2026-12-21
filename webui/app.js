@@ -493,18 +493,19 @@
   function updateMusicStartFromMode() {
     const scan = appState.musicScan;
     if (!scan) return;
+    const lbl = $("music-start-label");
     if (appState.hlMusicLockMode === "manual") {
       syncPcMusicLockBadgesUI();
-      $("music-start-label").textContent = `Thủ công (${formatPcMinSec(appState.musicStartSec)}) / ${Number(scan.duration_sec || 0).toFixed(1)}s`;
+      if (lbl) lbl.textContent = `Thủ công (${formatPcMinSec(appState.musicStartSec)}) / ${Number(scan.duration_sec || 0).toFixed(1)}s`;
       return;
     }
-    const mode = $("music-start-mode").value;
+    const mode = $("music-start-mode")?.value || "hype_drop";
     if (mode === "hype_drop") {
       appState.musicStartSec = Number(scan.hype_drop_start_sec || 0);
     } else if (mode === "skip_silence") {
       appState.musicStartSec = Number(scan.vocal_or_beat_in_sec || scan.silence_end_sec || 0);
     }
-    $("music-start-label").textContent = `Vào nhạc: ${appState.musicStartSec.toFixed(1)}s / ${Number(scan.duration_sec || 0).toFixed(1)}s`;
+    if (lbl) lbl.textContent = `Vào nhạc: ${appState.musicStartSec.toFixed(1)}s / ${Number(scan.duration_sec || 0).toFixed(1)}s`;
     syncPcMusicLockBadgesUI();
   }
 
@@ -557,7 +558,12 @@
     ctx.fillStyle = "#ffffff";
     ctx.fillRect(mx - 3, 0, 6, 8);
 
-    $("music-start-label").textContent = `Vào nhạc: ${appState.musicStartSec.toFixed(1)}s / ${dur.toFixed(1)}s`;
+    const lbl = $("music-start-label");
+    if (lbl) {
+      lbl.textContent = appState.hlMusicLockMode === "manual"
+        ? `Thủ công (${formatPcMinSec(appState.musicStartSec)}) / ${dur.toFixed(1)}s`
+        : `Vào nhạc: ${appState.musicStartSec.toFixed(1)}s / ${dur.toFixed(1)}s`;
+    }
   }
 
   function pcSyncUserTemplatesAndGallery() {
@@ -615,6 +621,14 @@
     if (!item || !hw?.StudioTimelineStore) return;
     appState.selectedTemplateId = item.blueprint.id;
     appState.dualRecipe = item.recipe;
+    if (appState.dualMusicLockMode === "manual" && item.project?.audioTrack) {
+      const maxOff = appState.musicAudioBuffer
+        ? Math.max(0, appState.musicAudioBuffer.duration - 1.0)
+        : Math.max(0, Number(appState.dualMusicStartOffset || 0));
+      const clamped = Number(Math.max(0, Math.min(maxOff, Number(appState.dualMusicStartOffset || 0))).toFixed(2));
+      appState.dualMusicStartOffset = clamped;
+      item.project.audioTrack.musicStartOffset = clamped;
+    }
     if (!appState.timelineStore) {
       appState.timelineStore = new hw.StudioTimelineStore(item.project);
       appState.timelineStore.subscribe(() => {
@@ -632,6 +646,7 @@
     if ($("dual-climax-badge")) {
       $("dual-climax-badge").textContent = `Cao trào ${item.project.audioTrack.dropTime.toFixed(1)}s`;
     }
+    syncPcMusicLockBadgesUI();
     pcRenderTemplateGallery();
     renderDualPreviewFrame(appState.dualCurrentTimeSec);
   }
@@ -1236,7 +1251,10 @@
       if (appState.dualFullAnalysis) {
         appState.dualFullAnalysis.aiDirection = aiDir;
         if (statusEl) statusEl.textContent = `AI Gemini Active (${aiDir.bpm} BPM)`;
-        applyDualWindowFromOffset(aiDir.bestClipStartSec, aiDir.exactDropImpactSec);
+        const targetStart = appState.dualMusicLockMode === "manual"
+          ? appState.dualMusicStartOffset
+          : aiDir.bestClipStartSec;
+        applyDualWindowFromOffset(targetStart, aiDir.exactDropImpactSec);
         if (!silent) showToast(`AI Gemini đã khóa nhịp Drop: ${aiDir.energyProfile}`);
       }
     } catch (err) {
@@ -1738,11 +1756,24 @@
     });
   }
 
+  function openPcSettingsModal(mode) {
+    const modal = $("settings-modal");
+    if (!modal) return;
+    const isCustomize = mode === "customize";
+    modal.dataset.modalMode = isCustomize ? "customize" : "settings";
+    $("settings-customize-group")?.classList.toggle("hidden", !isCustomize);
+    $("settings-system-group")?.classList.toggle("hidden", isCustomize);
+    const title = $("settings-modal-title");
+    if (title) title.textContent = isCustomize ? "Tùy chỉnh" : "Cài đặt ứng dụng";
+    syncPcSettingsScope();
+    modal.classList.remove("hidden");
+  }
+
   function switchPcMode(mode) {
     if (appState.activeMode === mode) return;
     stopDualPreview();
     const video = $("preview-video");
-    if (!video.paused) video.pause();
+    if (video && !video.paused) video.pause();
 
     appState.activeMode = mode;
     const shell = document.querySelector(".app-shell");
@@ -1775,8 +1806,8 @@
   }
 
   function revealSaveButtons() {
-    $("btn-save-video").classList.remove("hidden");
-    $("btn-mobile-save").classList.remove("hidden");
+    $("btn-save-video")?.classList.remove("hidden");
+    $("btn-mobile-save")?.classList.remove("hidden");
   }
 
   async function saveVideoToDevice() {
@@ -2100,9 +2131,14 @@
     stopDualPreview();
     const btn = $("btn-dual-export");
     const diagEl = $("dual-export-diag");
-    btn.disabled = true;
-    diagEl.classList.add("hidden");
-    diagEl.classList.remove("error");
+    if (btn) btn.disabled = true;
+    if (diagEl) {
+      diagEl.classList.add("hidden");
+      diagEl.classList.remove("error");
+    }
+    if ($("progress-pct")) $("progress-pct").textContent = "0%";
+    if ($("progress-fill")) $("progress-fill").style.width = "0%";
+    if ($("progress-msg")) $("progress-msg").textContent = "Đang chuẩn bị xuất video...";
 
     const quality = $("dual-quality").value;
     const pcFilter = $("dual-color-filter").value;
@@ -2134,6 +2170,7 @@
             bottomTransform: { ...effBotXf },
             musicAudio: appState.musicAudioBuffer,
             musicStartSec: appState.dualMusicStartOffset,
+            musicStartMode: appState.dualMusicLockMode,
             musicVolume: musicVol,
             loopShortMusic: true,
             durationSec: appState.dualDurationSec,
@@ -2250,28 +2287,32 @@
         diagEl.textContent = `FFmpeg PC (H.264 yuv420p + AAC 192k) · ${resultData.output_path || "Hoàn tất"}`;
       }
 
-      diagEl.classList.remove("hidden");
+      if (diagEl) diagEl.classList.remove("hidden");
       appState.previewId = resultData.preview_id;
       appState.previewUrl = `${resultData.preview_url}?t=${Date.now()}`;
       appState.downloadUrl = resultData.download_url || `${resultData.preview_url}?download=1`;
-    $("tab-preview").disabled = false;
-    $("progress-msg").textContent = "Hoàn tất lưu video!";
-    $("progress-pct").textContent = "100%";
-    $("progress-fill").style.width = "100%";
+    if ($("tab-preview")) $("tab-preview").disabled = false;
+    if ($("progress-msg")) $("progress-msg").textContent = "Hoàn tất lưu video!";
+    if ($("progress-pct")) $("progress-pct").textContent = "100%";
+    if ($("progress-fill")) $("progress-fill").style.width = "100%";
     switchStageTab("preview", { forceReload: true, autoPlay: true });
     revealSaveButtons();
     playExportChime();
     showToast("Đã tạo video xong!");
   } catch (err) {
     const msg = err?.message || String(err);
-    diagEl.textContent = `Lỗi lưu video: ${msg}`;
-    diagEl.classList.add("error");
-    diagEl.classList.remove("hidden");
-    $("progress-msg").textContent = msg;
+    if (diagEl) {
+      diagEl.textContent = `Lỗi lưu video: ${msg}`;
+      diagEl.classList.add("error");
+      diagEl.classList.remove("hidden");
+    }
+    if ($("progress-msg")) $("progress-msg").textContent = msg;
+    if ($("progress-pct")) $("progress-pct").textContent = "0%";
+    if ($("progress-fill")) $("progress-fill").style.width = "0%";
     showToast(msg, true);
   } finally {
     if (wakeLock) wakeLock.release().catch(() => {});
-    btn.disabled = false;
+    if (btn) btn.disabled = false;
     if ($("dual-btn-prog-fill")) $("dual-btn-prog-fill").style.width = "0%";
     if ($("dual-btn-label")) $("dual-btn-label").textContent = "Lưu Video (HD)";
   }
@@ -2695,6 +2736,10 @@
     capModal?.addEventListener("click", (e) => {
       if (e.target === capModal) closeCapModal();
     });
+    const settingsModal = $("settings-modal");
+    settingsModal?.addEventListener("click", (e) => {
+      if (e.target === settingsModal) settingsModal.classList.add("hidden");
+    });
     window.addEventListener("keydown", (e) => {
       if (e.key === "Escape") {
         $("settings-modal")?.classList.add("hidden");
@@ -2749,60 +2794,82 @@
       const hw = window.BeatCutDualHW;
       const fn = hw?.testAiConnection || hw?.testDeepSeekConnection;
       if (!fn) return;
-      $("ds-status").textContent = "Đang kiểm tra kết nối...";
-      const res = await fn(getDsUiCfg());
-      $("ds-status").textContent = res.message;
-      showToast(res.message, !res.ok);
+      const btn = $("btn-ds-test");
+      if (btn) btn.disabled = true;
+      setText("ds-status", "Đang kiểm tra kết nối...");
+      try {
+        const res = await fn(getDsUiCfg());
+        setText("ds-status", res.message);
+        showToast(res.message, !res.ok);
+      } catch (err) {
+        const msg = err?.message || String(err);
+        setText("ds-status", msg);
+        showToast(msg, true);
+      } finally {
+        if (btn) btn.disabled = false;
+      }
     });
 
     $("btn-ds-direct")?.addEventListener("click", async () => {
       const hw = window.BeatCutDualHW;
       const directFn = hw?.directEditRecipeWithAi || hw?.directEditRecipe;
       if (!directFn || !appState.dualTelemetry || !appState.dualRecipe) {
-        showToast("Hãy nạp nhạc trước khi gọi Qwen AI Director!", true);
+        showToast("Hãy nạp nhạc trước khi nhờ Trợ lý AI chọn mẫu!", true);
         return;
       }
+      const btn = $("btn-ds-direct");
+      if (btn) btn.disabled = true;
       const cfg = getDsUiCfg();
       setText("ds-status", `Đang hỏi ${cfg.model}...`);
-      const imgUrls =
-        cfg.enableVision && hw?.compressImagesForVision
-          ? hw.compressImagesForVision([appState.topBitmap, appState.bottomBitmap], 512, 0.72)
-          : [];
-      const res = await directFn({
-        cfg,
-        telemetry: appState.dualTelemetry,
-        photoCount: Math.max(1, getPcPhotoCount() || 2),
-        lyrics: getVal("caption-input", ""),
-        imageDataUrls: imgUrls,
-        offlineRecipe: appState.dualRecipe,
-        clipDur: appState.dualDurationSec,
-        caseMode: getVal("caption-case", "upper_no_accent"),
-      });
-      applyPcRecipeToControls(res.recipe, hw.describeTelemetry(appState.dualTelemetry));
-      if (res.captions?.length) {
-        appState.dualCaptions = res.captions;
-        appState.captionRenderer?.invalidate();
-        renderPcCaptionList();
+      try {
+        const imgUrls =
+          cfg.enableVision && hw?.compressImagesForVision
+            ? hw.compressImagesForVision([appState.topBitmap, appState.bottomBitmap], 512, 0.72)
+            : [];
+        const res = await directFn({
+          cfg,
+          telemetry: appState.dualTelemetry,
+          photoCount: Math.max(1, getPcPhotoCount() || 2),
+          lyrics: getVal("caption-input", ""),
+          imageDataUrls: imgUrls,
+          offlineRecipe: appState.dualRecipe,
+          clipDur: appState.dualDurationSec,
+          caseMode: getVal("caption-case", "upper_no_accent"),
+        });
+        applyPcRecipeToControls(res.recipe, hw.describeTelemetry(appState.dualTelemetry));
+        if (res.captions?.length) {
+          appState.dualCaptions = res.captions;
+          appState.captionRenderer?.invalidate();
+          renderPcCaptionList();
+        }
+        if (res.error) {
+          setText("ds-status", `Dùng mặc định (${res.error})`);
+          showToast(`AI fallback: ${res.error}`, true);
+        } else {
+          setText("ds-status", `Đã chọn mẫu: ${res.recipe.label}`);
+          showToast(`${cfg.model}${res.visionUsed ? " · Vision" : ""} đã chọn mẫu: ${res.recipe.label}`);
+        }
+        pcSyncUserTemplatesAndGallery();
+        renderDualPreviewFrame();
+      } catch (err) {
+        const msg = err?.message || String(err);
+        setText("ds-status", `Lỗi: ${msg}`);
+        showToast(msg, true);
+      } finally {
+        if (btn) btn.disabled = false;
       }
-      if (res.error) {
-        setText("ds-status", `Dùng mặc định (${res.error})`);
-        showToast(`AI fallback: ${res.error}`, true);
-      } else {
-        setText("ds-status", `Đã chọn mẫu: ${res.recipe.label}`);
-        showToast(`${cfg.model}${res.visionUsed ? " · Vision" : ""} đã chọn mẫu: ${res.recipe.label}`);
-      }
-      pcSyncUserTemplatesAndGallery();
-      renderDualPreviewFrame();
     });
 
     $("btn-pc-neural-analyze")?.addEventListener("click", async () => {
       if (!appState.audioId) {
-        showToast("Hãy nạp nhạc trước khi phân tích ONNX trên PC!", true);
+        showToast("Hãy nạp nhạc trước khi quét nhịp thông minh!", true);
         return;
       }
       const btn = $("btn-pc-neural-analyze");
-      btn.disabled = true;
-      btn.textContent = "Đang chạy ONNX PC (Chặng 1-3)...";
+      if (btn) {
+        btn.disabled = true;
+        btn.textContent = "Đang quét nhịp thông minh...";
+      }
       try {
         const res = await apiJson("/api/analyze-neural", {
           method: "POST",
@@ -2810,31 +2877,36 @@
           body: JSON.stringify({
             audio_id: appState.audioId,
             clip_duration_sec: appState.dualDurationSec || 20.0,
+            start_sec_override: appState.dualMusicLockMode === "manual" ? Number(appState.dualMusicStartOffset || 0) : null,
             beat_model: "small0",
             enable_lyrics: false,
             whisper_model: "base",
           }),
         });
+        const effOffset = appState.dualMusicLockMode === "manual"
+          ? Number(appState.dualMusicStartOffset || 0)
+          : Number(res.musicStartOffset || 0);
         const localKicks = (res.kickTimes || [])
-          .filter((t) => t >= (res.musicStartOffset || 0) && t <= (res.musicStartOffset || 0) + appState.dualDurationSec)
-          .map((t) => Number((t - (res.musicStartOffset || 0)).toFixed(3)));
+          .filter((t) => t >= effOffset && t <= effOffset + appState.dualDurationSec)
+          .map((t) => Number((t - effOffset).toFixed(3)));
         if (typeof res.bpm === "number" && res.bpm > 0) appState.dualBpm = res.bpm;
-        if (typeof res.musicStartOffset === "number") appState.dualMusicStartOffset = res.musicStartOffset;
+        if (appState.dualMusicLockMode !== "manual" && typeof res.musicStartOffset === "number") {
+          appState.dualMusicStartOffset = res.musicStartOffset;
+        }
         if (typeof res.dropTime === "number") appState.dualDropTime = res.dropTime;
         if (localKicks.length > 0) appState.dualKickTimes = localKicks;
         setText("dual-climax-badge", `Cao trào ${appState.dualDropTime.toFixed(1)}s`);
         setText("dual-beat-info", formatDualBeatSummary());
         pcSyncUserTemplatesAndGallery();
         renderDualPreviewFrame();
-        const st = res.stageStats || {};
-        const maxPeakMb = Math.round(Math.max(st.drums?.peak_rss_mb || 0, st.beats?.peak_rss_mb || 0));
-        const beatEng = st.beats?.engine || "ONNX";
-        showToast(`Neural PC hoàn tất (${beatEng}, Peak RSS ${maxPeakMb} MB)!`);
+        showToast("Quét nhịp thông minh hoàn tất!");
       } catch (err) {
         showToast(err.message || String(err), true);
       } finally {
-        btn.disabled = false;
-        btn.textContent = "Phân tích Nhịp Neural PC (ONNX)";
+        if (btn) {
+          btn.disabled = false;
+          btn.textContent = "Quét nhịp thông minh trên máy";
+        }
       }
     });
 
@@ -3100,11 +3172,13 @@
       });
     }
     $("dual-export-engine")?.addEventListener("change", savePcSettings);
-    $("dual-music-mode").addEventListener("change", () => {
+    $("dual-music-mode")?.addEventListener("change", () => {
       stopDualPreview();
+      appState.dualMusicLockMode = "auto";
+      syncPcMusicLockBadgesUI();
       savePcSettings();
       if (!appState.dualFullAnalysis) return;
-      if ($("dual-music-mode").value === "auto_drop") {
+      if ($("dual-music-mode")?.value === "auto_drop") {
         const cands = appState.dualFullAnalysis.dropCandidates;
         const cand = cands[appState.dualActiveCandIdx % cands.length];
         applyDualWindowFromOffset(cand.musicStartOffset, cand.globalDropTime);
@@ -3112,15 +3186,17 @@
         applyDualWindowFromOffset(0);
       }
     });
-    $("btn-dual-next-drop").addEventListener("click", () => {
+    $("btn-dual-next-drop")?.addEventListener("click", () => {
       stopDualPreview();
       const analysis = appState.dualFullAnalysis;
       if (!analysis || analysis.dropCandidates.length < 2) return;
       appState.dualActiveCandIdx = (appState.dualActiveCandIdx + 1) % analysis.dropCandidates.length;
-      $("dual-music-mode").value = "auto_drop";
+      appState.dualMusicLockMode = "auto";
+      if ($("dual-music-mode")) $("dual-music-mode").value = "auto_drop";
       savePcSettings();
       const cand = analysis.dropCandidates[appState.dualActiveCandIdx];
       applyDualWindowFromOffset(cand.musicStartOffset, cand.globalDropTime);
+      syncPcMusicLockBadgesUI();
       showToast(`Đã chuyển sang ${cand.label}`);
     });
     let musicStartCommitTimer = null;
@@ -3137,17 +3213,17 @@
         syncPcMusicLockBadgesUI();
       }, 120);
     };
-    $("dual-music-start").addEventListener("input", () => {
-      const v = Number($("dual-music-start").value);
+    $("dual-music-start")?.addEventListener("input", () => {
+      const v = Number($("dual-music-start")?.value || 0);
       const hw = window.BeatCutDualHW;
       setText("dual-music-start-val", hw?.formatMinSec ? hw.formatMinSec(v) : `${v.toFixed(1)}s`);
     });
     ["change", "pointerup", "touchend", "blur"].forEach((ev) => {
-      $("dual-music-start").addEventListener(ev, () => commitPcManualMusicStart(Number($("dual-music-start").value)));
+      $("dual-music-start")?.addEventListener(ev, () => commitPcManualMusicStart(Number($("dual-music-start")?.value || 0)));
     });
     $("btn-dual-music-auto")?.addEventListener("click", () => {
       appState.dualMusicLockMode = "auto";
-      $("dual-music-mode").value = "auto_drop";
+      if ($("dual-music-mode")) $("dual-music-mode").value = "auto_drop";
       const c0 = appState.dualFullAnalysis?.dropCandidates?.[0];
       if (c0) applyDualWindowFromOffset(c0.musicStartOffset, c0.globalDropTime);
       syncPcMusicLockBadgesUI();
@@ -3298,14 +3374,16 @@
       chip.addEventListener("click", () => setOffsetMs(chip.dataset.offset));
     });
 
-    $("btn-auto-sync").addEventListener("click", async () => {
+    $("btn-auto-sync")?.addEventListener("click", async () => {
       if (!appState.videoId) {
-        showToast("Hãy nạp Video Game trước khi Tự canh chỉnh!", true);
+        showToast("Hãy nạp Video Game trước khi tự khớp tiếng súng!", true);
         return;
       }
       const btn = $("btn-auto-sync");
-      btn.disabled = true;
-      btn.textContent = "Đang đo sync...";
+      if (btn) {
+        btn.disabled = true;
+        btn.textContent = "Đang khớp...";
+      }
       try {
         const startSec = appState.timeline && appState.timeline.segments.length
           ? appState.timeline.segments[0].source_start_sec
@@ -3320,49 +3398,55 @@
       } catch (err) {
         showToast(err.message, true);
       } finally {
-        btn.disabled = false;
-        btn.textContent = "Tự canh chỉnh (Auto-Sync)";
+        if (btn) {
+          btn.disabled = false;
+          btn.textContent = "Tự khớp tiếng súng";
+        }
       }
     });
 
-    $("btn-sync-test-5s").addEventListener("click", async () => {
+    $("btn-sync-test-5s")?.addEventListener("click", async () => {
       if (!appState.videoId) {
-        showToast("Hãy nạp Video Game trước khi Thử Sync 5s!", true);
+        showToast("Hãy nạp Video Game trước khi nghe thử 5s!", true);
         return;
       }
       const btn = $("btn-sync-test-5s");
-      btn.disabled = true;
-      btn.textContent = "Đang cắt 5s...";
+      if (btn) {
+        btn.disabled = true;
+        btn.textContent = "Đang cắt 5s...";
+      }
       try {
         const res = await apiJson("/api/export/sync-test", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
-            game_audio_offset_ms: Number($("game-offset-ms").value || 0),
-            game_volume: Number($("vol-game").value) / 100,
-            music_volume: Number($("vol-music").value) / 100,
-            aspect_mode: $("aspect-mode").value || "original",
-            color_filter: $("color-filter").value || "none",
-            color_intensity: Number($("color-intensity").value) / 100,
+            game_audio_offset_ms: Number($("game-offset-ms")?.value || 0),
+            game_volume: Number($("vol-game")?.value || 35) / 100,
+            music_volume: Number($("vol-music")?.value || 100) / 100,
+            aspect_mode: $("aspect-mode")?.value || "original",
+            color_filter: $("color-filter")?.value || "none",
+            color_intensity: Number($("color-intensity")?.value || 85) / 100,
           }),
         });
         appState.previewId = res.preview_id;
         appState.previewUrl = `${res.preview_url}?t=${Date.now()}`;
         appState.downloadUrl = res.download_url || `${res.preview_url}?download=1`;
-        $("tab-preview").disabled = false;
+        if ($("tab-preview")) $("tab-preview").disabled = false;
         switchStageTab("preview", { forceReload: true, autoPlay: true });
         revealSaveButtons();
-        showToast(`Xong Thử Sync 5s (${Number($("game-offset-ms").value)}ms)!`);
+        showToast(`Xong nghe thử 5s (${Number($("game-offset-ms")?.value || 0)}ms)!`);
       } catch (err) {
         showToast(err.message, true);
       } finally {
-        btn.disabled = false;
-        btn.textContent = "Thử Sync 5s";
+        if (btn) {
+          btn.disabled = false;
+          btn.textContent = "Nghe thử 5s";
+        }
       }
     });
 
-    $("music-start-mode").addEventListener("change", () => {
-      appState.hlMusicLockMode = $("music-start-mode").value === "manual" ? "manual" : "auto";
+    $("music-start-mode")?.addEventListener("change", () => {
+      appState.hlMusicLockMode = $("music-start-mode")?.value === "manual" ? "manual" : "auto";
       updateMusicStartFromMode();
       drawMusicScanner();
       savePcSettings();
@@ -3370,31 +3454,34 @@
     const scanCanvas = $("music-scan-canvas");
     let draggingMusic = false;
     const pickMusicTime = (evt) => {
-      if (!appState.musicScan) return;
+      if (!appState.musicScan || !scanCanvas) return;
       const rect = scanCanvas.getBoundingClientRect();
       const ratio = Math.max(0, Math.min(1, (evt.clientX - rect.left) / Math.max(1, rect.width)));
       appState.musicStartSec = Number((ratio * appState.musicScan.duration_sec).toFixed(2));
       appState.hlMusicLockMode = "manual";
-      $("music-start-mode").value = "manual";
+      if ($("music-start-mode")) $("music-start-mode").value = "manual";
       drawMusicScanner();
       syncPcMusicLockBadgesUI();
     };
-    scanCanvas.addEventListener("pointerdown", (e) => { draggingMusic = true; pickMusicTime(e); });
-    window.addEventListener("pointermove", (e) => { if (draggingMusic) pickMusicTime(e); });
-    window.addEventListener("pointerup", () => { draggingMusic = false; });
+    if (scanCanvas) {
+      scanCanvas.addEventListener("pointerdown", (e) => { draggingMusic = true; pickMusicTime(e); });
+      window.addEventListener("pointermove", (e) => { if (draggingMusic) pickMusicTime(e); });
+      window.addEventListener("pointerup", () => { draggingMusic = false; });
+    }
     $("btn-hl-music-auto")?.addEventListener("click", () => {
       appState.hlMusicLockMode = "auto";
-      $("music-start-mode").value = "hype_drop";
+      if ($("music-start-mode")) $("music-start-mode").value = "hype_drop";
       updateMusicStartFromMode();
       drawMusicScanner();
       syncPcMusicLockBadgesUI();
       showToast("Đã bật lại tự động chọn đoạn vào nhạc.");
     });
 
-    $("btn-preview-music-5s").addEventListener("click", () => {
+    $("btn-preview-music-5s")?.addEventListener("click", () => {
       if (!appState.audioUrl) return;
       const player = $("music-preview-audio");
       const btn = $("btn-preview-music-5s");
+      if (!player || !btn) return;
       if (!player.paused) {
         player.pause();
         clearTimeout(appState.musicPreviewTimer);
@@ -3403,7 +3490,7 @@
       }
       if (player.getAttribute("src") !== appState.audioUrl) player.src = appState.audioUrl;
       player.currentTime = Math.max(0, appState.musicStartSec || 0);
-      player.volume = Math.min(1, Math.max(0, Number($("vol-music").value) / 100));
+      player.volume = Math.min(1, Math.max(0, Number($("vol-music")?.value || 100) / 100));
       player.play().then(() => {
         btn.textContent = "Dừng nghe";
         clearTimeout(appState.musicPreviewTimer);
@@ -3415,11 +3502,11 @@
     });
 
     // Interactive Cut-Map editor buttons
-    $("btn-seg-toggle").addEventListener("click", () => window.BeatCutTimeline.toggleSelected());
-    $("btn-seg-start-minus").addEventListener("click", () => window.BeatCutTimeline.nudgeSelected("start", -0.2));
-    $("btn-seg-start-plus").addEventListener("click", () => window.BeatCutTimeline.nudgeSelected("start", 0.2));
-    $("btn-seg-end-minus").addEventListener("click", () => window.BeatCutTimeline.nudgeSelected("end", -0.2));
-    $("btn-seg-end-plus").addEventListener("click", () => window.BeatCutTimeline.nudgeSelected("end", 0.2));
+    $("btn-seg-toggle")?.addEventListener("click", () => window.BeatCutTimeline?.toggleSelected());
+    $("btn-seg-start-minus")?.addEventListener("click", () => window.BeatCutTimeline?.nudgeSelected("start", -0.2));
+    $("btn-seg-start-plus")?.addEventListener("click", () => window.BeatCutTimeline?.nudgeSelected("start", 0.2));
+    $("btn-seg-end-minus")?.addEventListener("click", () => window.BeatCutTimeline?.nudgeSelected("end", -0.2));
+    $("btn-seg-end-plus")?.addEventListener("click", () => window.BeatCutTimeline?.nudgeSelected("end", 0.2));
 
     // Main PC Standalone Actions
     $("btn-analyze-all")?.addEventListener("click", analyzeInstantCut);
@@ -3434,8 +3521,11 @@
     $("btn-mobile-save")?.addEventListener("click", saveVideoToDevice);
     $("btn-open-advanced-hl")?.addEventListener("click", () => {
       stopDualPreview();
-      syncPcSettingsScope();
-      $("settings-modal")?.classList.remove("hidden");
+      openPcSettingsModal("customize");
+    });
+    $("btn-open-customize-dual")?.addEventListener("click", () => {
+      stopDualPreview();
+      openPcSettingsModal("customize");
     });
 
     $("watch-toggle").addEventListener("change", async () => {
@@ -3456,17 +3546,16 @@
     });
 
     // Settings + Tunnel QR + PIN
-    $("btn-settings").addEventListener("click", async () => {
+    $("btn-settings")?.addEventListener("click", async () => {
       stopDualPreview();
-      syncPcSettingsScope();
-      $("settings-modal").classList.remove("hidden");
+      openPcSettingsModal("settings");
       if (health.mode !== "cloud" && !health.is_external) {
         const st = await apiJson("/api/tunnel/status").catch(() => null);
         if (st) renderTunnelUI(st);
       }
     });
-    $("btn-close-settings").addEventListener("click", () => $("settings-modal").classList.add("hidden"));
-    $("btn-create-shortcut").addEventListener("click", async () => {
+    $("btn-close-settings")?.addEventListener("click", () => $("settings-modal")?.classList.add("hidden"));
+    $("btn-create-shortcut")?.addEventListener("click", async () => {
       try {
         const res = await apiJson("/api/settings/shortcut", { method: "POST" });
         showToast(`Đã tạo shortcut: ${res.shortcut_path}`);
@@ -3475,11 +3564,13 @@
       }
     });
 
-    $("btn-tunnel-toggle").addEventListener("click", async () => {
+    $("btn-tunnel-toggle")?.addEventListener("click", async () => {
       const btn = $("btn-tunnel-toggle");
-      const enable = btn.textContent.includes("Bật");
+      if (!btn) return;
+      const prevText = btn.textContent;
+      const enable = prevText.includes("Bật");
       btn.disabled = true;
-      btn.textContent = enable ? "Đang mở Tunnel..." : "Đang tắt...";
+      btn.textContent = enable ? "Đang mở QR..." : "Đang tắt...";
       try {
         const st = await apiJson("/api/tunnel/toggle", {
           method: "POST",
@@ -3487,8 +3578,9 @@
           body: JSON.stringify({ enabled: enable }),
         });
         renderTunnelUI(st);
-        showToast(st.running ? `Đã bật Tunnel: ${st.public_url}` : "Đã tắt Tunnel");
+        showToast(st.running ? `Đã bật QR: ${st.public_url}` : "Đã tắt QR");
       } catch (err) {
+        btn.textContent = prevText;
         showToast(err.message, true);
       } finally {
         btn.disabled = false;
@@ -3501,8 +3593,8 @@
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
-            enabled: $("pin-enable-toggle").checked,
-            pin: $("pin-code-input").value.trim() || null,
+            enabled: Boolean($("pin-enable-toggle")?.checked),
+            pin: ($("pin-code-input")?.value || "").trim() || null,
           }),
         });
         renderTunnelUI(st);
@@ -3511,8 +3603,8 @@
         showToast(err.message, true);
       }
     };
-    $("pin-enable-toggle").addEventListener("change", savePinConfig);
-    $("btn-pin-save").addEventListener("click", savePinConfig);
+    $("pin-enable-toggle")?.addEventListener("change", savePinConfig);
+    $("btn-pin-save")?.addEventListener("click", savePinConfig);
 
     // Stage tabs & frame stepping
     const video = $("preview-video");
@@ -3577,12 +3669,12 @@
       onSegmentsChange: (segs, selIdx, fromUser) => {
         const ed = $("segment-editor");
         if (!segs.length || selIdx < 0 || selIdx >= segs.length) {
-          ed.classList.add("hidden");
+          ed?.classList.add("hidden");
           return;
         }
-        ed.classList.remove("hidden");
+        ed?.classList.remove("hidden");
         const s = segs[selIdx];
-        $("selected-seg-label").textContent = `Đoạn #${selIdx + 1} · ${s.keep ? "GIỮ" : "CẮT"} (${s.start.toFixed(1)}s - ${s.end.toFixed(1)}s)`;
+        setText("selected-seg-label", `Đoạn #${selIdx + 1} · ${s.keep ? "GIỮ" : "CẮT"} (${s.start.toFixed(1)}s - ${s.end.toFixed(1)}s)`);
         if (fromUser) {
           void syncEditedSegmentsToBackend();
         }

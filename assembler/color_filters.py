@@ -40,7 +40,7 @@ def build_color_filter_chain(
 
     if lut_filename:
         safe_name = lut_filename.replace("\\", "/").replace("'", r"\'").replace(":", r"\:")
-        return f"format=gbrp,lut3d=file={safe_name}:interp=trilinear,vignette=PI/6,format=yuv420p"
+        return f"format=gbrp,lut3d=file='{safe_name}':interp=trilinear,vignette=PI/6,format=yuv420p"
 
     if preset == "ig_plum_rose_matte":
         cube_path = get_lut_cube_path("ig_plum_rose_matte", intensity=a)

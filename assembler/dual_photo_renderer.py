@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import collections
 import json
 import math
 import os
 import subprocess
 import threading
+import time
 from pathlib import Path
 from typing import Any, Callable, Literal
 
@@ -16,7 +18,16 @@ from PIL import Image, ImageDraw, ImageFont, ImageOps
 
 from assembler.encoder import select_video_encoder, windows_encoder_creationflags
 from assembler.lut_generator import get_lut_cube_path
-from bootstrap.ffmpeg_utils import ProcessRegistry, find_ffmpeg, get_safe_ffmpeg_threads, probe_media
+from bootstrap.ffmpeg_utils import (
+    ACTIVE_FFMPEG_JOBS,
+    ACTIVE_FFMPEG_LOCK,
+    FFmpegCancelledError,
+    ProcessRegistry,
+    find_ffmpeg,
+    get_safe_ffmpeg_threads,
+    kill_process_tree,
+    probe_media,
+)
 from bootstrap.safe_fs import ensure_dir
 from core.models import ColorFilterId
 
@@ -182,8 +193,30 @@ def analyze_beats_and_drop_audio(audio_path: str | Path, max_duration_sec: float
     sr = 16000
     dur_lim = min(60.0, max(1.0, float(max_duration_sec)))
     proc = subprocess.run(
-        [ffmpeg, "-hide_banner", "-loglevel", "error", "-t", f"{dur_lim:.3f}", "-i", str(audio_path), "-vn", "-ac", "1", "-ar", str(sr), "-f", "f32le", "pipe:1"],
+        [
+            ffmpeg,
+            "-hide_banner",
+            "-nostdin",
+            "-loglevel",
+            "error",
+            "-t",
+            f"{dur_lim:.3f}",
+            "-i",
+            str(audio_path),
+            "-vn",
+            "-ac",
+            "1",
+            "-ar",
+            str(sr),
+            "-f",
+            "f32le",
+            "pipe:1",
+        ],
+        stdin=subprocess.DEVNULL,
         capture_output=True,
+        shell=False,
+        creationflags=windows_encoder_creationflags(),
+        timeout=60,
     )
     mono = np.frombuffer(proc.stdout, dtype=np.float32)
     if len(mono) < 512:
@@ -1192,6 +1225,9 @@ def render_dual_photo_mp4(
     recipe: dict[str, Any] | None = None,
     captions: list[dict[str, Any]] | None = None,
     progress_cb: Callable[[float, str], None] | None = None,
+    watchdog_sec: float = 15.0,
+    cancel_event: threading.Event | None = None,
+    job_id: str | None = None,
 ) -> Path:
     """Render calibrated 9:16 Dual-Photo Split Blur-Pulse MP4 via local FFmpeg pipe."""
     ffmpeg_bin = find_ffmpeg()
@@ -1270,8 +1306,12 @@ def render_dual_photo_mp4(
         ffmpeg_bin,
         "-y",
         "-hide_banner",
+        "-nostdin",
         "-loglevel",
         "warning",
+        "-progress",
+        "pipe:1",
+        "-nostats",
         "-threads",
         str(get_safe_ffmpeg_threads()),
         "-f",
@@ -1296,12 +1336,9 @@ def render_dual_photo_mp4(
         need_loop = bool(ap.duration_sec > 0.2 and (ap.duration_sec - m_start) < dur - 0.05)
         if need_loop:
             cmd.extend(["-stream_loop", "-1", "-i", str(a_path)])
-            trim_filter = f"atrim=start={m_start:.4f},asetpts=PTS-STARTPTS,atrim=0:{dur:.4f},asetpts=PTS-STARTPTS"
         else:
-            if m_start > 0.005:
-                cmd.extend(["-ss", f"{m_start:.4f}"])
-            cmd.extend(["-t", f"{dur + 0.1:.4f}", "-i", str(a_path)])
-            trim_filter = f"atrim=0:{dur:.4f},asetpts=PTS-STARTPTS"
+            cmd.extend(["-i", str(a_path)])
+        trim_filter = f"aresample=48000,atrim=start={m_start:.6f}:duration={dur:.6f},asetpts=PTS-STARTPTS"
 
         fade_in_d = min(0.08, dur * 0.05)
         fade_out_d = min(0.50, dur * 0.2)
@@ -1341,25 +1378,63 @@ def render_dual_photo_mp4(
     proc = subprocess.Popen(
         cmd,
         stdin=subprocess.PIPE,
-        stdout=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         creationflags=flags,
         shell=False,
     )
     ProcessRegistry.register(proc)
-    stderr_lines: list[str] = []
+    if job_id:
+        with ACTIVE_FFMPEG_LOCK:
+            ACTIVE_FFMPEG_JOBS[job_id] = proc
+
+    stderr_ring: collections.deque[str] = collections.deque(maxlen=30)
+    stderr_lock = threading.Lock()
+    prog_lock = threading.Lock()
+    last_progress_mono = time.monotonic()
+    last_out_time_us = -1
 
     def _drain_stderr() -> None:
         if proc.stderr is None:
             return
         try:
-            for raw in proc.stderr:
-                stderr_lines.append(raw.decode("utf-8", errors="replace").rstrip())
+            for raw in iter(proc.stderr.readline, b""):
+                line = raw.decode("utf-8", errors="replace").rstrip()
+                if line:
+                    with stderr_lock:
+                        stderr_ring.append(line)
+        except Exception:
+            pass
+
+    def _drain_progress() -> None:
+        nonlocal last_progress_mono, last_out_time_us
+        if proc.stdout is None:
+            return
+        try:
+            for raw in iter(proc.stdout.readline, b""):
+                line = raw.decode("utf-8", errors="replace").strip()
+                if not line or "=" not in line:
+                    continue
+                key, val = line.split("=", 1)
+                if key in ("out_time_us", "out_time_ms"):
+                    try:
+                        us = int(val.strip())
+                    except ValueError:
+                        continue
+                    with prog_lock:
+                        if us > last_out_time_us:
+                            last_out_time_us = us
+                            last_progress_mono = time.monotonic()
+                elif key == "progress" and val.strip() == "end":
+                    with prog_lock:
+                        last_progress_mono = time.monotonic()
         except Exception:
             pass
 
     t_err = threading.Thread(target=_drain_stderr, daemon=True)
+    t_out = threading.Thread(target=_drain_progress, daemon=True)
     t_err.start()
+    t_out.start()
 
     px_scale = max(0.5, h / 1280.0)
     grain_rng = np.random.default_rng(1337)
@@ -1375,6 +1450,21 @@ def render_dual_photo_mp4(
     try:
         assert proc.stdin is not None
         for f in range(total_frames):
+            if cancel_event is not None and cancel_event.is_set():
+                raise FFmpegCancelledError("Đã hủy quá trình render 2 Ảnh.")
+            if watchdog_sec > 0.0:
+                with prog_lock:
+                    idle_sec = time.monotonic() - last_progress_mono
+                if idle_sec > watchdog_sec:
+                    kill_process_tree(proc)
+                    t_err.join(timeout=1.5)
+                    t_out.join(timeout=1.5)
+                    with stderr_lock:
+                        tail5 = "\n".join(list(stderr_ring)[-5:])
+                    raise TimeoutError(
+                        f"FFmpeg render 2 Ảnh đứng yên quá {int(watchdog_sec)} giây."
+                        + (f"\n{tail5}" if tail5 else "")
+                    )
             t_sec = f / fps
             st = evaluate_dual_photo_frame(timeline, t_sec)
 
@@ -1474,30 +1564,75 @@ def render_dual_photo_mp4(
             frame *= max(0.0, min(1.0, st["fadeAlpha"]))
 
             out_u8 = np.clip(frame * 255.0, 0.0, 255.0).astype(np.uint8)
-            proc.stdin.write(out_u8.tobytes())
+            try:
+                proc.stdin.write(out_u8.tobytes())
+            except (BrokenPipeError, OSError):
+                break
 
             if progress_cb and (f % 15 == 0 or f == total_frames - 1):
                 pct = 8.0 + ((f + 1) / total_frames) * 86.0
-                progress_cb(pct, f"Đang render FFmpeg PC 2 Ảnh ({pct:.0f}%)...")
+                progress_cb(min(98.0, pct), f"Đang render FFmpeg PC 2 Ảnh ({min(98.0, pct):.0f}%)...")
 
-        proc.stdin.close()
-        rc = proc.wait(timeout=120)
+        try:
+            proc.stdin.close()
+        except Exception:
+            pass
+
+        wait_start = time.monotonic()
+        while proc.poll() is None:
+            if cancel_event is not None and cancel_event.is_set():
+                kill_process_tree(proc)
+                t_err.join(timeout=1.5)
+                t_out.join(timeout=1.5)
+                raise FFmpegCancelledError("Đã hủy quá trình render 2 Ảnh.")
+            now = time.monotonic()
+            with prog_lock:
+                idle_sec = now - last_progress_mono
+            if watchdog_sec > 0.0 and idle_sec > watchdog_sec:
+                kill_process_tree(proc)
+                t_err.join(timeout=1.5)
+                t_out.join(timeout=1.5)
+                with stderr_lock:
+                    tail5 = "\n".join(list(stderr_ring)[-5:])
+                raise TimeoutError(
+                    f"FFmpeg render 2 Ảnh đứng yên quá {int(watchdog_sec)} giây khi đóng gói."
+                    + (f"\n{tail5}" if tail5 else "")
+                )
+            if (now - wait_start) > 120.0:
+                kill_process_tree(proc)
+                t_err.join(timeout=1.5)
+                t_out.join(timeout=1.5)
+                with stderr_lock:
+                    tail5 = "\n".join(list(stderr_ring)[-5:])
+                raise TimeoutError(
+                    "FFmpeg render 2 Ảnh vượt quá 120 giây chờ hoàn tất."
+                    + (f"\n{tail5}" if tail5 else "")
+                )
+            time.sleep(0.15)
+
+        rc = proc.wait(timeout=3.0)
         t_err.join(timeout=2.0)
+        t_out.join(timeout=2.0)
+        with stderr_lock:
+            stderr_lines = list(stderr_ring)
+        if cancel_event is not None and cancel_event.is_set():
+            raise FFmpegCancelledError("Đã hủy quá trình render 2 Ảnh.")
         if rc != 0:
-            raise RuntimeError("FFmpeg render 2 Ảnh lỗi: " + " | ".join(stderr_lines[-5:]))
+            tail = "\n".join(stderr_lines[-15:])
+            raise RuntimeError(f"FFmpeg render 2 Ảnh lỗi (mã {rc}):\n{tail}" if tail else f"FFmpeg render 2 Ảnh lỗi (mã {rc}).")
+        if not out_file.is_file() or out_file.stat().st_size <= 0:
+            tail = "\n".join(stderr_lines[-10:])
+            raise RuntimeError(f"File MP4 2 Ảnh đầu ra trống hoặc chưa được tạo.{(' ' + tail) if tail else ''}")
     finally:
-        ProcessRegistry.unregister(proc)
+        if job_id:
+            with ACTIVE_FFMPEG_LOCK:
+                ACTIVE_FFMPEG_JOBS.pop(job_id, None)
         if proc.stdin and not proc.stdin.closed:
             try:
                 proc.stdin.close()
             except Exception:
                 pass
-        if proc.poll() is None:
-            proc.terminate()
-            try:
-                proc.wait(timeout=3)
-            except subprocess.TimeoutExpired:
-                proc.kill()
+        kill_process_tree(proc)
 
     if progress_cb:
         progress_cb(100.0, f"Hoàn tất xuất MP4 2 Ảnh Giật Mờ: {out_file.name}")

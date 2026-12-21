@@ -144,12 +144,15 @@ class JobQueue:
             pos = self._waiting
         if pos > 1 and on_wait:
             on_wait(pos)
+        decremented = False
         try:
             async with self._sem:
                 async with self._lock:
                     self._waiting = max(0, self._waiting - 1)
+                    decremented = True
                 yield
         except BaseException:
-            async with self._lock:
-                self._waiting = max(0, self._waiting - 1)
+            if not decremented:
+                async with self._lock:
+                    self._waiting = max(0, self._waiting - 1)
             raise

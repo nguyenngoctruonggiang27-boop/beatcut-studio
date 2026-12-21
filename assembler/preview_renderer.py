@@ -10,7 +10,11 @@ from typing import Any, Callable
 from assembler.aligner import compute_subparts_for_segment
 from assembler.linear_renderer import render_instant_clean_mp4
 from assembler.styles import STYLE_PRESETS
-from bootstrap.ffmpeg_utils import find_ffmpeg, get_safe_ffmpeg_threads, run_ffmpeg
+from bootstrap.ffmpeg_utils import (
+    find_ffmpeg,
+    get_safe_ffmpeg_threads,
+    run_ffmpeg_monitored,
+)
 from bootstrap.safe_fs import PROJECT_ROOT, ensure_dir, safe_delete_temp
 from core.models import TimelineSegment, TimelineSpec
 
@@ -34,6 +38,11 @@ def _render_segment_cfr60(
     out_h: int,
     style_id: str,
     out_path: Path,
+    *,
+    watchdog_sec: float = 15.0,
+    cancel_event: threading.Event | None = None,
+    job_id: str | None = None,
+    telemetry_cb: Callable[[dict[str, Any]], None] | None = None,
 ) -> None:
     style = STYLE_PRESETS[style_id]  # type: ignore[index]
     parts = compute_subparts_for_segment(seg, style)
@@ -148,7 +157,16 @@ def _render_segment_cfr60(
             str(out_path),
         ]
     )
-    run_ffmpeg(args, timeout=180)
+    run_ffmpeg_monitored(
+        args,
+        duration_sec=max(0.1, float(seg.target_duration_sec or read_dur)),
+        telemetry_cb=telemetry_cb,
+        timeout=180.0,
+        watchdog_sec=watchdog_sec,
+        job_id=job_id,
+        cancel_event=cancel_event,
+        output_path=out_path,
+    )
 
 
 def render_preview_mp4(
@@ -192,10 +210,40 @@ def render_preview_mp4(
     seg_files: list[Path] = []
     try:
         total_segs = len(spec.segments)
+
+        def _emit_mapped(pct: float, msg: str, *, speed: str = "", eta_sec: int | None = None, cur_sec: float = 0.0) -> None:
+            clamped = max(0.0, min(99.0, float(pct)))
+            if telemetry_cb is not None:
+                telemetry_cb(
+                    {
+                        "percent": clamped,
+                        "speed": speed,
+                        "eta_sec": eta_sec,
+                        "current_sec": round(cur_sec, 3),
+                        "total_sec": round(float(spec.total_duration_sec or 0.0), 3),
+                        "stage_text": msg,
+                    }
+                )
+            if progress_cb is not None:
+                progress_cb(clamped, msg)
+
         for idx, seg in enumerate(spec.segments):
-            if progress_cb:
-                pct = 5.0 + (idx / total_segs) * 75.0
-                progress_cb(pct, f"Đang render phân đoạn {idx + 1}/{total_segs} (60fps CFR)...")
+            seg_base = 5.0 + (idx / total_segs) * 75.0
+            seg_span = 75.0 / total_segs
+            seg_msg = f"Đang render phân đoạn {idx + 1}/{total_segs} (60fps CFR)..."
+            _emit_mapped(seg_base, seg_msg)
+
+            def _seg_telemetry(info: dict[str, Any], _base: float = seg_base, _span: float = seg_span, _msg: str = seg_msg) -> None:
+                raw_pct = max(0.0, min(100.0, float(info.get("percent", 0.0))))
+                mapped = min(80.0, _base + (raw_pct / 100.0) * _span)
+                _emit_mapped(
+                    mapped,
+                    _msg,
+                    speed=str(info.get("speed") or ""),
+                    eta_sec=info.get("eta_sec"),
+                    cur_sec=float(info.get("current_sec") or 0.0),
+                )
+
             seg_path = job_dir / f"seg_{idx:04d}.mp4"
             _render_segment_cfr60(
                 spec.video.path,
@@ -204,6 +252,10 @@ def render_preview_mp4(
                 out_h,
                 spec.style_preset,
                 seg_path,
+                watchdog_sec=watchdog_sec,
+                cancel_event=cancel_event,
+                job_id=job_id,
+                telemetry_cb=_seg_telemetry,
             )
             seg_files.append(seg_path)
 
@@ -211,8 +263,7 @@ def render_preview_mp4(
         lines = [f"file '{_escape_concat_path(p)}'" for p in seg_files]
         concat_list.write_text("\n".join(lines), encoding="utf-8")
 
-        if progress_cb:
-            progress_cb(85.0, "Đang ghép video và đồng bộ âm thanh Drill...")
+        _emit_mapped(82.0, "Đang ghép video và đồng bộ âm thanh Drill...")
 
         fade_start = max(0.0, spec.total_duration_sec - 0.25)
         mux_args = [
@@ -250,7 +301,39 @@ def render_preview_mp4(
             "-shortest",
             str(out_file),
         ]
-        run_ffmpeg(mux_args, duration_sec=spec.total_duration_sec, progress_cb=progress_cb, timeout=180)
+
+        def _mux_telemetry(info: dict[str, Any]) -> None:
+            raw_pct = max(0.0, min(100.0, float(info.get("percent", 0.0))))
+            mapped = min(99.0, 82.0 + (raw_pct / 100.0) * 17.0)
+            _emit_mapped(
+                mapped,
+                str(info.get("stage_text") or "Đang ghép video và đồng bộ âm thanh Drill..."),
+                speed=str(info.get("speed") or ""),
+                eta_sec=info.get("eta_sec"),
+                cur_sec=float(info.get("current_sec") or 0.0),
+            )
+
+        run_ffmpeg_monitored(
+            mux_args,
+            duration_sec=spec.total_duration_sec,
+            telemetry_cb=_mux_telemetry,
+            timeout=180.0,
+            watchdog_sec=watchdog_sec,
+            job_id=job_id,
+            cancel_event=cancel_event,
+            output_path=out_file,
+        )
+        if telemetry_cb is not None:
+            telemetry_cb(
+                {
+                    "percent": 100.0,
+                    "speed": "",
+                    "eta_sec": 0,
+                    "current_sec": round(float(spec.total_duration_sec or 0.0), 3),
+                    "total_sec": round(float(spec.total_duration_sec or 0.0), 3),
+                    "stage_text": f"Đã xuất Preview MP4 hoàn tất: {out_file.name}",
+                }
+            )
         if progress_cb:
             progress_cb(100.0, f"Đã xuất Preview MP4 hoàn tất: {out_file.name}")
         return out_file
