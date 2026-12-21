@@ -1,5 +1,5 @@
 /* BeatCut Studio Service Worker: cache ONLY static shell, network-first no-store for instant PC updates */
-const CACHE_NAME = "beatcut-pwa-v25";
+const CACHE_NAME = "beatcut-pwa-v26";
 const STATIC_ASSETS = [
   "/",
   "/manifest.json",

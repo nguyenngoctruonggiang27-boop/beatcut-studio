@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-  <meta name="theme-color" content="#101116" />
+  <meta name="theme-color" content="#090B10" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
   <meta name="apple-mobile-web-app-title" content="BeatCut Studio" />
@@ -23,8 +23,8 @@
   </div>
 
   <div class="app-shell" data-active-screen="templates">
-    <!-- TOP BAR (44px Flat Studio) -->
-    <header class="topbar">
+    <!-- TOP BAR (48px Floating Liquid Glass Pill) -->
+    <header class="topbar glass-bar">
       <div class="brand">
         <div class="brand-mark">BC</div>
         <span class="brand-title">BeatCut Studio</span>
@@ -37,7 +37,7 @@
       </div>
 
       <div class="topbar-actions">
-        <button class="icon-btn" id="btn-settings" type="button" title="Cài đặt">&#9881; Cài đặt</button>
+        <button class="icon-btn" id="btn-settings" type="button" title="Cài đặt"><svg aria-hidden="true" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"></circle><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"></path></svg><span>Cài đặt</span></button>
         <div class="telemetry-pill" id="ram-pill" title="Trạng thái máy">
           <span class="dot-live" id="ws-dot"></span>
           <span id="ram-text">Sẵn sàng</span>
@@ -47,7 +47,7 @@
 
     <main class="workspace-main">
       <!-- ==================== LEFT COLUMN: KHO MẪU ==================== -->
-      <aside id="pc-panel-dual" class="sidebar-left">
+      <aside id="pc-panel-dual" class="sidebar-left glass-panel">
         <!-- PHẦN A: CHỌN NHẠC & ẢNH -->
         <section class="step-block">
           <div class="step-head">
@@ -136,7 +136,7 @@
       </aside>
 
       <!-- ==================== LEFT PANEL (CHỈNH TAY): KHO ĐỒ CHƠI ==================== -->
-      <aside id="editor-assets-panel" class="editor-left hidden">
+      <aside id="editor-assets-panel" class="editor-left glass-panel hidden">
         <div class="asset-rail" id="editor-asset-rail">
           <button type="button" class="rail-btn active" data-asset-tab="media">Ảnh / Video</button>
           <button type="button" class="rail-btn" data-asset-tab="captions">Chữ chạy</button>
@@ -149,7 +149,7 @@
       </aside>
 
       <!-- ==================== LEFT PANEL: CẮT HIGHLIGHT ==================== -->
-      <aside id="pc-panel-highlight" class="sidebar-left hidden">
+      <aside id="pc-panel-highlight" class="sidebar-left glass-panel hidden">
         <section class="step-block">
           <div class="step-head">
             <span class="step-title">1. Video Game &amp; Nhạc</span>
@@ -275,7 +275,7 @@
         </div>
 
         <!-- Transport Bar (Kho Mẫu & Cắt Highlight) -->
-        <div class="transport-bar" id="main-transport-bar">
+        <div class="transport-bar glass-bar" id="main-transport-bar">
           <div class="dual-play-bar" id="dual-play-bar">
             <button class="btn btn-primary btn-sm" id="btn-dual-play" type="button">&#9654; Phát</button>
             <button class="btn btn-ghost btn-sm" id="btn-dual-compare" type="button">Xem ảnh gốc</button>
@@ -303,7 +303,7 @@
         </div>
 
         <!-- Highlight Cutmap Dock -->
-        <footer class="timeline-dock hidden" id="timeline-dock">
+        <footer class="timeline-dock glass-panel hidden" id="timeline-dock">
           <div class="timeline-header">
             <div class="tl-stats">
               <span><i class="swatch swatch-green"></i>Đoạn giữ: <b id="cnt-keep">0</b></span>
@@ -326,7 +326,7 @@
       </section>
 
       <!-- ==================== TOP-RIGHT INSPECTOR (Chỉnh Tay only) ==================== -->
-      <aside id="editor-inspector-panel" class="editor-right hidden">
+      <aside id="editor-inspector-panel" class="editor-right glass-panel hidden">
         <div class="inspector-head">
           <span class="step-title">Bảng Chỉnh Nhanh</span>
           <span id="inspector-target-badge" class="pill-tag">Chưa chọn</span>
@@ -335,7 +335,7 @@
       </aside>
 
       <!-- ==================== BOTTOM TIMELINE (Chỉnh Tay only) ==================== -->
-      <section id="editor-timeline-panel" class="editor-bottom hidden">
+      <section id="editor-timeline-panel" class="editor-bottom glass-panel hidden">
         <div class="tl-toolbar">
           <div class="tl-tools-left">
             <button id="tl-btn-play" class="btn btn-primary btn-xs" type="button">&#9654; Phát</button>

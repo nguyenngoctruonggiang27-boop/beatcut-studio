@@ -1,0 +1,30 @@
+# Dependencies & build artifacts
+node_modules/
+dist/
+build/
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Caches, references & temp/trash directories
+cache/
+reference/
+tmp_*/
+temp_work/
+.beatcut_trash/
+.agent-trash/
+exports/
+drop_zone/
+
+# Media, models & heavy binaries
+*.mp4
+*.mkv
+*.wav
+*.mp3
+*.onnx
+*.bin
+*.exe
+bin/
+*.log
+*.bak
