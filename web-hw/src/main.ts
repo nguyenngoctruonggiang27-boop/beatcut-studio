@@ -930,8 +930,10 @@ function syncHlMusicPlayback(virtualTime: number, isPlaying: boolean): void {
 
 function renderCurrentVideoFrame(): void {
   const video = $<HTMLVideoElement>("source-video");
-  if (!state.gpu || !state.track || video.readyState < 2) return;
-  const { w, h } = getPreviewTargetSize(state.track.width, state.track.height);
+  const vw = state.track?.width || video.videoWidth;
+  const vh = state.track?.height || video.videoHeight;
+  if (!state.gpu || !vw || !vh || video.readyState < 2) return;
+  const { w, h } = getPreviewTargetSize(vw, vh);
   state.gpu.resize(w, h);
   const preset = $<HTMLSelectElement>("color-filter").value as ColorFilterId;
   const rawIntensity01 = Number($<HTMLInputElement>("color-intensity").value) / 100;
@@ -945,7 +947,7 @@ function renderCurrentVideoFrame(): void {
   pCanvas.style.filter = "none";
   pCanvas.dataset.bakedPreview = filterDec.isBakedPreview ? "1" : "0";
   pCanvas.dataset.shaderFilterIntensity = String(filterDec.effectiveIntensity);
-  state.gpu.render(video, state.track.width, state.track.height, {
+  state.gpu.render(video, vw, vh, {
     preset,
     intensity: filterDec.effectiveIntensity,
     aspectMode: $<HTMLSelectElement>("aspect-mode").value as AspectMode,
@@ -1691,23 +1693,82 @@ async function decodeGameAudioSafely(file: File): Promise<{ buffer: AudioBuffer 
   return { buffer: null, note: "Video chưa có âm thanh game — tiếp tục với tiếng game tắt." };
 }
 
+let videoLoadToken = 0;
+
 async function handleVideoFile(file: File): Promise<void> {
+  const token = ++videoLoadToken;
+  const t0 = performance.now();
+
+  // Instant < 0.1s attach via Object URL (never call file.arrayBuffer() on the whole video)
+  state.track = null;
+  state.keepSegments = [];
+  state.badSegments = [];
+  state.segments = [];
+  state.selectedSegmentIdx = -1;
+  state.gameAudio = null;
+
+  if (state.sourceUrl) URL.revokeObjectURL(state.sourceUrl);
+  const immediateUrl = URL.createObjectURL(file);
+  state.sourceUrl = immediateUrl;
+
+  const video = $<HTMLVideoElement>("source-video");
+  video.src = immediateUrl;
+
+  $("video-dropzone").classList.add("loaded");
+  $("video-label").textContent = file.name;
+  $("video-meta").textContent = "Đang đọc thông số...";
+  updateEmptyHint();
+  switchTab("live");
+  drawCutMap();
   setProgress(5, `Đang nạp ${file.name}...`);
+
+  const onImmediateMeta = () => {
+    if (token !== videoLoadToken) return;
+    const rawDur = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : 0;
+    if (!state.track && video.videoWidth > 0 && video.videoHeight > 0) {
+      $("video-meta").textContent =
+        rawDur > 0
+          ? `${video.videoWidth}×${video.videoHeight} · ${rawDur.toFixed(1)}s`
+          : `${video.videoWidth}×${video.videoHeight}`;
+    }
+    if (!state.track && rawDur > 0) {
+      $<HTMLInputElement>("seek-bar").max = String(rawDur);
+      drawCutMap();
+    }
+  };
+  const onImmediateFrame = () => {
+    if (token !== videoLoadToken) return;
+    renderCurrentVideoFrame();
+  };
+  video.addEventListener("loadedmetadata", onImmediateMeta, { once: true });
+  video.addEventListener("loadeddata", onImmediateFrame, { once: true });
+
   try {
-    const track = await loadAndPrepareVideoTrack(file, (pct, msg) => setProgress(pct, msg));
+    const track = await loadAndPrepareVideoTrack(file, (pct, msg) => {
+      if (token === videoLoadToken) setProgress(pct, msg);
+    });
+    if (token !== videoLoadToken) return;
+
     state.track = track;
     state.keepSegments = [{ start: 0, end: Math.max(0.25, track.durationSec - 0.001), label: "clean" }];
     state.badSegments = [];
     state.segments = buildTimelineSegments(state.keepSegments, state.badSegments, track.durationSec);
     state.selectedSegmentIdx = state.segments.length ? 0 : -1;
-    if (state.sourceUrl) URL.revokeObjectURL(state.sourceUrl);
-    state.sourceUrl = URL.createObjectURL(track.file);
-    const video = $<HTMLVideoElement>("source-video");
-    video.src = state.sourceUrl;
-    await new Promise<void>((resolve) => {
-      video.onloadeddata = () => resolve();
-      video.onerror = () => resolve();
-    });
+
+    // Only swap video.src if fallback normalization produced a new file
+    if (track.file !== file) {
+      if (state.sourceUrl) URL.revokeObjectURL(state.sourceUrl);
+      state.sourceUrl = URL.createObjectURL(track.file);
+      video.src = state.sourceUrl;
+      video.addEventListener(
+        "loadeddata",
+        () => {
+          if (token === videoLoadToken) renderCurrentVideoFrame();
+        },
+        { once: true }
+      );
+    }
+
     updateEmptyHint();
     $("video-dropzone").classList.add("loaded");
     $("video-label").textContent = track.file.name;
@@ -1716,14 +1777,22 @@ async function handleVideoFile(file: File): Promise<void> {
     switchTab("live");
     renderCurrentVideoFrame();
     drawCutMap();
+
+    const elapsedSec = ((performance.now() - t0) / 1000).toFixed(1);
+    setProgress(100, `Sẵn sàng ${track.file.name} (${elapsedSec}s)`);
+
+    // Decode game audio in background without blocking playback or video attach
     if (track.hasAudio) {
-      const aud = await decodeGameAudioSafely(track.file);
-      state.gameAudio = aud.buffer;
+      void (async () => {
+        const aud = await decodeGameAudioSafely(track.file);
+        if (token !== videoLoadToken) return;
+        state.gameAudio = aud.buffer;
+      })();
     } else {
       state.gameAudio = null;
     }
-    setProgress(100, `Đã sẵn sàng ${track.file.name}`);
   } catch (err) {
+    if (token !== videoLoadToken) return;
     setProgress(0, "Lỗi đọc video");
     showToast((err as Error).message, true);
   }
@@ -1823,7 +1892,9 @@ function drawCutMap(): void {
   if (!ctx) return;
   const w = canvas.width;
   const h = canvas.height;
-  const dur = Math.max(0.5, state.track?.durationSec || 10);
+  const video = $<HTMLVideoElement>("source-video");
+  const fallbackDur = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : 10;
+  const dur = Math.max(0.5, state.track?.durationSec || fallbackDur);
   ctx.fillStyle = "#0a0c10";
   ctx.fillRect(0, 0, w, h);
   state.segments.forEach((s, idx) => {
@@ -1835,7 +1906,6 @@ function drawCutMap(): void {
     ctx.fillRect(x0, 5, bw, h - 10);
     ctx.strokeRect(x0, 5, bw, h - 10);
   });
-  const video = $<HTMLVideoElement>("source-video");
   const px = (Math.min(dur, video.currentTime || 0) / dur) * w;
   ctx.strokeStyle = "#ffffff";
   ctx.beginPath();
@@ -1901,7 +1971,7 @@ function updateSafeZoneVisibility(): void {
 
 function updateEmptyHint(): void {
   if (state.activeScreen === "highlight") {
-    $("empty-hint").classList.toggle("hidden", Boolean(state.track));
+    $("empty-hint").classList.toggle("hidden", Boolean(state.track || state.sourceUrl));
     $("empty-hint-text").textContent = "Chọn Video Game bên trái để bắt đầu cắt cảnh";
   } else {
     const hasPhotos = getDualPhotoCount() > 0;

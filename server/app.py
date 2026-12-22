@@ -21,7 +21,7 @@ from collections import deque
 from contextlib import asynccontextmanager
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import psutil
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile, WebSocket, WebSocketDisconnect
@@ -102,6 +102,9 @@ WEB_PROXY_DIR = PROJECT_ROOT / "temp_work" / "web_proxies"
 EXPORTS_DIR = PROJECT_ROOT / "exports"
 EXTRACTED_AUDIO_DIR = EXPORTS_DIR / "extracted_audio"
 VIDEO_CONTAINER_EXTS = {".mp4", ".mov", ".mkv", ".webm", ".avi", ".flv", ".ts", ".m4v"}
+RAW_VIDEO_EXTS = VIDEO_CONTAINER_EXTS | {".m2ts"}
+LOCAL_AUDIO_EXTS = {".wav", ".mp3", ".m4a", ".aac", ".ogg", ".opus", ".flac", ".wma"} | RAW_VIDEO_EXTS
+RAW_UPLOAD_FLUSH_BYTES = 4 * 1024 * 1024
 BROWSER_SAFE_VCODECS = {"h264", "avc1", "vp8", "vp9"}
 BROWSER_SAFE_ACODECS = {"aac", "mp3", "opus", "vorbis", "pcm_s16le"}
 MAX_UPLOAD_BYTES = int(os.environ.get("MAX_UPLOAD_MB", "250")) * 1024 * 1024
@@ -360,6 +363,11 @@ app.mount("/static", StaticFiles(directory=str(WEBUI_DIR)), name="webui")
 class LocalLoadReq(BaseModel):
     path: str
     kind: str = Field(pattern="^(video|audio)$")
+
+
+class LocalPathUploadReq(BaseModel):
+    path: str
+    kind: Literal["video", "audio"] = "video"
 
 
 class AnalyzeBeatsReq(BaseModel):
@@ -723,6 +731,122 @@ def _prepare_video_response_media(src_path: Path, probe: ProbeResult, sid: str =
     return proxy_mid, True
 
 
+def _spawn_background_proxy_transcode(src_path: Path, safe_name: str, has_audio: bool, sid: str) -> None:
+    """Spawn a daemon thread to transcode an unsupported codec without blocking the upload response."""
+    def _worker() -> None:
+        proxy_path = WEB_PROXY_DIR / f"{uuid.uuid4().hex[:8]}_{src_path.stem}_web.mp4"
+        try:
+            ensure_dir(WEB_PROXY_DIR)
+            create_browser_preview_proxy(src_path, proxy_path, has_audio)
+            proxy_mid = state.register_media(proxy_path, sid=sid)
+            state.add_log(
+                f"Đã tạo xong proxy H.264 nền cho '{safe_name}' (id={proxy_mid}).",
+                sid=sid,
+            )
+        except Exception as exc:
+            safe_delete_temp(proxy_path)
+            state.add_log(f"Lỗi tạo proxy H.264 nền cho '{safe_name}': {exc}", sid=sid)
+
+    threading.Thread(
+        target=_worker,
+        name=f"beatcut-proxy-{uuid.uuid4().hex[:6]}",
+        daemon=True,
+    ).start()
+
+
+async def _ingest_video_path(
+    sess: SessionData,
+    sid: str,
+    dest: Path,
+    safe_name: str,
+    *,
+    delete_on_probe_error: bool = False,
+) -> dict[str, Any]:
+    """Probe, register, and classify a video file with zero blocking proxy transcode."""
+    try:
+        probe = await asyncio.to_thread(probe_media, dest)
+    except Exception as exc:
+        if delete_on_probe_error:
+            safe_delete_temp(dest)
+        raise HTTPException(status_code=400, detail=f"File media không hợp lệ: {exc}") from exc
+
+    info = MediaInfo(
+        path=str(dest),
+        duration_sec=probe.duration_sec,
+        width=probe.width,
+        height=probe.height,
+        fps=probe.fps,
+        is_vfr=probe.is_vfr,
+        has_audio=probe.has_audio,
+        sample_rate=probe.sample_rate,
+    )
+    mid = state.register_media(dest, sid=sid)
+    sess.video_id = mid
+    sess.video_info = info
+    sess.timeline_spec = None
+    sess.highlights = []
+    sess.preview_id = None
+    if sid == "default":
+        state.video_id = mid
+        state.video_info = info
+        state.timeline_spec = None
+        state.highlights = []
+        state.preview_id = None
+
+    ingest_mode = classify_browser_ingest(probe)
+    playback_mid = mid
+    proxy_pending = False
+
+    if ingest_mode == "direct":
+        state.add_log(
+            f"Đã nạp video: {safe_name} ({info.width}x{info.height} @ {info.fps:.1f}fps, {info.duration_sec:.1f}s)",
+            sid=sid,
+        )
+    elif ingest_mode in ("remux_copy", "remux_audio_aac"):
+        ensure_dir(WEB_PROXY_DIR)
+        remux_path = WEB_PROXY_DIR / f"{uuid.uuid4().hex[:8]}_{dest.stem}_remux.mp4"
+        try:
+            await asyncio.to_thread(
+                remux_h264_to_mp4,
+                dest,
+                remux_path,
+                has_audio=probe.has_audio,
+                transcode_audio_aac=(ingest_mode == "remux_audio_aac"),
+            )
+            playback_mid = state.register_media(remux_path, sid=sid)
+            state.add_log(
+                f"Đã nạp video (remux MP4 nhanh): {safe_name} ({info.width}x{info.height} @ {info.fps:.1f}fps, {info.duration_sec:.1f}s)",
+                sid=sid,
+            )
+        except Exception as exc:
+            safe_delete_temp(remux_path)
+            proxy_pending = True
+            _spawn_background_proxy_transcode(dest, safe_name, probe.has_audio, sid)
+            state.add_log(
+                f"Remux thất bại cho '{safe_name}' ({exc}), đang tạo proxy H.264 ở tiến trình nền.",
+                sid=sid,
+            )
+    else:
+        proxy_pending = True
+        _spawn_background_proxy_transcode(dest, safe_name, probe.has_audio, sid)
+        state.add_log(
+            f"Đã nạp video: {safe_name} ({info.width}x{info.height} @ {info.fps:.1f}fps) — đang tạo proxy H.264 nền.",
+            sid=sid,
+        )
+
+    return {
+        "media_id": mid,
+        "kind": "video",
+        "filename": safe_name,
+        "media_url": f"/api/media/{playback_mid}",
+        "extracted_from_video": False,
+        "proxy_generated": False,
+        "proxy_pending": proxy_pending,
+        "session_id": sid,
+        "info": info.model_dump(),
+    }
+
+
 def _prepare_audio_source(
     src_path: Path,
     display_name: str,
@@ -956,6 +1080,138 @@ async def upload_media(
         source_path=dest,
     )
     payload["kind"] = kind
+    return payload
+
+
+@app.post("/api/upload/raw")
+async def upload_media_raw(
+    request: Request,
+    kind: str = "video",
+    filename: str | None = None,
+) -> dict[str, Any]:
+    """Stream raw request body in 4MB chunks directly to disk without SpooledTemporaryFile or blocking proxy transcode."""
+    if kind not in ("video", "audio"):
+        raise HTTPException(status_code=400, detail="kind phải là 'video' hoặc 'audio'")
+
+    raw_hdr_name = request.headers.get("x-filename", "").strip()
+    if raw_hdr_name:
+        chosen_name = urllib.parse.unquote(raw_hdr_name).strip()
+    elif filename and filename.strip():
+        chosen_name = filename.strip()
+    else:
+        chosen_name = "upload.mp4" if kind == "video" else "upload.wav"
+    safe_name = _safe_filename(chosen_name)
+
+    sess = _get_session(request)
+    sid = sess.session_id
+    ensure_dir(sess.uploads_dir)
+    dest = sess.uploads_dir / f"{uuid.uuid4().hex[:8]}_{safe_name}"
+
+    written = 0
+    buf = bytearray()
+    try:
+        with open(dest, "wb") as out:
+            async for chunk in request.stream():
+                if not chunk:
+                    continue
+                written += len(chunk)
+                if written > MAX_UPLOAD_BYTES:
+                    raise HTTPException(
+                        status_code=413,
+                        detail=f"File vượt quá giới hạn {MAX_UPLOAD_BYTES // (1024 * 1024)}MB.",
+                    )
+                buf.extend(chunk)
+                if len(buf) >= RAW_UPLOAD_FLUSH_BYTES:
+                    out.write(buf)
+                    buf.clear()
+            if buf:
+                out.write(buf)
+                buf.clear()
+        if written == 0:
+            raise HTTPException(status_code=400, detail="File rỗng (không có dữ liệu).")
+    except BaseException:
+        safe_delete_temp(dest)
+        raise
+
+    if kind == "video":
+        return await _ingest_video_path(sess, sid, dest, safe_name, delete_on_probe_error=True)
+
+    try:
+        audio_path, info, extracted, report, selected_track = await asyncio.to_thread(
+            _prepare_audio_source,
+            dest,
+            safe_name,
+            cleanup_src_on_extract=True,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        safe_delete_temp(dest)
+        raise HTTPException(status_code=400, detail=f"Không thể nạp/tách âm thanh từ file: {exc}") from exc
+
+    payload = await _finalize_audio_ingest(
+        sess,
+        audio_path=audio_path,
+        info=info,
+        extracted=extracted,
+        report=report,
+        selected_track=selected_track,
+        display_name=safe_name,
+        source_path=dest,
+    )
+    payload["kind"] = kind
+    return payload
+
+
+@app.post("/api/upload/local-path")
+async def upload_media_local_path(req: LocalPathUploadReq, request: Request) -> dict[str, Any]:
+    """Zero-copy local file ingest for App PC (strictly restricted to localhost requests)."""
+    _require_local_request(request)
+    raw_path = req.path.strip()
+    if not raw_path:
+        raise HTTPException(status_code=400, detail="Đường dẫn file không được để trống.")
+    p = Path(raw_path)
+    if not p.is_file():
+        raise HTTPException(status_code=404, detail=f"Không tìm thấy file: {raw_path}")
+
+    ext = p.suffix.lower()
+    if req.kind == "video":
+        if ext not in RAW_VIDEO_EXTS:
+            raise HTTPException(status_code=400, detail=f"Định dạng video không được hỗ trợ: {ext or '(trống)'}")
+    else:
+        if ext not in LOCAL_AUDIO_EXTS:
+            raise HTTPException(status_code=400, detail=f"Định dạng âm thanh không được hỗ trợ: {ext or '(trống)'}")
+
+    sess = _get_session(request)
+    sid = sess.session_id
+    safe_name = _safe_filename(p.name)
+
+    if req.kind == "video":
+        return await _ingest_video_path(sess, sid, p, safe_name, delete_on_probe_error=False)
+
+    try:
+        audio_path, info, extracted, report, selected_track = await asyncio.to_thread(
+            _prepare_audio_source,
+            p,
+            p.name,
+            cleanup_src_on_extract=False,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Không thể nạp/tách âm thanh từ file: {exc}") from exc
+
+    payload = await _finalize_audio_ingest(
+        sess,
+        audio_path=audio_path,
+        info=info,
+        extracted=extracted,
+        report=report,
+        selected_track=selected_track,
+        display_name=p.name,
+        source_path=p,
+    )
+    payload["kind"] = req.kind
     return payload
 
 

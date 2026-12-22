@@ -1,24 +1,28 @@
-"""Quantitative benchmarks and regression tests for Highlight Turbo architecture:
-1. 0s MP4 H.264 ingest (< 1.0s, zero proxy transcode) & MKV H.264 remux (< 2.0s, -c:v copy)
-2. 2-pass ROI 3fps banner scan on 60s 1600x720 clip (< 5.0s)
-3. Smart Cut (-c:v copy) export of 4 keep segments (20s total) with manual music_start_sec=20.0 (< 8.0s, FFT ~1200Hz)
-4. LUT 85% single-pass export (no full-file cfr_*.mkv pre-encode, monotonic 0..99->100%, 0 zombie ffmpeg)
+"""Quantitative 2-minute (120s) benchmarks and regression tests for Highlight Turbo architecture:
+1. Raw streaming upload (POST /api/upload/raw) of 120s 1600x720 MP4 H.264 (< 3.0s, zero proxy transcode)
+2. Local-path zero-copy upload (POST /api/upload/local-path) of 120s MP4 (< 1.0s, zero proxy transcode)
+3. MKV H.264 120s remux (-c:v copy, < 3.0s)
+4. 2-pass ROI 3fps (-skip_frame noref, target_w=240) banner scan on 120s 1600x720 clip (< 6.0s)
+5. Smart Cut (-c:v copy) export of 4 keep segments (20s total) with manual music_start_sec=20.0 (< 8.0s, FFT ~1200Hz)
+6. LUT 85% single-pass export (no full-file cfr_*.mkv pre-encode, monotonic 0..99->100%, 0 zombie ffmpeg)
 """
 
 from __future__ import annotations
 
+import os
 import subprocess
 import time
 from pathlib import Path
 
 import numpy as np
+from fastapi.testclient import TestClient
 
 from assembler.linear_renderer import CFR_CACHE_DIR, render_instant_clean_mp4
 from bootstrap.ffmpeg_utils import ProcessRegistry, find_ffmpeg, probe_media, run_ffmpeg
 from bootstrap.safe_fs import PROJECT_ROOT, ensure_dir, safe_delete_temp
 from core.models import MediaInfo, TimeInterval
 from detector.banner_cutter import build_instant_clean_timeline, detect_bad_segments
-from server.app import _prepare_video_response_media
+from server.app import _prepare_video_response_media, app
 
 
 def _measure_dominant_freq_hz(media_path: Path, sample_rate: int = 48000) -> float:
@@ -54,24 +58,25 @@ def _measure_dominant_freq_hz(media_path: Path, sample_rate: int = 48000) -> flo
     return float(freqs[int(np.argmax(spectrum))])
 
 
-def test_highlight_turbo_benchmarks_60s_1600x720() -> None:
+def test_highlight_turbo_benchmarks_120s_1600x720() -> None:
+    os.environ["BEATCUT_NO_AUTOSHUTDOWN"] = "1"
     work_dir = PROJECT_ROOT / "tmp_hl_turbo_test"
     ensure_dir(work_dir)
     try:
-        # Build realistic 60s 1600x720 30fps H.264 MP4 with 3 banners (yellow 10-12s, purple 30-32s, black 45-46s)
-        src_mp4 = work_dir / "game_60s.mp4"
+        # Build realistic 120s (2-minute) 1600x720 30fps H.264 MP4 with 3 banners
+        src_mp4 = work_dir / "game_120s.mp4"
         run_ffmpeg(
             [
                 "-y",
-                "-f", "lavfi", "-i", "color=c=#2b4238:size=1600x720:rate=30:duration=60",
-                "-f", "lavfi", "-i", "sine=frequency=180:sample_rate=48000:duration=60",
+                "-f", "lavfi", "-i", "color=c=#2b4238:size=1600x720:rate=30:duration=120",
+                "-f", "lavfi", "-i", "sine=frequency=180:sample_rate=48000:duration=120",
                 "-filter_complex",
                 (
                     "[0:v]"
                     "drawbox=x=240:y=420:w=160:h=160:color=0x3a6ea5@1.0:t=fill,"
-                    "drawbox=x=0:y=0:w=iw:h=ih:color=0xFFD000@1.0:t=fill:enable='between(t,10,12)',"
-                    "drawbox=x=0:y=0:w=iw:h=ih:color=0x9020C0@1.0:t=fill:enable='between(t,30,32)',"
-                    "drawbox=x=0:y=0:w=iw:h=ih:color=black@1.0:t=fill:enable='between(t,45,46)'"
+                    "drawbox=x=0:y=0:w=iw:h=ih:color=0xFFD000@1.0:t=fill:enable='between(t,20,22)',"
+                    "drawbox=x=0:y=0:w=iw:h=ih:color=0x9020C0@1.0:t=fill:enable='between(t,60,62)',"
+                    "drawbox=x=0:y=0:w=iw:h=ih:color=black@1.0:t=fill:enable='between(t,95,97)'"
                     "[v];[1:a]volume=0.05[a]"
                 ),
                 "-map", "[v]", "-map", "[a]",
@@ -80,11 +85,11 @@ def test_highlight_turbo_benchmarks_60s_1600x720() -> None:
                 "-movflags", "+faststart",
                 str(src_mp4),
             ],
-            timeout=120,
+            timeout=180,
         )
 
         # MKV copy matching OBS container
-        src_mkv = work_dir / "game_60s.mkv"
+        src_mkv = work_dir / "game_120s.mkv"
         run_ffmpeg(["-y", "-i", str(src_mp4), "-c", "copy", str(src_mkv)], timeout=30)
 
         # 120s two-tone music WAV: 0..15s = 300Hz, 15..120s = 1200Hz
@@ -102,43 +107,67 @@ def test_highlight_turbo_benchmarks_60s_1600x720() -> None:
             timeout=30,
         )
 
-        # 1. 0s MP4 H.264 ingest
-        t0 = time.perf_counter()
-        p_mp4 = probe_media(src_mp4)
-        _vid_id, proxy_gen = _prepare_video_response_media(src_mp4, p_mp4, sid="turbo_test")
-        t_mp4 = time.perf_counter() - t0
-        print(f"[TURBO] Ingest MP4 H.264 (direct): {t_mp4:.3f}s | proxy={proxy_gen}")
-        assert proxy_gen is False
-        assert t_mp4 < 1.0, f"MP4 ingest too slow: {t_mp4:.3f}s"
+        mp4_bytes = src_mp4.read_bytes()
+        with TestClient(app) as client:
+            # 1. Raw streaming upload (POST /api/upload/raw) of 120s MP4
+            t0 = time.perf_counter()
+            r_raw = client.post(
+                "/api/upload/raw?kind=video&filename=game_120s.mp4",
+                content=mp4_bytes,
+                headers={
+                    "X-Filename": "game_120s.mp4",
+                    "Content-Type": "application/octet-stream",
+                },
+            )
+            t_raw = time.perf_counter() - t0
+            assert r_raw.status_code == 200, f"Raw upload failed: {r_raw.text}"
+            d_raw = r_raw.json()
+            print(f"[TURBO-120s] Raw stream upload MP4 ({len(mp4_bytes)/1e6:.2f}MB): {t_raw:.3f}s | proxy={d_raw['proxy_generated']} | pending={d_raw.get('proxy_pending')}")
+            assert d_raw["proxy_generated"] is False
+            assert d_raw.get("proxy_pending") is False
+            assert t_raw < 3.0, f"Raw upload 120s too slow: {t_raw:.3f}s"
 
-        # 2. < 2s MKV H.264 remux (-c copy)
-        t0 = time.perf_counter()
-        p_mkv = probe_media(src_mkv)
-        _mkv_id, mkv_proxy = _prepare_video_response_media(src_mkv, p_mkv, sid="turbo_test")
-        t_mkv = time.perf_counter() - t0
-        print(f"[TURBO] Ingest MKV H.264 (remux): {t_mkv:.3f}s | proxy={mkv_proxy}")
-        assert mkv_proxy is False
-        assert t_mkv < 2.0, f"MKV remux too slow: {t_mkv:.3f}s"
+            # 2. Local-path zero-copy upload (POST /api/upload/local-path) of 120s MP4
+            t0 = time.perf_counter()
+            r_loc = client.post(
+                "/api/upload/local-path",
+                json={"path": str(src_mp4), "kind": "video"},
+            )
+            t_loc = time.perf_counter() - t0
+            assert r_loc.status_code == 200, f"Local-path upload failed: {r_loc.text}"
+            d_loc = r_loc.json()
+            print(f"[TURBO-120s] Local-path zero-copy MP4: {t_loc:.3f}s | proxy={d_loc['proxy_generated']}")
+            assert d_loc["proxy_generated"] is False
+            assert t_loc < 1.0, f"Local-path upload too slow: {t_loc:.3f}s"
 
-        # 3. 2-pass ROI 3fps banner scan
+            # 3. MKV 120s remux (-c copy)
+            t0 = time.perf_counter()
+            p_mkv = probe_media(src_mkv)
+            _mkv_id, mkv_proxy = _prepare_video_response_media(src_mkv, p_mkv, sid="turbo_120s")
+            t_mkv = time.perf_counter() - t0
+            print(f"[TURBO-120s] Remux MKV H.264 120s (-c copy): {t_mkv:.3f}s | proxy={mkv_proxy}")
+            assert mkv_proxy is False
+            assert t_mkv < 3.0, f"MKV 120s remux too slow: {t_mkv:.3f}s"
+
+        # 4. 2-pass ROI 3fps (-skip_frame noref, target_w=240) banner scan on 120s clip
         t0 = time.perf_counter()
         v_info, bad_segs = detect_bad_segments(src_mp4)
         t_scan = time.perf_counter() - t0
-        print(f"[TURBO] Banner scan 60s (3fps ROI + 15fps fine): {t_scan:.3f}s | bad={[(b.start, b.end, b.label) for b in bad_segs]}")
-        assert t_scan < 5.0, f"Banner scan too slow: {t_scan:.3f}s"
+        print(f"[TURBO-120s] Banner scan 120s (3fps noref ROI + 15fps fine): {t_scan:.3f}s | bad={[(b.start, b.end, b.label) for b in bad_segs]}")
+        assert t_scan < 6.0, f"Banner scan 120s too slow: {t_scan:.3f}s"
         assert len(bad_segs) >= 3, f"Expected >=3 banners, got {bad_segs}"
 
-        # 4. Smart Cut (-c:v copy): 4 non-aligned keep segments = 20s, manual music_start_sec=20.0 (1200Hz)
+        # 5. Smart Cut (-c:v copy): 4 non-aligned keep segments = 20s, manual music_start_sec=20.0 (1200Hz)
         ap = probe_media(music_wav)
         audio_info = MediaInfo(
             path=ap.path, duration_sec=ap.duration_sec, width=0, height=0,
             fps=0.0, is_vfr=False, has_audio=True, sample_rate=ap.sample_rate,
         )
         keeps = [
-            TimeInterval(start=0.5, end=5.5, label="clean"),
-            TimeInterval(start=13.3, end=18.3, label="clean"),
-            TimeInterval(start=24.1, end=29.1, label="clean"),
-            TimeInterval(start=35.7, end=40.7, label="clean"),
+            TimeInterval(start=1.5, end=6.5, label="clean"),
+            TimeInterval(start=25.3, end=30.3, label="clean"),
+            TimeInterval(start=65.1, end=70.1, label="clean"),
+            TimeInterval(start=100.7, end=105.7, label="clean"),
         ]
         spec_smart = build_instant_clean_timeline(
             video_info=v_info,
@@ -160,7 +189,7 @@ def test_highlight_turbo_benchmarks_60s_1600x720() -> None:
         p_smart = probe_media(smart_out)
         freq_smart = _measure_dominant_freq_hz(smart_out)
         print(
-            f"[TURBO] Smart Cut 4x5s (20s): {t_smart:.3f}s | dur={p_smart.duration_sec:.2f}s | "
+            f"[TURBO-120s] Smart Cut 4x5s (20s): {t_smart:.3f}s | dur={p_smart.duration_sec:.2f}s | "
             f"v={p_smart.codec_video} | a={p_smart.codec_audio} | FFT={freq_smart:.1f}Hz"
         )
         assert t_smart < 8.0, f"Smart Cut too slow: {t_smart:.3f}s"
@@ -170,7 +199,7 @@ def test_highlight_turbo_benchmarks_60s_1600x720() -> None:
         assert abs(freq_smart - 1200.0) < 35.0, f"Expected ~1200Hz from 20.0s, got {freq_smart:.1f}Hz"
         assert ProcessRegistry.active_count() == 0
 
-        # 5. LUT 85% single-pass export (must NOT create full-file cfr_*.mkv intermediate)
+        # 6. LUT 85% single-pass export (must NOT create full-file cfr_*.mkv intermediate)
         cfr_before = set(CFR_CACHE_DIR.glob("cfr_*.mkv")) if CFR_CACHE_DIR.is_dir() else set()
         spec_lut = build_instant_clean_timeline(
             video_info=v_info,
@@ -197,7 +226,7 @@ def test_highlight_turbo_benchmarks_60s_1600x720() -> None:
         t_lut = time.perf_counter() - t0
         cfr_after = set(CFR_CACHE_DIR.glob("cfr_*.mkv")) if CFR_CACHE_DIR.is_dir() else set()
         p_lut = probe_media(lut_out)
-        print(f"[TURBO] LUT 85% export (10s): {t_lut:.3f}s | dur={p_lut.duration_sec:.2f}s | pct_end={pcts[-1] if pcts else None}")
+        print(f"[TURBO-120s] LUT 85% export (10s): {t_lut:.3f}s | dur={p_lut.duration_sec:.2f}s | pct_end={pcts[-1] if pcts else None}")
         assert not (cfr_after - cfr_before), f"Unexpected full-file CFR cache created: {cfr_after - cfr_before}"
         assert lut_out.is_file() and lut_out.stat().st_size > 10_000
         assert pcts and pcts[-1] == 100.0

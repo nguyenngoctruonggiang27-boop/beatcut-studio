@@ -130,7 +130,7 @@ def detect_bad_segments(
         video_path,
         fps=coarse_fps,
         crop_ratio=0.60,
-        target_w=320,
+        target_w=240,
         probe=probe,
     ):
         label = _classify_bad_frame(frame)

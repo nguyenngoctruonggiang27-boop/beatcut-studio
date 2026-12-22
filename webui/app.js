@@ -1723,6 +1723,65 @@
 
   function uploadFileWithProgress(file, kind) {
     return new Promise((resolve, reject) => {
+      const msgEl = $("progress-msg");
+      const pctEl = $("progress-pct");
+      const fillEl = $("progress-fill");
+      const xhr = new XMLHttpRequest();
+
+      if (kind === "video") {
+        const t0 = performance.now();
+        if (msgEl) msgEl.textContent = "Đang nạp video... 0%";
+        if (pctEl) pctEl.textContent = "0%";
+        if (fillEl) fillEl.style.width = "0%";
+
+        const encodedName = encodeURIComponent(file.name || "video.mp4");
+        xhr.open("POST", `/api/upload/raw?kind=video&filename=${encodedName}`, true);
+        xhr.setRequestHeader("X-Session-ID", appState.sessionId);
+        xhr.setRequestHeader("X-Filename", encodedName);
+        xhr.setRequestHeader("Content-Type", "application/octet-stream");
+
+        xhr.upload.onprogress = (evt) => {
+          if (evt.lengthComputable && evt.total > 0) {
+            const pct = Math.min(100, Math.round((evt.loaded / evt.total) * 100));
+            if (msgEl) msgEl.textContent = `Đang nạp video... ${pct}%`;
+            if (pctEl) pctEl.textContent = `${pct}%`;
+            if (fillEl) fillEl.style.width = `${pct}%`;
+          }
+        };
+
+        xhr.onload = () => {
+          let data = {};
+          try {
+            data = JSON.parse(xhr.responseText || "{}");
+          } catch (_) {}
+          if (xhr.status === 401) $("pin-modal")?.classList.remove("hidden");
+          if (xhr.status >= 200 && xhr.status < 300) {
+            const elapsedSec = ((performance.now() - t0) / 1000).toFixed(1);
+            const readyMsg = data.proxy_pending
+              ? `Sẵn sàng (${elapsedSec}s) · Đang tối ưu xem trước nền...`
+              : `Sẵn sàng (${elapsedSec}s)`;
+            if (msgEl) msgEl.textContent = readyMsg;
+            if (pctEl) pctEl.textContent = "100%";
+            if (fillEl) fillEl.style.width = "100%";
+            data._elapsedSec = elapsedSec;
+            resolve(data);
+          } else {
+            if (msgEl) msgEl.textContent = "Lỗi nạp video";
+            if (pctEl) pctEl.textContent = "0%";
+            if (fillEl) fillEl.style.width = "0%";
+            reject(new Error(data.detail || `Lỗi upload HTTP ${xhr.status}`));
+          }
+        };
+        xhr.onerror = () => {
+          if (msgEl) msgEl.textContent = "Mất kết nối mạng khi nạp video.";
+          if (pctEl) pctEl.textContent = "0%";
+          if (fillEl) fillEl.style.width = "0%";
+          reject(new Error("Mất kết nối mạng khi tải file lên."));
+        };
+        xhr.send(file);
+        return;
+      }
+
       const fd = new FormData();
       if (kind === "audio") {
         fd.append("file", file);
@@ -1732,16 +1791,15 @@
         fd.append("file", file);
       }
 
-      const xhr = new XMLHttpRequest();
       xhr.open("POST", kind === "audio" ? "/api/extract-audio" : "/api/upload", true);
       xhr.setRequestHeader("X-Session-ID", appState.sessionId);
 
       xhr.upload.onprogress = (evt) => {
         if (evt.lengthComputable && evt.total > 0) {
           const pct = Math.round((evt.loaded / evt.total) * 100);
-          $("progress-msg").textContent = `Đang tải lên ${file.name} (${pct}%)...`;
-          $("progress-pct").textContent = `${pct}%`;
-          $("progress-fill").style.width = `${pct}%`;
+          if (msgEl) msgEl.textContent = `Đang tải lên ${file.name} (${pct}%)...`;
+          if (pctEl) pctEl.textContent = `${pct}%`;
+          if (fillEl) fillEl.style.width = `${pct}%`;
         }
       };
 
@@ -1750,7 +1808,7 @@
         try {
           data = JSON.parse(xhr.responseText || "{}");
         } catch (_) {}
-        if (xhr.status === 401) $("pin-modal").classList.remove("hidden");
+        if (xhr.status === 401) $("pin-modal")?.classList.remove("hidden");
         if (xhr.status >= 200 && xhr.status < 300) resolve(data);
         else reject(new Error(data.detail || `Lỗi upload HTTP ${xhr.status}`));
       };
@@ -1887,31 +1945,92 @@
     }
   }
 
+  function applyVideoUploadResponse(data, fallbackName = "", elapsedSec = null) {
+    const info = data.info || {};
+    appState.videoId = data.media_id;
+    appState.videoUrl = data.media_url;
+    const rawFps = Number(info.fps);
+    appState.videoFps = rawFps > 0 && rawFps <= 240 ? rawFps : 60;
+    appState.videoDuration = Number(info.duration_sec) || 10;
+    const dz = $("video-dropzone");
+    const lbl = $("video-label");
+    const meta = $("video-meta");
+    const displayName = data.filename || fallbackName || "video.mp4";
+    if (dz) dz.classList.add("loaded");
+    if (lbl) lbl.textContent = displayName;
+    const proxyTag = data.proxy_generated
+      ? " • Proxy H.264"
+      : data.proxy_pending
+        ? " • Đang tối ưu xem trước nền..."
+        : "";
+    if (meta) {
+      meta.textContent = `${info.width || 0}x${info.height || 0} @ ${appState.videoFps.toFixed(1)}fps (${appState.videoDuration.toFixed(1)}s${proxyTag})`;
+    }
+    const elapsedText = elapsedSec !== null ? ` (${elapsedSec}s)` : "";
+    const readyMsg = data.proxy_pending
+      ? `Sẵn sàng${elapsedText} · Đang tối ưu xem trước nền...`
+      : `Sẵn sàng${elapsedText}`;
+    const msgEl = $("progress-msg");
+    const pctEl = $("progress-pct");
+    const fillEl = $("progress-fill");
+    if (msgEl) msgEl.textContent = readyMsg;
+    if (pctEl) pctEl.textContent = "100%";
+    if (fillEl) fillEl.style.width = "100%";
+    window.BeatCutTimeline?.setCutMap({ durationSec: appState.videoDuration, keep: [], bad: [] });
+    switchStageTab("source", { forceReload: true, autoPlay: false });
+    showToast(`Đã nạp video: ${displayName}`);
+  }
+
+  async function uploadLocalVideoPath(localPath) {
+    const t0 = performance.now();
+    const msgEl = $("progress-msg");
+    const pctEl = $("progress-pct");
+    const fillEl = $("progress-fill");
+    if (msgEl) msgEl.textContent = "Đang nạp video... 0%";
+    if (pctEl) pctEl.textContent = "0%";
+    if (fillEl) fillEl.style.width = "0%";
+
+    try {
+      const resp = await fetch("/api/upload/local-path", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Session-ID": appState.sessionId,
+        },
+        body: JSON.stringify({ path: localPath, kind: "video" }),
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (resp.status === 401) $("pin-modal")?.classList.remove("hidden");
+      if (!resp.ok) throw new Error(data.detail || `Lỗi nạp file cục bộ HTTP ${resp.status}`);
+      const elapsedSec = ((performance.now() - t0) / 1000).toFixed(1);
+      const baseName = String(localPath).split(/[\\/]/).pop() || "video.mp4";
+      applyVideoUploadResponse(data, baseName, elapsedSec);
+    } catch (err) {
+      if (msgEl) msgEl.textContent = "Lỗi nạp video";
+      if (pctEl) pctEl.textContent = "0%";
+      if (fillEl) fillEl.style.width = "0%";
+      throw err;
+    }
+  }
+
   async function uploadFile(file, kind) {
     const data = await uploadFileWithProgress(file, kind);
-    $("progress-msg").textContent = "Tải lên hoàn tất!";
-    $("progress-pct").textContent = "100%";
-    $("progress-fill").style.width = "100%";
 
     if (kind === "video") {
-      appState.videoId = data.media_id;
-      appState.videoUrl = data.media_url;
-      const rawFps = Number(data.info.fps);
-      appState.videoFps = rawFps > 0 && rawFps <= 240 ? rawFps : 60;
-      appState.videoDuration = Number(data.info.duration_sec) || 10;
-      $("video-dropzone").classList.add("loaded");
-      $("video-label").textContent = data.filename;
-      const proxyTag = data.proxy_generated ? " • Proxy H.264" : "";
-      $("video-meta").textContent = `${data.info.width}x${data.info.height} @ ${appState.videoFps.toFixed(1)}fps (${appState.videoDuration.toFixed(1)}s${proxyTag})`;
-      window.BeatCutTimeline.setCutMap({ durationSec: appState.videoDuration, keep: [], bad: [] });
-      switchStageTab("source", { forceReload: true, autoPlay: false });
-    } else {
-      await applyServerAudioResponse(data, file.name);
+      applyVideoUploadResponse(data, file.name, data._elapsedSec || null);
+      return;
     }
+    const msgEl = $("progress-msg");
+    const pctEl = $("progress-pct");
+    const fillEl = $("progress-fill");
+    if (msgEl) msgEl.textContent = "Tải lên hoàn tất!";
+    if (pctEl) pctEl.textContent = "100%";
+    if (fillEl) fillEl.style.width = "100%";
+    await applyServerAudioResponse(data, file.name);
     showToast(
       data.extracted_from_video
         ? `Đã tách nhạc từ video: ${data.filename}`
-        : `Đã nạp ${kind === "video" ? "video" : "nhạc"}: ${data.filename}`
+        : `Đã nạp nhạc: ${data.filename}`
     );
   }
 
@@ -1980,7 +2099,22 @@
   function setupDropzone(zoneId, inputId, kind) {
     const zone = $(zoneId);
     const input = $(inputId);
-    zone.addEventListener("click", () => input.click());
+    if (!zone || !input) return;
+    zone.addEventListener("click", async () => {
+      if (kind === "video" && typeof window.pywebview?.api?.pick_local_video === "function") {
+        let pickedPath = null;
+        try {
+          pickedPath = await window.pywebview.api.pick_local_video();
+        } catch (_) {
+          pickedPath = null;
+        }
+        if (typeof pickedPath === "string" && pickedPath.trim().length > 0) {
+          uploadLocalVideoPath(pickedPath.trim()).catch((e) => showToast(e.message, true));
+          return;
+        }
+      }
+      input.click();
+    });
     input.addEventListener("change", () => {
       const f = input.files && input.files[0];
       input.value = "";

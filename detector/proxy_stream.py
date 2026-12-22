@@ -84,7 +84,7 @@ def compute_banner_roi_dims(
     height: int,
     *,
     crop_ratio: float = 0.60,
-    target_w: int = 320,
+    target_w: int = 240,
 ) -> tuple[int, int, int, int]:
     """Return (crop_w, crop_h, out_w, out_h) for the top banner ROI band matching FFmpeg crop+scale."""
     src_w = max(2, int(width or 640))
@@ -102,7 +102,7 @@ def iter_banner_roi_frames(
     *,
     fps: float = 3.0,
     crop_ratio: float = 0.60,
-    target_w: int = 320,
+    target_w: int = 240,
     start_sec: float | None = None,
     duration_sec: float | None = None,
     probe: ProbeResult | None = None,
@@ -119,7 +119,7 @@ def iter_banner_roi_frames(
     safe_fps = max(0.5, float(fps))
     base_start = max(0.0, float(start_sec)) if start_sec is not None else 0.0
 
-    args: list[str] = ["-threads", "0", "-skip_loop_filter", "all", "-flags2", "fast"]
+    args: list[str] = ["-threads", "0", "-skip_loop_filter", "all", "-skip_frame", "noref", "-flags2", "fast"]
     if start_sec is not None and base_start > 0.0:
         args.extend(["-ss", f"{base_start:.6f}"])
     if duration_sec is not None:
