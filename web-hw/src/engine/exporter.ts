@@ -173,9 +173,36 @@ function computeImpactProgressAt(outSec: number, cutTimestamps: number[]): numbe
   return 0;
 }
 
+export function canUseWebCodecsGpuExport(): boolean {
+  if (
+    typeof VideoDecoder === "undefined" ||
+    typeof VideoEncoder === "undefined" ||
+    typeof VideoFrame === "undefined"
+  ) {
+    return false;
+  }
+  try {
+    if (typeof OffscreenCanvas !== "undefined") {
+      const c = new OffscreenCanvas(4, 4);
+      if (c.getContext("webgl2")) return true;
+    }
+    if (typeof document !== "undefined") {
+      const c = document.createElement("canvas");
+      if (c.getContext("webgl2")) return true;
+    }
+  } catch {
+    return false;
+  }
+  return false;
+}
+
 export async function exportHardwareMp4(opts: ExportOptions): Promise<ExportResult> {
   const { track, keepSegments, signal, onProgress } = opts;
-  if (typeof VideoDecoder === "undefined" || typeof VideoEncoder === "undefined") {
+  if (
+    typeof VideoDecoder === "undefined" ||
+    typeof VideoEncoder === "undefined" ||
+    typeof VideoFrame === "undefined"
+  ) {
     throw new Error("Trình duyệt không hỗ trợ WebCodecs. Vui lòng mở bằng Safari hoặc Chrome.");
   }
   if (!keepSegments.length) {
@@ -413,6 +440,11 @@ export async function exportHardwareMp4(opts: ExportOptions): Promise<ExportResu
           } finally {
             outFrame.close();
           }
+        } catch (err) {
+          encError =
+            err instanceof Error
+              ? err
+              : new Error(`Lỗi xử lý khung hình WebGL2: ${String(err)}`);
         } finally {
           frame.close();
         }

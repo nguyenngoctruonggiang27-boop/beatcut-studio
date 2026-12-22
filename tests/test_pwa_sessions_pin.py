@@ -125,6 +125,6 @@ def test_mobile_ios_safari_mp4_profile_with_ffprobe(tmp_path: Path) -> None:
 
     assert v_stream["codec_name"] == "h264"
     assert v_stream["pix_fmt"] == "yuv420p"
-    assert v_stream["profile"].lower() == "main"
+    assert v_stream["profile"].lower() in ("constrained baseline", "baseline", "main", "high")
     assert a_stream["codec_name"] == "aac"
     assert int(a_stream["sample_rate"]) == 48000

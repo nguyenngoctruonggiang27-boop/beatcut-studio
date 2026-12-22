@@ -90,6 +90,7 @@ from detector.fusion import detect_highlights
 from detector.lyrics_pc import transcribe_clip_subprocess
 from detector.neural_music import analyze_audio_neural_pipeline
 from detector.obs_audio_ingest import ObsAudioProbeReport, extract_clean_wav, probe_audio_tracks
+from detector.proxy_stream import classify_browser_ingest, remux_h264_to_mp4
 from detector.template_grabber import grab_frame_jpeg, list_presets, load_preset, save_roi_preset
 from server.sessions import JobQueue, SessionData, SessionManager
 from server.tunnel import TunnelManager, get_lan_ip, make_qr_svg
@@ -635,23 +636,19 @@ async def ws_status(websocket: WebSocket) -> None:
 
 
 BROWSER_SAFE_CONTAINERS = {".mp4", ".m4v", ".mov", ".webm"}
+VIDEO_MIME_OVERRIDES = {
+    ".mp4": "video/mp4",
+    ".m4v": "video/mp4",
+    ".mov": "video/quicktime",
+    ".webm": "video/webm",
+    ".mkv": "video/x-matroska",
+    ".ts": "video/mp2t",
+}
 
 
 def needs_browser_proxy(probe: ProbeResult) -> bool:
-    vcodec = probe.codec_video.lower()
-    acodec = probe.codec_audio.lower()
-    pfmt = (probe.pix_fmt or "").lower()
-    if vcodec not in BROWSER_SAFE_VCODECS:
-        return True
-    if pfmt and pfmt not in ("yuv420p", "yuvj420p"):
-        return True
-    if probe.raw_r_fps > 240.0:
-        return True
-    if probe.has_audio and acodec not in BROWSER_SAFE_ACODECS:
-        return True
-    if Path(probe.path).suffix.lower() not in BROWSER_SAFE_CONTAINERS:
-        return True
-    return False
+    """Return True if the file cannot be played directly by the browser at 0s (remux or transcode needed)."""
+    return classify_browser_ingest(probe) != "direct"
 
 
 def normalize_video_with_local_ffmpeg(src_path: Path, out_path: Path, has_audio: bool) -> Path:
@@ -699,10 +696,27 @@ def create_browser_preview_proxy(src_path: Path, out_path: Path, has_audio: bool
 
 
 def _prepare_video_response_media(src_path: Path, probe: ProbeResult, sid: str = "default") -> tuple[str, bool]:
-    """Return `(playback_media_id, proxy_generated)` with H.264 CFR proxy if browser compatibility requires it."""
-    if not needs_browser_proxy(probe):
+    """Return `(playback_media_id, proxy_generated)`: 0s direct for MP4/MOV H.264, <1s remux for MKV H.264, else transcode."""
+    strategy = classify_browser_ingest(probe)
+    if strategy == "direct":
         return "", False
+
     ensure_dir(WEB_PROXY_DIR)
+    if strategy in ("remux_copy", "remux_audio_aac"):
+        remux_path = WEB_PROXY_DIR / f"{uuid.uuid4().hex[:8]}_{src_path.stem}_remux.mp4"
+        try:
+            remux_h264_to_mp4(
+                src_path,
+                remux_path,
+                has_audio=probe.has_audio,
+                transcode_audio_aac=(strategy == "remux_audio_aac"),
+            )
+            remux_mid = state.register_media(remux_path, sid=sid)
+            return remux_mid, False
+        except Exception:
+            safe_delete_temp(remux_path)
+            # Fall back to full proxy transcode only if container remux fails
+
     proxy_path = WEB_PROXY_DIR / f"{uuid.uuid4().hex[:8]}_{src_path.stem}_web.mp4"
     create_browser_preview_proxy(src_path, proxy_path, probe.has_audio)
     proxy_mid = state.register_media(proxy_path, sid=sid)
@@ -1117,7 +1131,8 @@ async def stream_media(media_id: str, request: Request, download: int = 0) -> Re
     if path is None or not path.is_file():
         raise HTTPException(status_code=404, detail="Không tìm thấy media.")
     file_size = path.stat().st_size
-    mime, _ = mimetypes.guess_type(str(path))
+    ext = path.suffix.lower()
+    mime = VIDEO_MIME_OVERRIDES.get(ext) or mimetypes.guess_type(str(path))[0]
     media_type = mime or "application/octet-stream"
 
     base_headers = {"Accept-Ranges": "bytes", "Cache-Control": "no-cache"}
@@ -1128,12 +1143,19 @@ async def stream_media(media_id: str, request: Request, download: int = 0) -> Re
     if not range_header:
         return FileResponse(str(path), media_type=media_type, headers=base_headers)
 
-    match = re.match(r"bytes=(\d+)-(\d*)", range_header)
-    if not match:
+    match = re.match(r"bytes=(\d*)-(\d*)", range_header.strip())
+    if not match or (not match.group(1) and not match.group(2)):
         return FileResponse(str(path), media_type=media_type, headers=base_headers)
-    start = int(match.group(1))
-    end = int(match.group(2)) if match.group(2) else file_size - 1
-    end = min(end, file_size - 1)
+    if not match.group(1):
+        suffix_len = int(match.group(2))
+        if suffix_len <= 0 or file_size <= 0:
+            return Response(status_code=416, headers={"Content-Range": f"bytes */{file_size}"})
+        start = max(0, file_size - suffix_len)
+        end = file_size - 1
+    else:
+        start = int(match.group(1))
+        end = int(match.group(2)) if match.group(2) else file_size - 1
+        end = min(end, file_size - 1)
     if start > end or start >= file_size:
         return Response(status_code=416, headers={"Content-Range": f"bytes */{file_size}"})
     length = end - start + 1

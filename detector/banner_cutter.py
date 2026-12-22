@@ -25,11 +25,11 @@ from core.models import (
     sec_to_us,
     snap_to_frame_sec,
 )
-from detector.proxy_stream import iter_proxy_frames
+from detector.proxy_stream import iter_banner_roi_frames
 
 
 def _classify_bad_frame(frame_bgr: np.ndarray) -> str | None:
-    """Detect gold kill banner, purple HIGHLIGHT splash, or black transition frame."""
+    """Detect gold kill banner, purple HIGHLIGHT splash, or black transition frame on the ROI band."""
     gray = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2GRAY)
     mean_luma = float(np.mean(gray))
     std_luma = float(np.std(gray))
@@ -39,10 +39,10 @@ def _classify_bad_frame(frame_bgr: np.ndarray) -> str | None:
     hsv = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2HSV)
     h, w = hsv.shape[:2]
 
-    # Gold / Yellow 'DIỆT LIÊN HOÀN' banner typically occupies upper/center HUD or full splash
+    # ROI frame covers top 60% of the source video; upper/center banner band maps to ~8%..92% of ROI height
     gold_mask = cv2.inRange(hsv, np.array([16, 110, 130], dtype=np.uint8), np.array([38, 255, 255], dtype=np.uint8))
-    band_y0 = int(h * 0.05)
-    band_y1 = int(h * 0.55)
+    band_y0 = int(h * 0.08)
+    band_y1 = max(band_y0 + 1, int(h * 0.92))
     band_ratio = float(np.count_nonzero(gold_mask[band_y0:band_y1, :])) / max(1, (band_y1 - band_y0) * w)
     full_gold_ratio = float(np.count_nonzero(gold_mask)) / max(1, h * w)
     if band_ratio >= 0.14 or full_gold_ratio >= 0.18:
@@ -57,15 +57,55 @@ def _classify_bad_frame(frame_bgr: np.ndarray) -> str | None:
     return None
 
 
+def _refine_boundary_window(
+    video_path: str | Path,
+    probe,
+    *,
+    center_sec: float,
+    half_window_sec: float = 0.4,
+    fine_fps: float = 15.0,
+    edge: str = "start",
+    fallback_sec: float = 0.0,
+) -> float:
+    """Snap a coarse transition boundary to ~0.07-0.1s using a tiny targeted FFmpeg seek at fine_fps."""
+    dur = max(0.1, float(probe.duration_sec))
+    win_start = max(0.0, center_sec - half_window_sec)
+    win_end = min(dur, center_sec + half_window_sec)
+    win_dur = win_end - win_start
+    if win_dur < 0.05:
+        return fallback_sec
+
+    fine_step = 1.0 / max(1.0, float(fine_fps))
+    bad_times: list[float] = []
+    for _idx, t_sec, frame in iter_banner_roi_frames(
+        video_path,
+        fps=fine_fps,
+        crop_ratio=0.60,
+        target_w=320,
+        start_sec=win_start,
+        duration_sec=win_dur,
+        probe=probe,
+    ):
+        if _classify_bad_frame(frame) is not None:
+            bad_times.append(t_sec)
+
+    if not bad_times:
+        return fallback_sec
+    if edge == "start":
+        return max(0.0, min(dur, round(bad_times[0], 4)))
+    return max(0.0, min(dur, round(min(dur, bad_times[-1] + fine_step), 4)))
+
+
 def detect_bad_segments(
     video_path: str | Path,
     *,
-    proxy_fps: int = 10,
+    proxy_fps: int = 3,
+    fine_fps: int = 15,
     merge_gap_sec: float = 0.35,
     min_bad_sec: float = 0.15,
     progress_cb: Callable[[float, str], None] | None = None,
 ) -> tuple[MediaInfo, list[TimeInterval]]:
-    """Scan video linearly at 480p proxy and return bad intervals (banners/black screens)."""
+    """2-pass ultra-fast banner scan: coarse 3fps ROI band + targeted ±0.4s 15fps boundary refinement."""
     probe = probe_media(video_path)
     media_info = MediaInfo(
         path=probe.path,
@@ -78,30 +118,82 @@ def detect_bad_segments(
         sample_rate=probe.sample_rate,
     )
     if progress_cb:
-        progress_cb(5.0, "Đang quét banner vàng / tím / màn đen (1.0x tuyến tính)...")
+        progress_cb(5.0, "Đang quét nhanh banner vàng / tím / màn đen...")
 
-    step = 1.0 / float(proxy_fps)
+    coarse_fps = max(1.0, float(proxy_fps))
+    coarse_step = 1.0 / coarse_fps
     raw_hits: list[tuple[float, float, str]] = []
     safe_dur = max(0.1, probe.duration_sec)
+    coarse_merge_gap = max(float(merge_gap_sec), coarse_step * 1.15)
 
-    for idx, t_sec, frame in iter_proxy_frames(video_path, proxy_fps=proxy_fps, max_height=480):
+    for idx, t_sec, frame in iter_banner_roi_frames(
+        video_path,
+        fps=coarse_fps,
+        crop_ratio=0.60,
+        target_w=320,
+        probe=probe,
+    ):
         label = _classify_bad_frame(frame)
         if label is not None:
-            raw_hits.append((t_sec, min(probe.duration_sec, t_sec + step), label))
-        if progress_cb and idx % 15 == 0:
-            pct = 5.0 + min(90.0, (t_sec / safe_dur) * 90.0)
+            raw_hits.append((t_sec, min(probe.duration_sec, t_sec + coarse_step), label))
+        if progress_cb and idx % 6 == 0:
+            pct = 5.0 + min(80.0, (t_sec / safe_dur) * 80.0)
             progress_cb(pct, f"Đang quét cắt banner ({pct:.0f}%)...")
 
-    merged: list[TimeInterval] = []
+    coarse_merged: list[TimeInterval] = []
     for st, en, lbl in raw_hits:
         if en <= st:
             continue
-        if merged and (st - merged[-1].end) <= merge_gap_sec:
-            merged[-1] = TimeInterval(start=merged[-1].start, end=max(merged[-1].end, en), label=merged[-1].label)
+        if coarse_merged and (st - coarse_merged[-1].end) <= coarse_merge_gap:
+            coarse_merged[-1] = TimeInterval(
+                start=coarse_merged[-1].start,
+                end=max(coarse_merged[-1].end, en),
+                label=coarse_merged[-1].label,
+            )
         else:
-            merged.append(TimeInterval(start=round(st, 4), end=round(en, 4), label=lbl))
+            coarse_merged.append(TimeInterval(start=round(st, 4), end=round(en, 4), label=lbl))
 
-    bad_segments = [seg for seg in merged if (seg.end - seg.start) >= min_bad_sec]
+    # Fine pass: refine only ±0.4s around each transition boundary at 15fps
+    refined: list[TimeInterval] = []
+    total_coarse = len(coarse_merged)
+    for i, seg in enumerate(coarse_merged):
+        if progress_cb:
+            pct = 85.0 + (i / max(1, total_coarse)) * 12.0
+            progress_cb(pct, f"Đang tinh chỉnh mốc cắt ({i + 1}/{total_coarse})...")
+        r_start = (
+            0.0
+            if seg.start <= 0.05
+            else _refine_boundary_window(
+                video_path,
+                probe,
+                center_sec=seg.start,
+                half_window_sec=0.4,
+                fine_fps=fine_fps,
+                edge="start",
+                fallback_sec=seg.start,
+            )
+        )
+        r_end = (
+            probe.duration_sec
+            if seg.end >= probe.duration_sec - 0.05
+            else _refine_boundary_window(
+                video_path,
+                probe,
+                center_sec=seg.end,
+                half_window_sec=0.4,
+                fine_fps=fine_fps,
+                edge="end",
+                fallback_sec=seg.end,
+            )
+        )
+        if r_end <= r_start:
+            r_start, r_end = seg.start, seg.end
+        if refined and (r_start - refined[-1].end) <= merge_gap_sec:
+            refined[-1] = TimeInterval(start=refined[-1].start, end=max(refined[-1].end, r_end), label=refined[-1].label)
+        else:
+            refined.append(TimeInterval(start=round(r_start, 4), end=round(r_end, 4), label=seg.label))
+
+    bad_segments = [seg for seg in refined if (seg.end - seg.start) >= min_bad_sec]
     if progress_cb:
         progress_cb(100.0, f"Hoàn tất quét banner: loại {len(bad_segments)} đoạn chuyển cảnh.")
     return media_info, bad_segments
@@ -193,7 +285,7 @@ def build_instant_clean_timeline(
 
     safe_limit = max(0.0, video_info.duration_sec - 1e-3)
     segments: list[TimelineSegment] = []
-    target_cursor = 0.0
+    target_cursor_us = 0
     for idx, interval in enumerate(keep_segments):
         s_start = snap_to_frame_sec(min(interval.start, safe_limit), 60)
         s_end = floor_to_frame_sec(min(interval.end, safe_limit), 60)
@@ -201,9 +293,12 @@ def build_instant_clean_timeline(
         if dur < (1.0 / 60.0):
             continue
 
-        t_start = snap_to_frame_sec(target_cursor, 60)
+        s_start_us = sec_to_us(s_start)
+        dur_us = sec_to_us(dur)
+        t_start_us = target_cursor_us
+        t_start = t_start_us / 1_000_000.0
         t_mid_s = snap_to_frame_sec(s_start + dur * 0.5, 60)
-        t_mid_t = snap_to_frame_sec(t_start + dur * 0.5, 60)
+        t_mid_t = (t_start_us + (dur_us // 2)) / 1_000_000.0
 
         segments.append(
             TimelineSegment(
@@ -216,12 +311,12 @@ def build_instant_clean_timeline(
                 target_start_sec=round(t_start, 6),
                 target_duration_sec=round(dur, 6),
                 target_impact_sec=round(t_mid_t, 6),
-                source_start_us=sec_to_us(s_start),
-                source_duration_us=sec_to_us(dur),
+                source_start_us=s_start_us,
+                source_duration_us=dur_us,
                 source_impact_us=sec_to_us(t_mid_s),
-                target_start_us=sec_to_us(t_start),
-                target_duration_us=sec_to_us(dur),
-                target_impact_us=sec_to_us(t_mid_t),
+                target_start_us=t_start_us,
+                target_duration_us=dur_us,
+                target_impact_us=t_start_us + (dur_us // 2),
                 speed_curve=[VelocityPoint(x=0.0, y=1.0), VelocityPoint(x=1.0, y=1.0)],
                 effects=SegmentEffects(
                     flash=False,
@@ -233,12 +328,12 @@ def build_instant_clean_timeline(
                 ),
             )
         )
-        target_cursor = round(t_start + dur, 6)
+        target_cursor_us = t_start_us + dur_us
 
     if not segments:
         raise ValueError("Không tạo được segment sạch hợp lệ nào.")
 
-    total_dur = snap_to_frame_sec(target_cursor, 60)
+    total_dur = target_cursor_us / 1_000_000.0
     if total_dur > video_info.duration_sec + 0.05:
         raise ValueError("Tổng thời lượng timeline 1.0x vượt quá video gốc.")
 

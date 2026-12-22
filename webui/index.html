@@ -223,12 +223,14 @@
           <div class="step-head">
             <span class="step-title">3. Lưu Video</span>
           </div>
-          <button class="btn btn-secondary btn-full" id="btn-preview-highlight" type="button">Xem trước nhanh (480p)</button>
           <button class="btn-export-primary" id="btn-export-preview" type="button">
             <span class="btn-prog-fill" id="progress-fill"></span>
             <span class="btn-prog-label" id="hl-btn-label">Lưu Video (HD)</span>
           </button>
           <button class="btn btn-secondary btn-full hidden" id="btn-mobile-export" type="button">Lưu Video Nhẹ</button>
+          <div class="toolbar-inline" style="justify-content:flex-end;">
+            <button class="btn btn-ghost btn-xs" id="btn-preview-highlight" type="button" title="Tùy chọn: xuất file nháp 480p đã nén (không bắt buộc — bấm Phát xem sống 0s)">Xuất nháp 480p</button>
+          </div>
         </section>
 
         <div class="status-line" style="align-items:center;gap:8px;">
@@ -266,6 +268,7 @@
 
         <div class="video-viewport" id="video-viewport">
           <video id="preview-video" class="hidden" controls playsinline webkit-playsinline preload="metadata"></video>
+          <canvas id="hl-live-gl-canvas" class="hl-live-gl-canvas hidden" aria-hidden="true"></canvas>
           <canvas id="dual-preview-canvas" width="540" height="960"></canvas>
           <div id="color-preview-overlay" class="color-preview-overlay"></div>
           <div id="compare-hold-zone" class="compare-hold-zone hidden" title="Nhấn giữ để xem ảnh gốc"></div>

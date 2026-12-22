@@ -99,8 +99,31 @@ import type {
 } from "./engine/types";
 import { CaptionRenderer } from "./gpu/captionRenderer";
 import { parseCubeLut } from "./gpu/cubeParser";
-import { COLOR_PRESETS } from "./gpu/colorShader";
+import { COLOR_PRESETS, WebGL2ColorProcessor, type RenderColorOptions } from "./gpu/colorShader";
 import { PhotoMotionRenderer } from "./gpu/photoMotionShader";
+
+export interface LiveColorGlPreview {
+  readonly canvas: HTMLCanvasElement;
+  resize(width: number, height: number): void;
+  setCustomCubeLut(cubeText: string): void;
+  render(source: TexImageSource, srcW: number, srcH: number, opts: RenderColorOptions): void;
+  dispose(): void;
+}
+
+function createLiveColorGlPreview(canvas: HTMLCanvasElement): LiveColorGlPreview | null {
+  try {
+    const proc = new WebGL2ColorProcessor(canvas);
+    return {
+      canvas,
+      resize: (width, height) => proc.resize(width, height),
+      setCustomCubeLut: (cubeText) => proc.setCustomCubeLut(parseCubeLut(cubeText)),
+      render: (source, srcW, srcH, opts) => proc.render(source, srcW, srcH, opts),
+      dispose: () => proc.dispose(),
+    };
+  } catch {
+    return null;
+  }
+}
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -415,6 +438,7 @@ export {
   PhotoMotionRenderer,
   SFX_CATALOG,
   StudioTimelineStore,
+  WebGL2ColorProcessor,
   analyzeBeatsAndDrop,
   analyzeFullTrackForDualPhoto,
   analyzeMusicTelemetry,
@@ -431,6 +455,7 @@ export {
   compressImagesForVision,
   computeCutTimestamps,
   computeStereoRmsAndPeakDb,
+  createLiveColorGlPreview,
   decodeAudioFromFile,
   deleteFavoriteTrack,
   deleteUserTemplate,

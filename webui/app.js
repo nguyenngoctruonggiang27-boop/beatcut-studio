@@ -37,6 +37,11 @@
     musicStartSec: 0,
     hlMusicLockMode: "auto",
     musicPreviewTimer: null,
+    musicPreviewStandalone: false,
+    hlLiveRafId: 0,
+    hlGlPreview: null,
+    hlGlUnavailable: false,
+    hlLastSeekJumpAt: 0,
     previewId: null,
     previewUrl: null,
     downloadUrl: null,
@@ -390,10 +395,301 @@
     };
   }
 
+  function configurePcAudioSession() {
+    try {
+      if (typeof navigator !== "undefined" && "audioSession" in navigator) {
+        navigator.audioSession.type = "playback";
+      }
+    } catch {
+      // ignore unsupported audioSession
+    }
+  }
+
+  function ensureHlLiveGl() {
+    if (appState.hlGlPreview) return appState.hlGlPreview;
+    if (appState.hlGlUnavailable) return null;
+    const canvas = $("hl-live-gl-canvas");
+    const factory = window.BeatCutDualHW?.createLiveColorGlPreview;
+    if (!canvas || typeof factory !== "function") {
+      return null;
+    }
+    const inst = factory(canvas);
+    if (!inst) {
+      appState.hlGlUnavailable = true;
+      return null;
+    }
+    appState.hlGlPreview = inst;
+    return inst;
+  }
+
+  function getHlKeepSegments() {
+    const tlSegs = window.BeatCutTimeline?.getSegments?.();
+    if (Array.isArray(tlSegs) && tlSegs.length > 0) {
+      return tlSegs
+        .filter((s) => s && s.keep && Number(s.end) > Number(s.start) + 0.02)
+        .map((s) => ({ start: Number(s.start), end: Number(s.end) }))
+        .sort((a, b) => a.start - b.start);
+    }
+    const rawSegs = appState.timeline?.segments;
+    if (Array.isArray(rawSegs) && rawSegs.length > 0) {
+      return rawSegs
+        .filter((s) => s && Number(s.source_end_sec) > Number(s.source_start_sec) + 0.02)
+        .map((s) => ({ start: Number(s.source_start_sec), end: Number(s.source_end_sec) }))
+        .sort((a, b) => a.start - b.start);
+    }
+    return [];
+  }
+
+  function computeVirtualKeepTime(keepSegs, rawSec) {
+    if (!keepSegs || !keepSegs.length) {
+      return { virtualTime: Math.max(0, rawSec || 0), totalKeep: 0, insideKeep: true, activeSegIdx: -1, nextKeepStart: null };
+    }
+    let totalKeep = 0;
+    for (let i = 0; i < keepSegs.length; i++) {
+      totalKeep += Math.max(0, keepSegs[i].end - keepSegs[i].start);
+    }
+    const t = Math.max(0, Number(rawSec) || 0);
+    let acc = 0;
+    for (let i = 0; i < keepSegs.length; i++) {
+      const s = keepSegs[i];
+      if (t < s.start - 0.02) {
+        return { virtualTime: acc, totalKeep, insideKeep: false, activeSegIdx: -1, nextKeepStart: s.start };
+      }
+      if (t <= s.end - 0.015) {
+        const local = Math.max(0, Math.min(s.end - s.start, t - s.start));
+        return { virtualTime: acc + local, totalKeep, insideKeep: true, activeSegIdx: i, nextKeepStart: null };
+      }
+      acc += Math.max(0, s.end - s.start);
+    }
+    return { virtualTime: totalKeep, totalKeep, insideKeep: false, activeSegIdx: -1, nextKeepStart: null };
+  }
+
+  function layoutHlLiveGlCanvas(video, canvas, aspectMode) {
+    const vp = $("video-viewport");
+    if (!vp || !video || !canvas) return { w: 480, h: 270 };
+    const vpRect = vp.getBoundingClientRect();
+    const vidRect = video.getBoundingClientRect();
+    const srcW = Math.max(2, video.videoWidth || 1280);
+    const srcH = Math.max(2, video.videoHeight || 720);
+    if (vidRect.width < 10 || vidRect.height < 10) return { w: 480, h: 270 };
+
+    // Reserve subtle space at bottom so native video controls stay unobstructed
+    const controlsPad = video.controls ? 44 : 0;
+    const availW = Math.max(20, vidRect.width);
+    const availH = Math.max(20, vidRect.height - controlsPad);
+    const isVert = aspectMode === "9_16_tiktok" || aspectMode === "9_16_blur_bg";
+    const targetAspect = isVert ? 9 / 16 : srcW / srcH;
+
+    let drawW = availW;
+    let drawH = drawW / targetAspect;
+    if (drawH > availH) {
+      drawH = availH;
+      drawW = drawH * targetAspect;
+    }
+    const left = vidRect.left - vpRect.left + (vidRect.width - drawW) * 0.5;
+    const top = vidRect.top - vpRect.top + (availH - drawH) * 0.5;
+
+    canvas.style.left = `${Math.round(left)}px`;
+    canvas.style.top = `${Math.round(top)}px`;
+    canvas.style.width = `${Math.round(drawW)}px`;
+    canvas.style.height = `${Math.round(drawH)}px`;
+
+    if (isVert) return { w: 450, h: 800 };
+    const maxSide = 720;
+    if (srcW >= srcH) {
+      const h = Math.max(2, Math.min(srcH, maxSide) & ~1);
+      const w = Math.max(2, Math.round((srcW * h) / srcH) & ~1);
+      return { w, h };
+    }
+    const w = Math.max(2, Math.min(srcW, maxSide) & ~1);
+    const h = Math.max(2, Math.round((srcH * w) / srcW) & ~1);
+    return { w, h };
+  }
+
+  function renderHlLiveGlFrame() {
+    const video = $("preview-video");
+    const canvas = $("hl-live-gl-canvas");
+    if (!video || !canvas) return false;
+    const isHlSource = appState.activeMode === "highlight" && appState.activeTab === "source" && Boolean(appState.videoUrl);
+    if (!isHlSource || appState.isBakedPreview) {
+      canvas.classList.add("hidden");
+      $("video-viewport")?.classList.remove("has-gl-vert");
+      return false;
+    }
+    const glPrev = ensureHlLiveGl();
+    if (!glPrev) {
+      canvas.classList.add("hidden");
+      $("video-viewport")?.classList.remove("has-gl-vert");
+      return false;
+    }
+    const decision = getLiveFilterDecision(false);
+    const aspectMode = $("aspect-mode")?.value || "original";
+    const isVert = aspectMode === "9_16_tiktok" || aspectMode === "9_16_blur_bg";
+    const needGl = decision.shaderFilterAllowed || isVert;
+    if (!needGl) {
+      canvas.classList.add("hidden");
+      $("video-viewport")?.classList.remove("has-gl-vert");
+      canvas.dataset.shaderFilterIntensity = "0";
+      return true;
+    }
+    if (video.readyState < 2 || !video.videoWidth || !video.videoHeight) {
+      canvas.classList.add("hidden");
+      $("video-viewport")?.classList.remove("has-gl-vert");
+      return true;
+    }
+    const sz = layoutHlLiveGlCanvas(video, canvas, aspectMode);
+    glPrev.resize(sz.w, sz.h);
+    const gpuPreset = toGpuPreset($("color-filter")?.value || "none");
+    canvas.dataset.bakedPreview = decision.isBakedPreview ? "1" : "0";
+    canvas.dataset.shaderFilterIntensity = String(decision.effectiveIntensity);
+    glPrev.render(video, video.videoWidth, video.videoHeight, {
+      preset: gpuPreset,
+      intensity: decision.effectiveIntensity,
+      aspectMode,
+      flipSourceY: true,
+      bypassColor: !decision.shaderFilterAllowed,
+      panX: Number($("pan-x")?.value || 0) / 100,
+    });
+    canvas.classList.remove("hidden");
+    $("video-viewport")?.classList.toggle("has-gl-vert", isVert);
+    return true;
+  }
+
+  function syncHlLiveAudioVolumes() {
+    const video = $("preview-video");
+    const audioEl = $("music-preview-audio");
+    const gameVol = Math.max(0, Math.min(1, Number($("vol-game")?.value ?? 35) / 100));
+    const musicVol = Math.max(0, Math.min(1, Number($("vol-music")?.value ?? 100) / 100));
+    if (video && appState.activeMode === "highlight" && appState.activeTab === "source") {
+      video.volume = gameVol;
+      video.muted = gameVol <= 0.001;
+    }
+    if (audioEl) {
+      audioEl.volume = musicVol;
+    }
+  }
+
+  function pauseHlLiveMusic() {
+    if (appState.musicPreviewStandalone) return;
+    const audioEl = $("music-preview-audio");
+    if (audioEl && !audioEl.paused) {
+      audioEl.pause();
+    }
+  }
+
+  function syncHlLiveMusic(virtualTime, isPlaying) {
+    const audioEl = $("music-preview-audio");
+    if (!audioEl || !appState.audioUrl || appState.activeMode !== "highlight" || appState.activeTab !== "source") {
+      pauseHlLiveMusic();
+      return;
+    }
+    syncHlLiveAudioVolumes();
+    if (!isPlaying) {
+      pauseHlLiveMusic();
+      return;
+    }
+    if (audioEl.getAttribute("src") !== appState.audioUrl) {
+      audioEl.src = appState.audioUrl;
+    }
+    const offsetSec = Number($("game-offset-ms")?.value || 0) / 1000;
+    const musicStart = Math.max(0, Number(appState.musicStartSec || 0));
+    let target = Math.max(0, musicStart + Math.max(0, virtualTime) - offsetSec);
+    const dur = Number(audioEl.duration);
+    const loopShort = true;
+    if (Number.isFinite(dur) && dur > 0.2) {
+      if (target >= dur) {
+        if (loopShort) {
+          target = target % dur;
+        } else {
+          if (!audioEl.paused) audioEl.pause();
+          return;
+        }
+      }
+    }
+    if (Math.abs((audioEl.currentTime || 0) - target) > 0.14) {
+      try {
+        audioEl.currentTime = target;
+      } catch {
+        // ignore seek before metadata ready
+      }
+    }
+    if (audioEl.paused) {
+      audioEl.play().catch(() => {});
+    }
+  }
+
+  function updateHlVirtualTimecode(rawSec) {
+    const tcEl = $("timecode-display");
+    if (!tcEl || appState.activeMode !== "highlight") return;
+    if (appState.activeTab === "preview") {
+      tcEl.textContent = formatTC(rawSec);
+      return;
+    }
+    const keepSegs = getHlKeepSegments();
+    if (!keepSegs.length) {
+      tcEl.textContent = formatTC(rawSec);
+      return;
+    }
+    const st = computeVirtualKeepTime(keepSegs, rawSec);
+    tcEl.textContent = `${formatTC(st.virtualTime)} / ${formatTC(st.totalKeep)}`;
+  }
+
+  function stopHlLiveLoop() {
+    if (appState.hlLiveRafId) {
+      cancelAnimationFrame(appState.hlLiveRafId);
+      appState.hlLiveRafId = 0;
+    }
+  }
+
+  function startHlLiveLoop() {
+    stopHlLiveLoop();
+    const video = $("preview-video");
+    if (!video || appState.activeMode !== "highlight" || appState.activeTab !== "source") return;
+    const tick = () => {
+      if (video.paused || video.ended || appState.activeMode !== "highlight" || appState.activeTab !== "source") {
+        appState.hlLiveRafId = 0;
+        return;
+      }
+      const keepSegs = getHlKeepSegments();
+      let virtualTime = video.currentTime || 0;
+      if (keepSegs.length > 0) {
+        const st = computeVirtualKeepTime(keepSegs, video.currentTime);
+        virtualTime = st.virtualTime;
+        if (!st.insideKeep) {
+          const now = performance.now();
+          if (st.nextKeepStart === null) {
+            // Reached end of last green KEEP segment -> pause & rewind to start of first KEEP
+            video.pause();
+            pauseHlLiveMusic();
+            video.currentTime = keepSegs[0].start;
+            updateHlVirtualTimecode(keepSegs[0].start);
+            window.BeatCutTimeline?.setPlayhead(keepSegs[0].start);
+            renderHlLiveGlFrame();
+            appState.hlLiveRafId = 0;
+            return;
+          }
+          if (now - appState.hlLastSeekJumpAt > 80) {
+            appState.hlLastSeekJumpAt = now;
+            video.currentTime = st.nextKeepStart;
+          }
+        }
+        $("timecode-display").textContent = `${formatTC(virtualTime)} / ${formatTC(st.totalKeep)}`;
+      } else {
+        $("timecode-display").textContent = formatTC(virtualTime);
+      }
+      syncHlLiveMusic(virtualTime, true);
+      window.BeatCutTimeline?.setPlayhead(video.currentTime);
+      renderHlLiveGlFrame();
+      appState.hlLiveRafId = requestAnimationFrame(tick);
+    };
+    appState.hlLiveRafId = requestAnimationFrame(tick);
+  }
+
   function applyLiveColorPreview() {
     const video = $("preview-video");
     const dualCanvas = $("dual-preview-canvas");
     const overlay = $("color-preview-overlay");
+    const glCanvas = $("hl-live-gl-canvas");
     if (!video || !overlay) return;
 
     const decision = getLiveFilterDecision(false);
@@ -405,8 +701,24 @@
       if (decision.isBakedPreview) dualCanvas.dataset.shaderFilterIntensity = "0";
     }
 
-    // Single-Pass Invariant: bypass 100% CSS filter & overlay on baked Preview MP4,
-    // Tab 2 WebGL2 canvas, Hold-to-Compare bypass, or "none"/<=1% intensity.
+    // Strict baked preview guard: hide WebGL2 overlay & clear all live filters
+    if (decision.isBakedPreview || appState.activeMode !== "highlight") {
+      if (glCanvas) glCanvas.classList.add("hidden");
+      video.style.filter = "none";
+      overlay.style.opacity = "0";
+      overlay.style.background = "none";
+      return;
+    }
+
+    // Prefer real-time 60fps WebGL2 3D LUT shader over CSS fallback
+    if (renderHlLiveGlFrame()) {
+      video.style.filter = "none";
+      overlay.style.opacity = "0";
+      overlay.style.background = "none";
+      return;
+    }
+
+    // Single-Pass Invariant: bypass 100% CSS filter & overlay on Hold-to-Compare or "none"/<=1% intensity.
     if (!decision.cssFilterAllowed) {
       video.style.filter = "none";
       overlay.style.opacity = "0";
@@ -1710,9 +2022,16 @@
     appState.activeTab = tab;
     appState.isBakedPreview = tab === "preview";
     if (appState.isBakedPreview) {
+      stopHlLiveLoop();
+      pauseHlLiveMusic();
       appState.bypassColor = false;
       $("compare-badge")?.classList.add("hidden");
       $("frame-preview-box")?.classList.add("hidden");
+      $("hl-live-gl-canvas")?.classList.add("hidden");
+      if (video) {
+        video.volume = 1;
+        video.muted = false;
+      }
     }
     $("tab-source").classList.toggle("active", tab === "source");
     $("tab-preview").classList.toggle("active", tab === "preview");
@@ -1772,6 +2091,9 @@
   function switchPcMode(mode) {
     if (appState.activeMode === mode) return;
     stopDualPreview();
+    stopHlLiveLoop();
+    pauseHlLiveMusic();
+    $("hl-live-gl-canvas")?.classList.add("hidden");
     const video = $("preview-video");
     if (video && !video.paused) video.pause();
 
@@ -1973,7 +2295,7 @@
     if (btnHd) btnHd.disabled = false;
     if (mBtn) mBtn.disabled = false;
     if (lbl) lbl.textContent = "Lưu Video (HD)";
-    if (btnPrev) btnPrev.textContent = "Xem trước nhanh (480p)";
+    if (btnPrev) btnPrev.textContent = "Xuất nháp 480p";
     if (mBtn) mBtn.textContent = "Lưu Video Nhẹ";
     $("progress-pct").textContent = "0%";
     $("progress-fill").style.width = "0%";
@@ -2057,7 +2379,7 @@
             $("progress-fill").style.width = `${pct}%`;
             $("progress-msg").textContent = formatHighlightProgressText(st);
             if (!isPrev && lbl) lbl.textContent = `Đang ghép... ${pct}%`;
-            if (isPrev && btnPrev) btnPrev.textContent = `Đang xem trước... ${pct}%`;
+            if (isPrev && btnPrev) btnPrev.textContent = `Đang xuất nháp... ${pct}%`;
 
             if (st.state === "done" || st.state === "cancelled" || st.state === "error") {
               stopHighlightPolling();
@@ -2109,7 +2431,7 @@
       stopHighlightPolling();
       appState.activeHighlightJobId = null;
       if (btnCancel) btnCancel.classList.add("hidden");
-      if (btnPrev) { btnPrev.disabled = false; btnPrev.textContent = "Xem trước nhanh (480p)"; }
+      if (btnPrev) { btnPrev.disabled = false; btnPrev.textContent = "Xuất nháp 480p"; }
       btn.disabled = false;
       mBtn.disabled = false;
       if (lbl) lbl.textContent = "Lưu Video (HD)";
@@ -2530,6 +2852,7 @@
       $(sid).addEventListener("input", () => {
         $(vid).textContent = `${$(sid).value}%`;
         if (sid === "color-intensity") applyLiveColorPreview();
+        if (sid === "vol-game" || sid === "vol-music") syncHlLiveAudioVolumes();
         if (sid === "vol-music") {
           $("dual-vol-music").value = $(sid).value;
           $("dual-vol-music-val").textContent = `${$(sid).value}%`;
@@ -2540,10 +2863,12 @@
 
     $("pan-x").addEventListener("input", () => {
       $("pan-x-val").textContent = `${$("pan-x").value}%`;
+      renderHlLiveGlFrame();
       savePcSettings();
     });
     $("aspect-mode").addEventListener("change", () => {
       updatePanAndSafeZoneUI();
+      applyLiveColorPreview();
       savePcSettings();
     });
     $("toggle-safezone").addEventListener("change", updatePanAndSafeZoneUI);
@@ -3368,6 +3693,11 @@
       document.querySelectorAll(".offset-chip").forEach((c) => {
         c.classList.toggle("active", Number(c.dataset.offset) === n);
       });
+      const v = $("preview-video");
+      if (v && !v.paused && appState.activeMode === "highlight" && appState.activeTab === "source") {
+        const st = computeVirtualKeepTime(getHlKeepSegments(), v.currentTime);
+        syncHlLiveMusic(st.virtualTime, true);
+      }
     };
     $("game-offset-ms").addEventListener("input", () => setOffsetMs($("game-offset-ms").value));
     document.querySelectorAll(".offset-chip").forEach((chip) => {
@@ -3478,27 +3808,35 @@
     });
 
     $("btn-preview-music-5s")?.addEventListener("click", () => {
+      configurePcAudioSession();
       if (!appState.audioUrl) return;
       const player = $("music-preview-audio");
       const btn = $("btn-preview-music-5s");
       if (!player || !btn) return;
-      if (!player.paused) {
+      if (!player.paused && appState.musicPreviewStandalone) {
         player.pause();
+        appState.musicPreviewStandalone = false;
         clearTimeout(appState.musicPreviewTimer);
         btn.textContent = "Nghe thử 5s";
         return;
       }
+      const v = $("preview-video");
+      if (v && !v.paused) v.pause();
       if (player.getAttribute("src") !== appState.audioUrl) player.src = appState.audioUrl;
       player.currentTime = Math.max(0, appState.musicStartSec || 0);
       player.volume = Math.min(1, Math.max(0, Number($("vol-music")?.value || 100) / 100));
+      appState.musicPreviewStandalone = true;
       player.play().then(() => {
         btn.textContent = "Dừng nghe";
         clearTimeout(appState.musicPreviewTimer);
         appState.musicPreviewTimer = setTimeout(() => {
+          appState.musicPreviewStandalone = false;
           player.pause();
           btn.textContent = "Nghe thử 5s";
         }, 5000);
-      }).catch(() => {});
+      }).catch(() => {
+        appState.musicPreviewStandalone = false;
+      });
     });
 
     // Interactive Cut-Map editor buttons
@@ -3654,9 +3992,63 @@
       }
       showToast("Trình duyệt không phát được định dạng video này.", true);
     });
-    video.addEventListener("timeupdate", () => {
-      $("timecode-display").textContent = formatTC(video.currentTime);
+    video.addEventListener("play", () => {
+      configurePcAudioSession();
+      if (appState.musicPreviewStandalone) {
+        appState.musicPreviewStandalone = false;
+        clearTimeout(appState.musicPreviewTimer);
+        const btn5s = $("btn-preview-music-5s");
+        if (btn5s) btn5s.textContent = "Nghe thử 5s";
+      }
+      if (appState.activeMode === "highlight" && appState.activeTab === "source") {
+        const keepSegs = getHlKeepSegments();
+        if (keepSegs.length > 0) {
+          const st = computeVirtualKeepTime(keepSegs, video.currentTime);
+          if (!st.insideKeep) {
+            video.currentTime = st.nextKeepStart !== null ? st.nextKeepStart : keepSegs[0].start;
+          }
+          syncHlLiveMusic(st.virtualTime, true);
+        } else {
+          syncHlLiveMusic(video.currentTime || 0, true);
+        }
+        startHlLiveLoop();
+      }
+    });
+    video.addEventListener("pause", () => {
+      stopHlLiveLoop();
+      pauseHlLiveMusic();
+    });
+    video.addEventListener("ended", () => {
+      stopHlLiveLoop();
+      pauseHlLiveMusic();
+    });
+    video.addEventListener("loadeddata", () => {
+      if (appState.activeMode === "highlight" && appState.activeTab === "source") {
+        applyLiveColorPreview();
+        updateHlVirtualTimecode(video.currentTime || 0);
+      }
+    });
+    video.addEventListener("seeked", () => {
+      updateHlVirtualTimecode(video.currentTime || 0);
       window.BeatCutTimeline.setPlayhead(video.currentTime);
+      if (appState.activeMode === "highlight" && appState.activeTab === "source") {
+        renderHlLiveGlFrame();
+        if (!video.paused) {
+          const st = computeVirtualKeepTime(getHlKeepSegments(), video.currentTime);
+          syncHlLiveMusic(st.virtualTime, true);
+        }
+      }
+    });
+    video.addEventListener("timeupdate", () => {
+      if (!appState.hlLiveRafId) {
+        updateHlVirtualTimecode(video.currentTime);
+        window.BeatCutTimeline.setPlayhead(video.currentTime);
+      }
+    });
+    window.addEventListener("resize", () => {
+      if (appState.activeMode === "highlight" && appState.activeTab === "source") {
+        renderHlLiveGlFrame();
+      }
     });
 
     window.BeatCutTimeline.init($("timeline-wrap"), $("timeline-canvas"), {

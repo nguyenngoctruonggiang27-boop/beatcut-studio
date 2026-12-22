@@ -155,6 +155,10 @@ interface AppState {
   musicScan: MusicScanResult | null;
   musicStartSec: number;
   hlMusicLockMode: MusicStartLockMode;
+  hlMusicStandalone: boolean;
+  hlStandaloneTimer: ReturnType<typeof setTimeout> | null;
+  hlLiveRafId: number;
+  hlLastJumpAt: number;
   customLutContent: string | null;
   gpu: WebGL2ColorProcessor | null;
   splitGpu: PhotoMotionRenderer | null;
@@ -268,6 +272,10 @@ const state: AppState = {
   musicScan: null,
   musicStartSec: 0,
   hlMusicLockMode: "auto",
+  hlMusicStandalone: false,
+  hlStandaloneTimer: null,
+  hlLiveRafId: 0,
+  hlLastJumpAt: 0,
   customLutContent: null,
   gpu: null,
   splitGpu: null,
@@ -829,6 +837,95 @@ function getPreviewTargetSize(srcW: number, srcH: number): { w: number; h: numbe
   const w = Math.min(srcW, maxSide) & ~1;
   const h = Math.max(2, Math.round((srcH * w) / Math.max(1, srcW)) & ~1);
   return { w, h };
+}
+
+function computeHlKeepTime(
+  keepSegs: TimeInterval[],
+  rawSec: number
+): { virtualTime: number; totalKeep: number; insideKeep: boolean; nextKeepStart: number | null } {
+  if (!keepSegs.length) {
+    return { virtualTime: Math.max(0, rawSec || 0), totalKeep: 0, insideKeep: true, nextKeepStart: null };
+  }
+  const totalKeep = keepSegs.reduce((acc, s) => acc + Math.max(0, s.end - s.start), 0);
+  const t = Math.max(0, rawSec || 0);
+  let acc = 0;
+  for (const s of keepSegs) {
+    if (t < s.start - 0.02) {
+      return { virtualTime: acc, totalKeep, insideKeep: false, nextKeepStart: s.start };
+    }
+    if (t <= s.end - 0.015) {
+      return {
+        virtualTime: acc + Math.max(0, Math.min(s.end - s.start, t - s.start)),
+        totalKeep,
+        insideKeep: true,
+        nextKeepStart: null,
+      };
+    }
+    acc += Math.max(0, s.end - s.start);
+  }
+  return { virtualTime: totalKeep, totalKeep, insideKeep: false, nextKeepStart: null };
+}
+
+function syncHlAudioVolumes(): void {
+  const video = $<HTMLVideoElement>("source-video");
+  const audioEl = getPreviewAudioEl();
+  const gameVol = Math.max(0, Math.min(1, Number($<HTMLInputElement>("vol-game").value) / 100));
+  const musicVol = Math.max(0, Math.min(1, Number($<HTMLInputElement>("vol-music").value) / 100));
+  if (video) {
+    video.volume = gameVol;
+    video.muted = gameVol <= 0.001;
+  }
+  if (audioEl) {
+    audioEl.volume = musicVol;
+  }
+}
+
+function pauseHlLiveMusic(): void {
+  if (state.hlMusicStandalone) return;
+  const audioEl = getPreviewAudioEl();
+  if (audioEl && !audioEl.paused && !state.dualPlay) {
+    audioEl.pause();
+  }
+}
+
+function syncHlMusicPlayback(virtualTime: number, isPlaying: boolean): void {
+  const audioEl = getPreviewAudioEl();
+  if (!audioEl || !state.musicObjectUrl || state.activeScreen !== "highlight") {
+    pauseHlLiveMusic();
+    return;
+  }
+  syncHlAudioVolumes();
+  if (!isPlaying) {
+    pauseHlLiveMusic();
+    return;
+  }
+  if (audioEl.src !== state.musicObjectUrl) {
+    audioEl.src = state.musicObjectUrl;
+  }
+  const offsetSec = Number($<HTMLInputElement>("game-offset-ms").value || 0) / 1000;
+  // Strictly honor manual music start lock without mutating state.musicStartSec
+  const musicStart = Math.max(0, state.musicStartSec || 0);
+  let target = Math.max(0, musicStart + Math.max(0, virtualTime) - offsetSec);
+  const dur = Number(audioEl.duration);
+  const loopShort = $<HTMLInputElement>("loop-short-music").checked;
+  if (Number.isFinite(dur) && dur > 0.2 && target >= dur) {
+    if (loopShort) {
+      target = target % dur;
+    } else {
+      if (!audioEl.paused) audioEl.pause();
+      return;
+    }
+  }
+  if (Math.abs((audioEl.currentTime || 0) - target) > 0.14) {
+    try {
+      audioEl.currentTime = target;
+    } catch {
+      // ignore seek before ready
+    }
+  }
+  if (audioEl.paused) {
+    void audioEl.play()?.catch(() => {});
+  }
 }
 
 function renderCurrentVideoFrame(): void {
@@ -2436,6 +2533,7 @@ function wireEvents(): void {
     debounceMs: 120,
     onPreviewLabel: (v) => {
       $("color-intensity-val").textContent = `${Math.round(v)}%`;
+      if (state.activeScreen === "highlight") renderCurrentVideoFrame();
     },
     onCommit: () => {
       persistCurrentSettings();
@@ -2563,12 +2661,16 @@ function wireEvents(): void {
     const audioEl = getPreviewAudioEl();
     if (!audioEl || !state.musicObjectUrl) return;
     const btn = $("btn-preview-music");
-    if (!audioEl.paused && !state.dualPlay) {
+    if (!audioEl.paused && state.hlMusicStandalone) {
+      state.hlMusicStandalone = false;
+      if (state.hlStandaloneTimer) clearTimeout(state.hlStandaloneTimer);
       audioEl.pause();
       btn.textContent = "Nghe thử 5s";
       return;
     }
     stopDualPreview();
+    const srcVideo = $<HTMLVideoElement>("source-video");
+    if (!srcVideo.paused) srcVideo.pause();
     audioEl.muted = false;
     audioEl.volume = Math.max(0, Math.min(1, Number($<HTMLInputElement>("vol-music").value) / 100));
     try {
@@ -2576,15 +2678,20 @@ function wireEvents(): void {
     } catch {
       // ignore
     }
+    state.hlMusicStandalone = true;
     void audioEl.play()?.then(() => {
       btn.textContent = "Dừng nghe";
-      setTimeout(() => {
+      if (state.hlStandaloneTimer) clearTimeout(state.hlStandaloneTimer);
+      state.hlStandaloneTimer = setTimeout(() => {
+        state.hlMusicStandalone = false;
         if (!state.dualPlay) {
           audioEl.pause();
           btn.textContent = "Nghe thử 5s";
         }
       }, 5000);
-    }).catch(() => {});
+    }).catch(() => {
+      state.hlMusicStandalone = false;
+    });
   });
   bindDebouncedRangeSlider($<HTMLInputElement>("dual-drop-time"), {
     debounceMs: 120,
@@ -2639,6 +2746,10 @@ function wireEvents(): void {
     debounceMs: 120,
     onPreviewLabel: (v) => {
       $("vol-game-val").textContent = `${Math.round(v)}%`;
+      const srcVideo = $<HTMLVideoElement>("source-video");
+      const gv = Math.max(0, Math.min(1, v / 100));
+      srcVideo.volume = gv;
+      srcVideo.muted = gv <= 0.001;
     },
     onCommit: () => {
       persistCurrentSettings();
@@ -2659,6 +2770,11 @@ function wireEvents(): void {
     debounceMs: 120,
     onPreviewLabel: (v) => {
       $("game-offset-ms-val").textContent = `${Math.round(v)}ms`;
+      const srcVideo = $<HTMLVideoElement>("source-video");
+      if (!srcVideo.paused && state.activeScreen === "highlight") {
+        const kt = computeHlKeepTime(state.keepSegments, srcVideo.currentTime);
+        syncHlMusicPlayback(kt.virtualTime, true);
+      }
     },
     onCommit: (v) => {
       document.querySelectorAll<HTMLButtonElement>(".offset-chip").forEach((c) => {
@@ -2672,12 +2788,18 @@ function wireEvents(): void {
       $<HTMLInputElement>("game-offset-ms").value = String(off);
       $("game-offset-ms-val").textContent = `${off}ms`;
       document.querySelectorAll<HTMLButtonElement>(".offset-chip").forEach((c) => c.classList.toggle("active", c === chip));
+      const srcVideo = $<HTMLVideoElement>("source-video");
+      if (!srcVideo.paused && state.activeScreen === "highlight") {
+        const kt = computeHlKeepTime(state.keepSegments, srcVideo.currentTime);
+        syncHlMusicPlayback(kt.virtualTime, true);
+      }
     });
   });
   bindDebouncedRangeSlider($<HTMLInputElement>("pan-x"), {
     debounceMs: 120,
     onPreviewLabel: (v) => {
       $("pan-x-val").textContent = `${Math.round(v)}%`;
+      if (state.activeScreen === "highlight") renderCurrentVideoFrame();
     },
     onCommit: () => {
       if (state.activeScreen === "highlight") renderCurrentVideoFrame();
@@ -2785,31 +2907,102 @@ function wireEvents(): void {
     }
   });
 
-  // Highlight Video Tab wiring
+  // Highlight Video Tab wiring (0s Live EDL Player + 60fps WebGL2 LUT + Live Music Sync)
   const video = $<HTMLVideoElement>("source-video");
+  const updateHlTimecodeText = (rawSec: number) => {
+    if (state.keepSegments.length > 0) {
+      const kt = computeHlKeepTime(state.keepSegments, rawSec);
+      $("timecode-text").textContent = `${formatTime(kt.virtualTime)} / ${formatTime(kt.totalKeep)}`;
+    } else {
+      $("timecode-text").textContent = formatTime(rawSec);
+    }
+  };
   const loop = () => {
     if (!video.paused && !video.ended && state.activeScreen === "highlight") {
+      let virtualTime = video.currentTime;
+      if (state.keepSegments.length > 0) {
+        const kt = computeHlKeepTime(state.keepSegments, video.currentTime);
+        virtualTime = kt.virtualTime;
+        if (!kt.insideKeep) {
+          if (kt.nextKeepStart === null) {
+            video.pause();
+            pauseHlLiveMusic();
+            video.currentTime = state.keepSegments[0].start;
+            $<HTMLInputElement>("seek-bar").value = String(video.currentTime);
+            updateHlTimecodeText(video.currentTime);
+            drawCutMap();
+            renderCurrentVideoFrame();
+            state.hlLiveRafId = 0;
+            return;
+          }
+          const now = performance.now();
+          if (now - state.hlLastJumpAt > 80) {
+            state.hlLastJumpAt = now;
+            video.currentTime = kt.nextKeepStart;
+          }
+        }
+        $("timecode-text").textContent = `${formatTime(virtualTime)} / ${formatTime(kt.totalKeep)}`;
+      } else {
+        $("timecode-text").textContent = formatTime(virtualTime);
+      }
+      syncHlMusicPlayback(virtualTime, true);
       renderCurrentVideoFrame();
       $<HTMLInputElement>("seek-bar").value = String(video.currentTime);
-      $("timecode-text").textContent = formatTime(video.currentTime);
       drawCutMap();
-      requestAnimationFrame(loop);
+      state.hlLiveRafId = requestAnimationFrame(loop);
+    } else {
+      state.hlLiveRafId = 0;
     }
   };
   video.addEventListener("play", () => {
+    configureIosPlaybackAudioSession();
+    if (state.hlMusicStandalone) {
+      state.hlMusicStandalone = false;
+      if (state.hlStandaloneTimer) clearTimeout(state.hlStandaloneTimer);
+      const btnPrevMusic = document.getElementById("btn-preview-music");
+      if (btnPrevMusic) btnPrevMusic.textContent = "Nghe thử 5s";
+    }
     $("btn-play-pause").textContent = "|| Dừng";
-    requestAnimationFrame(loop);
+    if (state.keepSegments.length > 0) {
+      const kt = computeHlKeepTime(state.keepSegments, video.currentTime);
+      if (!kt.insideKeep) {
+        video.currentTime = kt.nextKeepStart !== null ? kt.nextKeepStart : state.keepSegments[0].start;
+      }
+      syncHlMusicPlayback(kt.virtualTime, true);
+    } else {
+      syncHlMusicPlayback(video.currentTime || 0, true);
+    }
+    if (state.hlLiveRafId) cancelAnimationFrame(state.hlLiveRafId);
+    state.hlLiveRafId = requestAnimationFrame(loop);
   });
   video.addEventListener("pause", () => {
+    if (state.hlLiveRafId) {
+      cancelAnimationFrame(state.hlLiveRafId);
+      state.hlLiveRafId = 0;
+    }
+    pauseHlLiveMusic();
+    $("btn-play-pause").innerHTML = "&#9654; Phát";
+  });
+  video.addEventListener("ended", () => {
+    if (state.hlLiveRafId) {
+      cancelAnimationFrame(state.hlLiveRafId);
+      state.hlLiveRafId = 0;
+    }
+    pauseHlLiveMusic();
     $("btn-play-pause").innerHTML = "&#9654; Phát";
   });
   video.addEventListener("seeked", () => {
     renderCurrentVideoFrame();
-    $("timecode-text").textContent = formatTime(video.currentTime);
+    updateHlTimecodeText(video.currentTime);
     drawCutMap();
+    if (!video.paused && state.activeScreen === "highlight") {
+      const kt = computeHlKeepTime(state.keepSegments, video.currentTime);
+      syncHlMusicPlayback(kt.virtualTime, true);
+    }
   });
   $("btn-play-pause").addEventListener("click", () => {
     if (!state.track) return;
+    configureIosPlaybackAudioSession();
     if (video.paused) void video.play();
     else video.pause();
   });

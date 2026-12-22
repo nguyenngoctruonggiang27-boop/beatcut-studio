@@ -1046,6 +1046,29 @@ body.mobile-client .pc-only {
   filter: none !important;
 }
 
+.hl-live-gl-canvas {
+  position: absolute;
+  pointer-events: none;
+  z-index: 3;
+  border-radius: 12px;
+  background: #06080c;
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+
+#video-viewport.has-gl-vert::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  bottom: 44px;
+  background: #06080c;
+  border-radius: 12px 12px 0 0;
+  pointer-events: none;
+  z-index: 2;
+}
+
 .color-preview-overlay {
   position: absolute;
   inset: 10px;
