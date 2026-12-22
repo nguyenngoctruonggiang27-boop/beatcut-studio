@@ -73,6 +73,11 @@ import {
   type EditProject,
 } from "./engine/studioTimelineStore";
 import { playSfxPreview } from "./engine/sfxSynth";
+import {
+  computeHlKeepTime,
+  resolveEffectiveKeepSegments,
+  shouldResyncLiveAudio,
+} from "./engine/hlLiveSync";
 import { StudioEditorUI } from "./ui/studioEditorUi";
 import { syncDualTimingUI } from "./ui/timingSync";
 import { bindDebouncedRangeSlider } from "./ui/sliderDebounce";
@@ -337,6 +342,51 @@ function configureIosPlaybackAudioSession(): void {
 
 function getPreviewAudioEl(): HTMLAudioElement | null {
   return document.getElementById("preview-music-audio") as HTMLAudioElement | null;
+}
+
+function getSafeVolumeScale(inputId: string, fallback = 1.0, max = 1.5): number {
+  const el = document.getElementById(inputId) as HTMLInputElement | null;
+  if (!el || el.value === "") return fallback;
+  const parsed = Number(el.value);
+  if (!Number.isFinite(parsed)) return fallback;
+  return Math.max(0, Math.min(max, parsed / 100));
+}
+
+function getSafeVolume01(inputId: string, fallback = 1.0): number {
+  return Math.max(0, Math.min(1, getSafeVolumeScale(inputId, fallback, 1.0)));
+}
+
+function blurActiveElement(): void {
+  try {
+    (document.activeElement as HTMLElement | null)?.blur?.();
+  } catch {
+    // ignore
+  }
+}
+
+function attachPreviewMusicObjectUrl(file: File | Blob): string {
+  const nextUrl = URL.createObjectURL(file);
+  if (state.musicObjectUrl && state.musicObjectUrl !== nextUrl) {
+    URL.revokeObjectURL(state.musicObjectUrl);
+  }
+  state.musicObjectUrl = nextUrl;
+  const previewAudioEl = getPreviewAudioEl();
+  if (previewAudioEl) {
+    previewAudioEl.setAttribute("playsinline", "");
+    previewAudioEl.setAttribute("webkit-playsinline", "");
+    previewAudioEl.preload = "auto";
+    const volId = state.activeScreen === "highlight" ? "vol-music" : "dual-vol-music";
+    const vol = getSafeVolume01(volId, 1.0);
+    previewAudioEl.volume = vol;
+    previewAudioEl.muted = vol <= 0.001;
+    previewAudioEl.src = nextUrl;
+    try {
+      previewAudioEl.load();
+    } catch {
+      // ignore load() errors in test envs
+    }
+  }
+  return nextUrl;
 }
 
 function syncMusicLockBadgesUI(): void {
@@ -666,7 +716,7 @@ function regenerateTemplatesForCurrentMusic(): void {
     {
       name: state.musicRawFile?.name ?? "Nhạc đang chọn",
       waveformPeaks: state.waveformPeaks,
-      volume: Number($<HTMLInputElement>("dual-vol-music").value) / 100,
+      volume: getSafeVolumeScale("dual-vol-music", 1.0, 1.5),
       loopShortMusic: $<HTMLInputElement>("loop-short-music").checked,
     }
   );
@@ -839,44 +889,25 @@ function getPreviewTargetSize(srcW: number, srcH: number): { w: number; h: numbe
   return { w, h };
 }
 
-function computeHlKeepTime(
-  keepSegs: TimeInterval[],
-  rawSec: number
-): { virtualTime: number; totalKeep: number; insideKeep: boolean; nextKeepStart: number | null } {
-  if (!keepSegs.length) {
-    return { virtualTime: Math.max(0, rawSec || 0), totalKeep: 0, insideKeep: true, nextKeepStart: null };
-  }
-  const totalKeep = keepSegs.reduce((acc, s) => acc + Math.max(0, s.end - s.start), 0);
-  const t = Math.max(0, rawSec || 0);
-  let acc = 0;
-  for (const s of keepSegs) {
-    if (t < s.start - 0.02) {
-      return { virtualTime: acc, totalKeep, insideKeep: false, nextKeepStart: s.start };
-    }
-    if (t <= s.end - 0.015) {
-      return {
-        virtualTime: acc + Math.max(0, Math.min(s.end - s.start, t - s.start)),
-        totalKeep,
-        insideKeep: true,
-        nextKeepStart: null,
-      };
-    }
-    acc += Math.max(0, s.end - s.start);
-  }
-  return { virtualTime: totalKeep, totalKeep, insideKeep: false, nextKeepStart: null };
+function getEffectiveHlKeepSegments(): TimeInterval[] {
+  const video = document.getElementById("source-video") as HTMLVideoElement | null;
+  const rawDur = video && Number.isFinite(video.duration) && video.duration > 0 ? video.duration : 0;
+  const fallbackDur = state.track?.durationSec || rawDur;
+  return resolveEffectiveKeepSegments(state.keepSegments, fallbackDur);
 }
 
 function syncHlAudioVolumes(): void {
   const video = $<HTMLVideoElement>("source-video");
   const audioEl = getPreviewAudioEl();
-  const gameVol = Math.max(0, Math.min(1, Number($<HTMLInputElement>("vol-game").value) / 100));
-  const musicVol = Math.max(0, Math.min(1, Number($<HTMLInputElement>("vol-music").value) / 100));
+  const gameVol = getSafeVolume01("vol-game", 0.35);
+  const musicVol = getSafeVolume01("vol-music", 1.0);
   if (video) {
     video.volume = gameVol;
     video.muted = gameVol <= 0.001;
   }
   if (audioEl) {
     audioEl.volume = musicVol;
+    audioEl.muted = musicVol <= 0.001;
   }
 }
 
@@ -888,7 +919,7 @@ function pauseHlLiveMusic(): void {
   }
 }
 
-function syncHlMusicPlayback(virtualTime: number, isPlaying: boolean): void {
+function syncHlMusicPlayback(virtualTime: number, isPlaying: boolean, forceSeek = false): void {
   const audioEl = getPreviewAudioEl();
   if (!audioEl || !state.musicObjectUrl || state.activeScreen !== "highlight") {
     pauseHlLiveMusic();
@@ -900,12 +931,17 @@ function syncHlMusicPlayback(virtualTime: number, isPlaying: boolean): void {
     return;
   }
   if (audioEl.src !== state.musicObjectUrl) {
+    audioEl.setAttribute("playsinline", "");
+    audioEl.setAttribute("webkit-playsinline", "");
+    audioEl.preload = "auto";
     audioEl.src = state.musicObjectUrl;
   }
-  const offsetSec = Number($<HTMLInputElement>("game-offset-ms").value || 0) / 1000;
+  const offsetRaw = Number($<HTMLInputElement>("game-offset-ms").value || 0);
+  const offsetSec = Number.isFinite(offsetRaw) ? offsetRaw / 1000 : 0;
   // Strictly honor manual music start lock without mutating state.musicStartSec
-  const musicStart = Math.max(0, state.musicStartSec || 0);
-  let target = Math.max(0, musicStart + Math.max(0, virtualTime) - offsetSec);
+  const musicStart = Math.max(0, Number.isFinite(state.musicStartSec) ? state.musicStartSec : 0);
+  const safeVirtual = Number.isFinite(virtualTime) ? Math.max(0, virtualTime) : 0;
+  let target = Math.max(0, musicStart + safeVirtual - offsetSec);
   const dur = Number(audioEl.duration);
   const loopShort = $<HTMLInputElement>("loop-short-music").checked;
   if (Number.isFinite(dur) && dur > 0.2 && target >= dur) {
@@ -916,7 +952,7 @@ function syncHlMusicPlayback(virtualTime: number, isPlaying: boolean): void {
       return;
     }
   }
-  if (Math.abs((audioEl.currentTime || 0) - target) > 0.14) {
+  if (shouldResyncLiveAudio(audioEl.currentTime, target, forceSeek, 0.35)) {
     try {
       audioEl.currentTime = target;
     } catch {
@@ -1061,10 +1097,15 @@ function startDualPreview(): void {
     try {
       const audioDur = Math.max(0.1, state.musicAudio?.duration || audioEl.duration || dur);
       const offsetInAudio = (project.audioTrack.musicStartOffset + startOffset) % audioDur;
-      const targetVol = Math.max(0, Math.min(1, Number($<HTMLInputElement>("dual-vol-music").value) / 100));
-      audioEl.muted = false;
+      const targetVol = getSafeVolume01("dual-vol-music", 1.0);
+      audioEl.setAttribute("playsinline", "");
+      audioEl.setAttribute("webkit-playsinline", "");
+      audioEl.muted = targetVol <= 0.001;
       audioEl.volume = targetVol;
       audioEl.loop = Boolean(project.audioTrack.loopShortMusic);
+      if (audioEl.src !== state.musicObjectUrl) {
+        audioEl.src = state.musicObjectUrl;
+      }
       try {
         audioEl.currentTime = offsetInAudio;
       } catch {
@@ -1104,7 +1145,7 @@ function startDualPreview(): void {
         source.buffer = state.musicAudio;
         source.loop = true;
         const gain = ctx.createGain();
-        const targetVol = Math.min(1.5, Number($<HTMLInputElement>("dual-vol-music").value) / 100);
+        const targetVol = getSafeVolumeScale("dual-vol-music", 1.0, 1.5);
         gain.gain.setValueAtTime(0, ctx.currentTime);
         gain.gain.linearRampToValueAtTime(targetVol, ctx.currentTime + 0.04);
         source.connect(gain);
@@ -1534,7 +1575,8 @@ async function decodeAndLoadMusicBuffer(
   name: string,
   rawArrayBuffer: ArrayBuffer,
   mimeType: string,
-  preferredTrack?: number | "mix"
+  preferredTrack?: number | "mix",
+  existingObjectUrl?: string
 ): Promise<void> {
   const file = new File([rawArrayBuffer.slice(0)], name, { type: mimeType || "audio/mpeg" });
   const extRes = await extractAudioFromMediaFile(file, preferredTrack, { skipPcApi: true });
@@ -1542,21 +1584,8 @@ async function decodeAndLoadMusicBuffer(
   if (!buf) throw new Error("Không tìm thấy âm thanh hợp lệ trong file.");
   state.musicAudio = buf;
   state.musicSourceFile = file;
-  if (state.musicObjectUrl) {
-    URL.revokeObjectURL(state.musicObjectUrl);
-    state.musicObjectUrl = null;
-  }
-  state.musicObjectUrl = URL.createObjectURL(file);
-  const previewAudioEl = getPreviewAudioEl();
-  if (previewAudioEl) {
-    previewAudioEl.src = state.musicObjectUrl;
-    previewAudioEl.preload = "auto";
-    previewAudioEl.muted = false;
-    try {
-      previewAudioEl.load();
-    } catch {
-      // ignore load() errors in test envs
-    }
+  if (!existingObjectUrl || state.musicObjectUrl !== existingObjectUrl) {
+    attachPreviewMusicObjectUrl(file);
   }
   state.musicTracks = extRes.tracks;
   state.musicAudibleIndices = extRes.audibleTrackIndices;
@@ -1795,14 +1824,18 @@ async function handleVideoFile(file: File): Promise<void> {
     if (token !== videoLoadToken) return;
     setProgress(0, "Lỗi đọc video");
     showToast((err as Error).message, true);
+  } finally {
+    if (token === videoLoadToken) blurActiveElement();
   }
 }
 
 async function handleAudioFile(file: File): Promise<void> {
   setProgress(10, `Đang phân tích nhạc ${file.name}...`);
+  // Attach Object URL immediately before any async decode (revokes only the previous URL)
+  const immediateMusicUrl = attachPreviewMusicObjectUrl(file);
   try {
     const raw = await file.arrayBuffer();
-    await decodeAndLoadMusicBuffer(file.name, raw, file.type || "audio/mpeg");
+    await decodeAndLoadMusicBuffer(file.name, raw, file.type || "audio/mpeg", undefined, immediateMusicUrl);
     setProgress(100, `Đã tự dựng kho mẫu cho ${file.name}`);
     showToast("Đã phân tích nhịp trống & dựng xong các mẫu phù hợp!");
   } catch (err) {
@@ -1810,7 +1843,7 @@ async function handleAudioFile(file: File): Promise<void> {
     state.musicAudio = null;
     state.dualFullAnalysis = null;
     state.dualKickTimes = [];
-    if (state.musicObjectUrl) {
+    if (state.musicObjectUrl && state.musicObjectUrl === immediateMusicUrl) {
       URL.revokeObjectURL(state.musicObjectUrl);
       state.musicObjectUrl = null;
     }
@@ -1838,6 +1871,8 @@ async function handleAudioFile(file: File): Promise<void> {
     });
     setProgress(0, "Lỗi đọc nhạc");
     showToast(errMsg, true);
+  } finally {
+    blurActiveElement();
   }
 }
 
@@ -1932,8 +1967,13 @@ function drawMusicWaveform(): void {
   const canvas = $<HTMLCanvasElement>("music-canvas");
   const ctx = canvas.getContext("2d");
   if (!scan || !ctx) return;
-  const w = canvas.width;
-  const h = canvas.height;
+  const containerW = canvas.parentElement?.clientWidth || 280;
+  const viewportMaxW = Math.max(180, (typeof window !== "undefined" ? window.innerWidth : containerW) - 32);
+  const w = Math.max(180, Math.round(Math.min(containerW, viewportMaxW)));
+  const h = canvas.height || 40;
+  if (canvas.width !== w) {
+    canvas.width = w;
+  }
   const dur = Math.max(0.1, scan.durationSec);
   ctx.fillStyle = "#0a0c10";
   ctx.fillRect(0, 0, w, h);
@@ -1987,10 +2027,11 @@ function applyPersistedSettings(): void {
   $("color-intensity-val").textContent = `${s.colorIntensity}%`;
   $<HTMLInputElement>("vol-game").value = String(s.gameVolume);
   $("vol-game-val").textContent = `${s.gameVolume}%`;
-  $<HTMLInputElement>("vol-music").value = String(s.musicVolume);
-  $("vol-music-val").textContent = `${s.musicVolume}%`;
-  $<HTMLInputElement>("dual-vol-music").value = String(s.musicVolume);
-  $("dual-vol-music-val").textContent = `${s.musicVolume}%`;
+  const safeMusicVol = Number.isFinite(s.musicVolume) ? s.musicVolume : 100;
+  $<HTMLInputElement>("vol-music").value = String(safeMusicVol);
+  $("vol-music-val").textContent = `${safeMusicVol}%`;
+  $<HTMLInputElement>("dual-vol-music").value = String(safeMusicVol);
+  $("dual-vol-music-val").textContent = `${safeMusicVol}%`;
   $<HTMLInputElement>("loop-short-music").checked = s.loopShortMusic;
   $<HTMLSelectElement>("quality-preset").value = s.quality;
   $<HTMLSelectElement>("impact-mode").value = s.impactMode;
@@ -2132,8 +2173,9 @@ function wireEvents(): void {
       }
       stopDualPreview();
       const audioDur = Math.max(0.1, state.musicAudio?.duration || audioEl.duration || 30);
-      audioEl.muted = false;
-      audioEl.volume = Math.max(0, Math.min(1, Number($<HTMLInputElement>("dual-vol-music").value) / 100));
+      const vol = getSafeVolume01("dual-vol-music", 1.0);
+      audioEl.muted = vol <= 0.001;
+      audioEl.volume = vol;
       try {
         audioEl.currentTime = state.dualMusicStartOffset % audioDur;
       } catch {
@@ -2640,7 +2682,11 @@ function wireEvents(): void {
     onPreviewLabel: (v) => {
       $("dual-vol-music-val").textContent = `${Math.round(v)}%`;
       const audioEl = getPreviewAudioEl();
-      if (audioEl) audioEl.volume = Math.max(0, Math.min(1, v / 100));
+      if (audioEl) {
+        const vol = Math.max(0, Math.min(1, v / 100));
+        audioEl.volume = vol;
+        audioEl.muted = vol <= 0.001;
+      }
     },
     onCommit: (v) => {
       const p = timelineStore.getProject();
@@ -2741,8 +2787,9 @@ function wireEvents(): void {
     stopDualPreview();
     const srcVideo = $<HTMLVideoElement>("source-video");
     if (!srcVideo.paused) srcVideo.pause();
-    audioEl.muted = false;
-    audioEl.volume = Math.max(0, Math.min(1, Number($<HTMLInputElement>("vol-music").value) / 100));
+    const vol = getSafeVolume01("vol-music", 1.0);
+    audioEl.muted = vol <= 0.001;
+    audioEl.volume = vol;
     try {
       audioEl.currentTime = Math.max(0, state.musicStartSec || 0);
     } catch {
@@ -2830,7 +2877,11 @@ function wireEvents(): void {
     onPreviewLabel: (v) => {
       $("vol-music-val").textContent = `${Math.round(v)}%`;
       const audioEl = getPreviewAudioEl();
-      if (audioEl) audioEl.volume = Math.max(0, Math.min(1, v / 100));
+      if (audioEl) {
+        const vol = Math.max(0, Math.min(1, v / 100));
+        audioEl.volume = vol;
+        audioEl.muted = vol <= 0.001;
+      }
     },
     onCommit: () => {
       persistCurrentSettings();
@@ -2842,8 +2893,9 @@ function wireEvents(): void {
       $("game-offset-ms-val").textContent = `${Math.round(v)}ms`;
       const srcVideo = $<HTMLVideoElement>("source-video");
       if (!srcVideo.paused && state.activeScreen === "highlight") {
-        const kt = computeHlKeepTime(state.keepSegments, srcVideo.currentTime);
-        syncHlMusicPlayback(kt.virtualTime, true);
+        const fallbackDur = state.track?.durationSec || (Number.isFinite(srcVideo.duration) ? srcVideo.duration : 0);
+        const kt = computeHlKeepTime(getEffectiveHlKeepSegments(), srcVideo.currentTime, fallbackDur);
+        syncHlMusicPlayback(kt.virtualTime, true, true);
       }
     },
     onCommit: (v) => {
@@ -2860,8 +2912,9 @@ function wireEvents(): void {
       document.querySelectorAll<HTMLButtonElement>(".offset-chip").forEach((c) => c.classList.toggle("active", c === chip));
       const srcVideo = $<HTMLVideoElement>("source-video");
       if (!srcVideo.paused && state.activeScreen === "highlight") {
-        const kt = computeHlKeepTime(state.keepSegments, srcVideo.currentTime);
-        syncHlMusicPlayback(kt.virtualTime, true);
+        const fallbackDur = state.track?.durationSec || (Number.isFinite(srcVideo.duration) ? srcVideo.duration : 0);
+        const kt = computeHlKeepTime(getEffectiveHlKeepSegments(), srcVideo.currentTime, fallbackDur);
+        syncHlMusicPlayback(kt.virtualTime, true, true);
       }
     });
   });
@@ -2979,25 +3032,31 @@ function wireEvents(): void {
 
   // Highlight Video Tab wiring (0s Live EDL Player + 60fps WebGL2 LUT + Live Music Sync)
   const video = $<HTMLVideoElement>("source-video");
+  const getHlFallbackDur = () =>
+    state.track?.durationSec || (Number.isFinite(video.duration) && video.duration > 0 ? video.duration : 0);
   const updateHlTimecodeText = (rawSec: number) => {
-    if (state.keepSegments.length > 0) {
-      const kt = computeHlKeepTime(state.keepSegments, rawSec);
+    const effectiveKeep = getEffectiveHlKeepSegments();
+    const fallbackDur = getHlFallbackDur();
+    const kt = computeHlKeepTime(effectiveKeep, rawSec, fallbackDur);
+    if (effectiveKeep.length > 0 && kt.totalKeep > 0) {
       $("timecode-text").textContent = `${formatTime(kt.virtualTime)} / ${formatTime(kt.totalKeep)}`;
     } else {
-      $("timecode-text").textContent = formatTime(rawSec);
+      $("timecode-text").textContent = formatTime(kt.virtualTime);
     }
   };
   const loop = () => {
     if (!video.paused && !video.ended && state.activeScreen === "highlight") {
-      let virtualTime = video.currentTime;
-      if (state.keepSegments.length > 0) {
-        const kt = computeHlKeepTime(state.keepSegments, video.currentTime);
-        virtualTime = kt.virtualTime;
+      const effectiveKeep = getEffectiveHlKeepSegments();
+      const fallbackDur = getHlFallbackDur();
+      const kt = computeHlKeepTime(effectiveKeep, video.currentTime, fallbackDur);
+      let virtualTime = kt.virtualTime;
+      let forceJumpSync = false;
+      if (effectiveKeep.length > 0) {
         if (!kt.insideKeep) {
           if (kt.nextKeepStart === null) {
             video.pause();
             pauseHlLiveMusic();
-            video.currentTime = state.keepSegments[0].start;
+            video.currentTime = effectiveKeep[0].start;
             $<HTMLInputElement>("seek-bar").value = String(video.currentTime);
             updateHlTimecodeText(video.currentTime);
             drawCutMap();
@@ -3009,13 +3068,20 @@ function wireEvents(): void {
           if (now - state.hlLastJumpAt > 80) {
             state.hlLastJumpAt = now;
             video.currentTime = kt.nextKeepStart;
+            const nextKt = computeHlKeepTime(effectiveKeep, kt.nextKeepStart, fallbackDur);
+            virtualTime = nextKt.virtualTime;
+            forceJumpSync = true;
           }
         }
-        $("timecode-text").textContent = `${formatTime(virtualTime)} / ${formatTime(kt.totalKeep)}`;
+        $("timecode-text").textContent =
+          kt.totalKeep > 0
+            ? `${formatTime(virtualTime)} / ${formatTime(kt.totalKeep)}`
+            : formatTime(virtualTime);
       } else {
         $("timecode-text").textContent = formatTime(virtualTime);
       }
-      syncHlMusicPlayback(virtualTime, true);
+      // Never spam audioEl.currentTime during normal frames; forceSeek only on red-cut jump
+      syncHlMusicPlayback(virtualTime, true, forceJumpSync);
       renderCurrentVideoFrame();
       $<HTMLInputElement>("seek-bar").value = String(video.currentTime);
       drawCutMap();
@@ -3033,14 +3099,16 @@ function wireEvents(): void {
       if (btnPrevMusic) btnPrevMusic.textContent = "Nghe thử 5s";
     }
     $("btn-play-pause").textContent = "|| Dừng";
-    if (state.keepSegments.length > 0) {
-      const kt = computeHlKeepTime(state.keepSegments, video.currentTime);
-      if (!kt.insideKeep) {
-        video.currentTime = kt.nextKeepStart !== null ? kt.nextKeepStart : state.keepSegments[0].start;
-      }
-      syncHlMusicPlayback(kt.virtualTime, true);
+    const effectiveKeep = getEffectiveHlKeepSegments();
+    const fallbackDur = getHlFallbackDur();
+    const kt = computeHlKeepTime(effectiveKeep, video.currentTime, fallbackDur);
+    if (effectiveKeep.length > 0 && !kt.insideKeep) {
+      const targetStart = kt.nextKeepStart !== null ? kt.nextKeepStart : effectiveKeep[0].start;
+      video.currentTime = targetStart;
+      const nextKt = computeHlKeepTime(effectiveKeep, targetStart, fallbackDur);
+      syncHlMusicPlayback(nextKt.virtualTime, true, true);
     } else {
-      syncHlMusicPlayback(video.currentTime || 0, true);
+      syncHlMusicPlayback(kt.virtualTime, true, false);
     }
     if (state.hlLiveRafId) cancelAnimationFrame(state.hlLiveRafId);
     state.hlLiveRafId = requestAnimationFrame(loop);
@@ -3066,15 +3134,31 @@ function wireEvents(): void {
     updateHlTimecodeText(video.currentTime);
     drawCutMap();
     if (!video.paused && state.activeScreen === "highlight") {
-      const kt = computeHlKeepTime(state.keepSegments, video.currentTime);
-      syncHlMusicPlayback(kt.virtualTime, true);
+      const kt = computeHlKeepTime(getEffectiveHlKeepSegments(), video.currentTime, getHlFallbackDur());
+      syncHlMusicPlayback(kt.virtualTime, true, true);
     }
   });
   $("btn-play-pause").addEventListener("click", () => {
-    if (!state.track) return;
-    configureIosPlaybackAudioSession();
-    if (video.paused) void video.play();
-    else video.pause();
+    if (!state.track && !state.sourceUrl) return;
+    if (video.paused) {
+      // Synchronously start audio inside the same user gesture (before any await)
+      configureIosPlaybackAudioSession();
+      syncHlAudioVolumes();
+      const effectiveKeep = getEffectiveHlKeepSegments();
+      const fallbackDur = getHlFallbackDur();
+      const kt = computeHlKeepTime(effectiveKeep, video.currentTime, fallbackDur);
+      if (effectiveKeep.length > 0 && !kt.insideKeep) {
+        const targetStart = kt.nextKeepStart !== null ? kt.nextKeepStart : effectiveKeep[0].start;
+        video.currentTime = targetStart;
+        const nextKt = computeHlKeepTime(effectiveKeep, targetStart, fallbackDur);
+        syncHlMusicPlayback(nextKt.virtualTime, true, true);
+      } else {
+        syncHlMusicPlayback(kt.virtualTime, true, true);
+      }
+      void video.play()?.catch(() => {});
+    } else {
+      video.pause();
+    }
   });
   $<HTMLInputElement>("seek-bar").addEventListener("input", () => {
     if (state.track) video.currentTime = Number($<HTMLInputElement>("seek-bar").value);
@@ -3241,7 +3325,9 @@ function wireEvents(): void {
         musicStartSec: project.audioTrack.musicStartOffset,
         musicStartMode: state.dualMusicLockMode,
         respectExactMusicStart: true,
-        musicVolume: project.audioTrack.volume,
+        musicVolume: Number.isFinite(project.audioTrack.volume)
+          ? project.audioTrack.volume
+          : getSafeVolumeScale("dual-vol-music", 1.0, 1.5),
         loopShortMusic: project.audioTrack.loopShortMusic,
         forceFallbackAudio,
         durationSec: project.durationSec,
@@ -3294,8 +3380,8 @@ function wireEvents(): void {
         musicStartSec: state.musicStartSec,
         musicStartMode: state.hlMusicLockMode,
         respectExactMusicStart: state.hlMusicLockMode === "manual",
-        gameVolume: Number($<HTMLInputElement>("vol-game").value) / 100,
-        musicVolume: Number($<HTMLInputElement>("vol-music").value) / 100,
+        gameVolume: getSafeVolumeScale("vol-game", 0.35, 1.5),
+        musicVolume: getSafeVolumeScale("vol-music", 1.0, 1.5),
         gameAudioOffsetMs: Number($<HTMLInputElement>("game-offset-ms").value || 0),
         loopShortMusic: $<HTMLInputElement>("loop-short-music").checked,
         forceFallbackAudio,
