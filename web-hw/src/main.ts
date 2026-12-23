@@ -154,6 +154,7 @@ interface AppState {
   musicAudio: AudioBuffer | null;
   musicRawFile: { name: string; buffer: ArrayBuffer; mimeType: string } | null;
   musicSourceFile: File | null;
+  musicDecodePromise: Promise<void> | null;
   musicTracks: ExtractedAudioTrackMeta[];
   musicAudibleIndices: number[];
   musicSelectedTrack: number | "mix";
@@ -271,6 +272,7 @@ const state: AppState = {
   musicAudio: null,
   musicRawFile: null,
   musicSourceFile: null,
+  musicDecodePromise: null,
   musicTracks: [],
   musicAudibleIndices: [],
   musicSelectedTrack: 0,
@@ -1831,49 +1833,122 @@ async function handleVideoFile(file: File): Promise<void> {
 
 async function handleAudioFile(file: File): Promise<void> {
   setProgress(10, `Đang phân tích nhạc ${file.name}...`);
+  state.musicSourceFile = file;
   // Attach Object URL immediately before any async decode (revokes only the previous URL)
   const immediateMusicUrl = attachPreviewMusicObjectUrl(file);
-  try {
-    const raw = await file.arrayBuffer();
-    await decodeAndLoadMusicBuffer(file.name, raw, file.type || "audio/mpeg", undefined, immediateMusicUrl);
-    setProgress(100, `Đã tự dựng kho mẫu cho ${file.name}`);
-    showToast("Đã phân tích nhịp trống & dựng xong các mẫu phù hợp!");
-  } catch (err) {
-    const errMsg = (err as Error).message || "Không đọc được file nhạc này.";
-    state.musicAudio = null;
-    state.dualFullAnalysis = null;
-    state.dualKickTimes = [];
-    if (state.musicObjectUrl && state.musicObjectUrl === immediateMusicUrl) {
-      URL.revokeObjectURL(state.musicObjectUrl);
-      state.musicObjectUrl = null;
+  let decodeTask: Promise<void> | null = null;
+  decodeTask = (async () => {
+    try {
+      const raw = await file.arrayBuffer();
+      await decodeAndLoadMusicBuffer(
+        file.name,
+        raw.slice(0),
+        file.type || "audio/mpeg",
+        undefined,
+        immediateMusicUrl
+      );
+      setProgress(100, `Đã tự dựng kho mẫu cho ${file.name}`);
+      showToast("Đã phân tích nhịp trống & dựng xong các mẫu phù hợp!");
+    } catch (err) {
+      const errMsg = (err as Error).message || "Không đọc được file nhạc này.";
+      state.musicAudio = null;
+      state.musicSourceFile = null;
+      state.musicRawFile = null;
+      state.dualFullAnalysis = null;
+      state.dualKickTimes = [];
+      if (state.musicObjectUrl && state.musicObjectUrl === immediateMusicUrl) {
+        URL.revokeObjectURL(state.musicObjectUrl);
+        state.musicObjectUrl = null;
+      }
+      const audioEl = getPreviewAudioEl();
+      if (audioEl) {
+        audioEl.pause();
+        audioEl.removeAttribute("src");
+      }
+      $("dual-audio-dropzone").classList.remove("loaded");
+      $("dual-audio-dropzone").classList.add("error");
+      $("dual-audio-label").textContent = file.name;
+      $("dual-audio-meta").textContent = errMsg;
+      $("audio-dropzone").classList.remove("loaded");
+      $("audio-dropzone").classList.add("error");
+      $("audio-meta").textContent = errMsg;
+      document.getElementById("music-box")?.classList.add("hidden");
+      syncDualTimingUI({
+        durationSec: state.dualDurationSec,
+        musicStartOffset: 0,
+        musicDurationSec: 0,
+        dropTimeInClip: state.dualDropTime,
+        kickCount: 0,
+        hasMusic: false,
+        errorMessage: errMsg,
+      });
+      setProgress(0, "Lỗi đọc nhạc");
+      showToast(errMsg, true);
+    } finally {
+      if (state.musicDecodePromise === decodeTask) {
+        state.musicDecodePromise = null;
+      }
+      blurActiveElement();
     }
-    const audioEl = getPreviewAudioEl();
-    if (audioEl) {
-      audioEl.pause();
-      audioEl.removeAttribute("src");
-    }
-    $("dual-audio-dropzone").classList.remove("loaded");
-    $("dual-audio-dropzone").classList.add("error");
-    $("dual-audio-label").textContent = file.name;
-    $("dual-audio-meta").textContent = errMsg;
-    $("audio-dropzone").classList.remove("loaded");
-    $("audio-dropzone").classList.add("error");
-    $("audio-meta").textContent = errMsg;
-    document.getElementById("music-box")?.classList.add("hidden");
-    syncDualTimingUI({
-      durationSec: state.dualDurationSec,
-      musicStartOffset: 0,
-      musicDurationSec: 0,
-      dropTimeInClip: state.dualDropTime,
-      kickCount: 0,
-      hasMusic: false,
-      errorMessage: errMsg,
-    });
-    setProgress(0, "Lỗi đọc nhạc");
-    showToast(errMsg, true);
-  } finally {
-    blurActiveElement();
+  })();
+  state.musicDecodePromise = decodeTask;
+  await decodeTask;
+}
+
+async function ensureMusicBufferReadyForExport(): Promise<AudioBuffer | null> {
+  const hadInFlightDecode = Boolean(state.musicDecodePromise);
+  if (state.musicDecodePromise) {
+    setProgress(1, "Đang giải mã nhạc nền trước khi xuất...");
+    await state.musicDecodePromise.catch(() => {});
   }
+  if (!state.musicAudio && (state.musicSourceFile || state.musicRawFile)) {
+    const savedHlLock = state.hlMusicLockMode;
+    const savedHlStart = state.musicStartSec;
+    const savedDualLock = state.dualMusicLockMode;
+    const savedDualStart = state.dualMusicStartOffset;
+    setProgress(1, "Đang giải mã nhạc nền trước khi xuất...");
+    try {
+      if (state.musicRawFile) {
+        await decodeAndLoadMusicBuffer(
+          state.musicRawFile.name,
+          state.musicRawFile.buffer.slice(0),
+          state.musicRawFile.mimeType,
+          state.musicSelectedTrack,
+          state.musicObjectUrl ?? undefined
+        );
+      } else if (state.musicSourceFile) {
+        const srcFile = state.musicSourceFile;
+        const raw = await srcFile.arrayBuffer();
+        await decodeAndLoadMusicBuffer(
+          srcFile.name,
+          raw.slice(0),
+          srcFile.type || "audio/mpeg",
+          undefined,
+          state.musicObjectUrl ?? undefined
+        );
+      }
+      if (savedHlLock === "manual") {
+        state.hlMusicLockMode = "manual";
+        state.musicStartSec = savedHlStart;
+      }
+      if (savedDualLock === "manual") {
+        state.dualMusicLockMode = "manual";
+        state.dualMusicStartOffset = savedDualStart;
+      }
+      syncMusicLockBadgesUI();
+    } catch {
+      // handled by hard guard below
+    }
+  }
+  const hasMusicSource = Boolean(
+    hadInFlightDecode || state.musicSourceFile || state.musicRawFile || state.musicObjectUrl
+  );
+  if (hasMusicSource && !state.musicAudio) {
+    throw new Error(
+      "Nhạc nền chưa giải mã xong hoặc bị lỗi. Vui lòng chọn lại file nhạc trước khi lưu video!"
+    );
+  }
+  return state.musicAudio;
 }
 
 async function handlePhotoUpload(slotIndex: number, file: File): Promise<void> {
@@ -3314,14 +3389,19 @@ function wireEvents(): void {
       return;
     }
     stopDualPreview();
-    const project = timelineStore.getProject();
     void runWithExportLock(async (signal) => {
+      const readyMusicAudio = await ensureMusicBufferReadyForExport();
+      const project = timelineStore.getProject();
+      const expectMusicAudio = Boolean(
+        state.musicSourceFile || state.musicRawFile || state.musicObjectUrl || readyMusicAudio
+      );
       const res = await exportDualPhotoVideo({
         topImage: effTop,
         bottomImage: effBot,
         topTransform: { ...(state.topBitmap ? state.topTransform : state.bottomTransform) },
         bottomTransform: { ...(state.bottomBitmap ? state.bottomTransform : state.topTransform) },
-        musicAudio: state.musicAudio,
+        musicAudio: readyMusicAudio,
+        expectMusicAudio,
         musicStartSec: project.audioTrack.musicStartOffset,
         musicStartMode: state.dualMusicLockMode,
         respectExactMusicStart: true,
@@ -3369,6 +3449,10 @@ function wireEvents(): void {
       return;
     }
     void runWithExportLock(async (signal) => {
+      const readyMusicAudio = await ensureMusicBufferReadyForExport();
+      const expectMusicAudio = Boolean(
+        state.musicSourceFile || state.musicRawFile || state.musicObjectUrl || readyMusicAudio
+      );
       const res = await exportHardwareMp4({
         track: state.track!,
         keepSegments: state.keepSegments,
@@ -3376,7 +3460,8 @@ function wireEvents(): void {
         impactMode: $<HTMLSelectElement>("impact-mode").value as ImpactMode,
         panX: Number($<HTMLInputElement>("pan-x").value || 0) / 100,
         gameAudio: state.gameAudio,
-        musicAudio: state.musicAudio,
+        musicAudio: readyMusicAudio,
+        expectMusicAudio,
         musicStartSec: state.musicStartSec,
         musicStartMode: state.hlMusicLockMode,
         respectExactMusicStart: state.hlMusicLockMode === "manual",

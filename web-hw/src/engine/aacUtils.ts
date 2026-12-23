@@ -48,7 +48,7 @@ async function encodeWithWasmAacFallback(
     codec: "aac",
     bitrate: 128_000,
     onEncodedPacket: (pkt, meta) => {
-      const cleanData = stripAdtsHeaderIfPresent(pkt.data);
+      const cleanData = stripAdtsHeaderIfPresent(pkt.data).slice();
       if (meta?.decoderConfig?.description) {
         const arr = toUint8Array(meta.decoderConfig.description);
         if (arr.byteLength >= 2) description = arr;

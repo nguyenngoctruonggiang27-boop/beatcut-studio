@@ -2153,6 +2153,8 @@
 
   function switchStageTab(tab, opts = {}) {
     const { forceReload = false, autoPlay = false } = opts;
+    const video = $("preview-video");
+    const dualCanvas = $("dual-preview-canvas");
     appState.activeTab = tab;
     appState.isBakedPreview = tab === "preview";
     if (appState.isBakedPreview) {
@@ -2169,8 +2171,6 @@
     }
     $("tab-source").classList.toggle("active", tab === "source");
     $("tab-preview").classList.toggle("active", tab === "preview");
-    const video = $("preview-video");
-    const dualCanvas = $("dual-preview-canvas");
 
     const showDualLive = appState.activeMode === "dual" && tab === "source";
     dualCanvas.classList.toggle("hidden", !showDualLive);
@@ -2320,14 +2320,19 @@
 
     if (!appState.videoId || !keepList.length) return;
     try {
+      const rawGameVol = Number($("vol-game")?.value) / 100;
+      const rawMusicVol = Number($("vol-music")?.value) / 100;
+      const safeGameVol = Number.isFinite(rawGameVol) ? rawGameVol : 0.35;
+      const safeMusicVol = Number.isFinite(rawMusicVol) ? rawMusicVol : 1.0;
       const res = await apiJson("/api/instant/update-segments", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           keep_segments: keepList,
+          audio_id: appState.audioId || null,
           project_name: "BeatCut_AnNgay",
-          game_volume: Number($("vol-game").value) / 100,
-          music_volume: Number($("vol-music").value) / 100,
+          game_volume: safeGameVol,
+          music_volume: safeMusicVol,
           music_start_mode: appState.hlMusicLockMode === "manual" ? "manual" : ($("music-start-mode").value || "hype_drop"),
           music_start_sec: Number(appState.musicStartSec || 0),
           aspect_mode: $("aspect-mode").value || "original",
@@ -2477,15 +2482,20 @@
     mBtn.textContent = "Đang xử lý...";
 
     try {
+      const rawGameVol = Number($("vol-game")?.value) / 100;
+      const rawMusicVol = Number($("vol-music")?.value) / 100;
+      const safeGameVol = Number.isFinite(rawGameVol) ? rawGameVol : 0.35;
+      const safeMusicVol = Number.isFinite(rawMusicVol) ? rawMusicVol : 1.0;
       const startRes = await apiJson("/api/highlight/render", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           mode: isPrev ? "preview" : "hd",
           resolution: isPrev ? "preview_480p" : ($("export-quality") ? $("export-quality").value : "720p_fast"),
+          audio_id: appState.audioId || null,
           game_audio_offset_ms: Number($("game-offset-ms").value || 0),
-          game_volume: Number($("vol-game").value) / 100,
-          music_volume: Number($("vol-music").value) / 100,
+          game_volume: safeGameVol,
+          music_volume: safeMusicVol,
           music_start_mode: appState.hlMusicLockMode === "manual" ? "manual" : ($("music-start-mode").value || "hype_drop"),
           music_start_sec: Number(appState.musicStartSec || 0),
           aspect_mode: $("aspect-mode").value || "original",
@@ -2606,7 +2616,8 @@
     const vignetteOn = Boolean($("dual-vignette")?.checked ?? true);
     const transitionStyle = $("dual-transition-style")?.value || "double_flash";
     const p1Motion = $("dual-p1-motion")?.value || "medium";
-    const musicVol = Number($("dual-vol-music").value) / 100;
+    const rawMusicVol = Number($("dual-vol-music")?.value) / 100;
+    const musicVol = Number.isFinite(rawMusicVol) ? rawMusicVol : 1.0;
     const engineChoice = $("dual-export-engine").value;
     const forceFfmpeg = new URLSearchParams(location.search).get("forceFfmpegDual") === "1";
 
@@ -2616,8 +2627,28 @@
         wakeLock = await navigator.wakeLock.request("screen").catch(() => null);
       }
 
+      if (appState.audioUrl && !appState.musicAudioBuffer) {
+        $("progress-msg").textContent = "Đang giải mã nhạc nền...";
+        await applyExtractedAudioToDualTab(appState.audioUrl, appState.musicFilename || "audio.wav");
+      }
+      const hasExpectedDualMusic = Boolean(
+        appState.audioUrl || appState.audioId || appState.musicAudioBuffer || appState.musicRawBuffer
+      );
+      if (hasExpectedDualMusic && !appState.musicAudioBuffer && !appState.audioId && !appState.musicRawBuffer) {
+        throw new Error("Không giải mã được nhạc nền để xuất video. Vui lòng nạp lại file nhạc.");
+      }
+
       let resultData = null;
-      if (engineChoice === "auto" && !forceFfmpeg && window.BeatCutDualHW?.exportDualPhotoWebCodecs) {
+      const canUseWebCodecs =
+        engineChoice === "auto" &&
+        !forceFfmpeg &&
+        window.BeatCutDualHW?.exportDualPhotoWebCodecs &&
+        (!hasExpectedDualMusic || Boolean(appState.musicAudioBuffer));
+      if (engineChoice === "auto" && !forceFfmpeg && window.BeatCutDualHW?.exportDualPhotoWebCodecs && !canUseWebCodecs) {
+        showToast("Chưa giải mã được nhạc trên trình duyệt, tự chuyển sang FFmpeg PC...");
+        $("progress-msg").textContent = "Đang chuyển sang FFmpeg PC cục bộ...";
+      }
+      if (canUseWebCodecs) {
         try {
           const res = await window.BeatCutDualHW.exportDualPhotoWebCodecs({
             topImage: effTopBmp,
@@ -2664,6 +2695,10 @@
               if ($("dual-btn-label")) $("dual-btn-label").textContent = `Đang xuất 1080p... ${Math.round(pct)}%`;
             },
           });
+
+          if (hasExpectedDualMusic && musicVol > 0.001 && !(Number(res.audioPacketCount || 0) > 0)) {
+            throw new Error("WebCodecs xuất thiếu gói âm thanh.");
+          }
 
           const fdSave = new FormData();
           fdSave.append("file", new File([res.blob], "dual_photo_gpu.mp4", { type: "video/mp4" }));

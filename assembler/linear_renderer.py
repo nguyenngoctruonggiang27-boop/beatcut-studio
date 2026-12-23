@@ -258,7 +258,7 @@ def build_instant_ffmpeg_command(
     src_video = str(source_video_override or spec.video.path)
     k = len(spec.segments)
     has_src_audio = bool(spec.video.has_audio)
-    has_music = bool(spec.audio.path and Path(spec.audio.path).is_file())
+    has_music = bool(spec.audio and spec.audio.path and Path(spec.audio.path).is_file())
     offset_sec = float(spec.game_audio_offset_ms) / 1000.0
     is_prev = _is_preview_resolution(resolution)
     target_fps = 30 if is_prev else resolve_target_fps(spec.video.fps)
@@ -634,7 +634,13 @@ def _render_smart_cut_mp4(
     concat_list.write_text("\n".join(f"file '{_escape_concat_path(p)}'" for p in part_files), encoding="utf-8")
 
     has_src_audio = bool(spec.video.has_audio)
-    has_music = bool(spec.audio.path and Path(spec.audio.path).is_file())
+    if has_src_audio:
+        try:
+            if not probe_media(src_path).has_audio:
+                has_src_audio = False
+        except Exception:
+            pass
+    has_music = bool(spec.audio and spec.audio.path and Path(spec.audio.path).is_file())
     has_output_audio = has_src_audio or has_music
 
     mux_inputs: list[str] = ["-f", "concat", "-safe", "0", "-i", str(concat_list)]
@@ -643,17 +649,26 @@ def _render_smart_cut_mp4(
 
     if has_src_audio:
         a_labels: list[str] = []
-        for i, seg in enumerate(spec.segments):
+        a_idx = 0
+        for seg in spec.segments:
             st = max(0.0, float(seg.source_start_sec))
-            dur = max(0.02, float(seg.source_duration_sec))
+            end = min(float(spec.video.duration_sec), st + float(seg.source_duration_sec))
+            if end <= st + 0.02:
+                continue
+            dur = max(0.02, end - st)
             mux_inputs.extend(["-vn", "-ss", f"{st:.6f}", "-t", f"{dur:.6f}", "-i", str(src_path)])
             filter_chains.append(
                 f"[{next_input_idx}:a]asetpts=PTS-STARTPTS,aresample=48000:async=1,"
-                f"apad=whole_dur={dur:.6f},atrim=0:{dur:.6f},asetpts=PTS-STARTPTS[ao{i}]"
+                f"apad=whole_dur={dur:.6f},atrim=0:{dur:.6f},asetpts=PTS-STARTPTS[ao{a_idx}]"
             )
-            a_labels.append(f"[ao{i}]")
+            a_labels.append(f"[ao{a_idx}]")
+            a_idx += 1
             next_input_idx += 1
-        filter_chains.append(f"{''.join(a_labels)}concat=n={len(a_labels)}:v=0:a=1[agame]")
+        if a_labels:
+            filter_chains.append(f"{''.join(a_labels)}concat=n={len(a_labels)}:v=0:a=1[agame]")
+        else:
+            has_src_audio = False
+            has_output_audio = has_music
 
     if has_music:
         m_start = max(0.0, float(spec.audio_offset_sec))
@@ -719,6 +734,9 @@ def _render_smart_cut_mp4(
         raise RuntimeError(
             f"Smart Cut output lệch thời lượng ({out_probe.duration_sec:.2f}s vs {total_keep_dur:.2f}s)."
         )
+    expect_audio = (has_music and float(spec.music_volume) > 0.001) or (has_src_audio and float(spec.game_volume) > 0.001)
+    if expect_audio and not out_probe.has_audio:
+        raise RuntimeError("Smart Cut output bị thiếu track âm thanh — chuyển sang Single-Pass FFmpeg.")
     if progress_cb:
         progress_cb(100.0, "Hoàn tất xuất video (Smart Cut)!")
     return out_file
@@ -770,6 +788,13 @@ def render_instant_clean_mp4(
                     progress_cb(2.0, "Đang chuyển sang chế độ xuất tương thích...")
 
         # Branch 2: Single-pass fast export directly from source keep_segments
+        # Verify actual audio stream existence in source video so FFmpeg won't crash on stale has_audio=True
+        if spec.video.has_audio:
+            try:
+                if not probe_media(src_direct).has_audio:
+                    spec = spec.model_copy(update={"video": spec.video.model_copy(update={"has_audio": False})})
+            except Exception:
+                pass
         # Bake blended .cube in RAM (<15ms) into isolated ASCII job_dir -> zero Windows colon escaping
         lut_filename: str | None = None
         if float(spec.color_intensity) > 0.01:
@@ -835,6 +860,11 @@ def render_instant_clean_mp4(
                 cancel_event=cancel_event,
                 output_path=out_file,
             )
+        has_music = bool(spec.audio and spec.audio.path and Path(spec.audio.path).is_file())
+        if has_music and float(spec.music_volume) > 0.001:
+            out_probe = probe_media(out_file)
+            if not out_probe.has_audio:
+                raise RuntimeError("Lỗi xuất video: file MP4 đầu ra không có track âm thanh dù đã nạp nhạc nền.")
         return out_file
     finally:
         safe_delete_temp(job_dir)

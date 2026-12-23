@@ -5,7 +5,12 @@ import { WebGL2ColorProcessor } from "../gpu/colorShader";
 import { PhotoMotionRenderer } from "../gpu/photoMotionShader";
 import { encodePcmToAacLC, ensureMediabunnyAacReady, type AacEncodeOutput } from "./aacUtils";
 import { buildGopDecodeRanges, resolveTargetFps } from "./demuxer";
-import { audioBufferToStereoPCM, mixStereoAudioPCM, renderMixedAudioPCM } from "./audioEngine";
+import {
+  audioBufferToStereoPCM,
+  computeStereoPcmPeak,
+  mixStereoAudioPCM,
+  renderMixedAudioPCM,
+} from "./audioEngine";
 import { computeCutTimestamps } from "./beatChoreographer";
 import { buildDualPhotoTimeline, evaluateDualPhotoFrame } from "./keyframeTimeline";
 import { mixSfxCuesIntoStereoPcm } from "./sfxSynth";
@@ -220,6 +225,11 @@ export async function exportHardwareMp4(opts: ExportOptions): Promise<ExportResu
   );
   const bitrate = opts.quality === "1080p_original" ? 8_000_000 : 4_200_000;
 
+  if (opts.expectMusicAudio && opts.musicVolume > 0.001 && !opts.musicAudio) {
+    throw new Error(
+      "Nhạc nền chưa giải mã xong hoặc bị lỗi. Vui lòng chọn lại file nhạc trước khi lưu video!"
+    );
+  }
   const hasAnyAudio = Boolean(
     (opts.gameAudio && opts.gameVolume > 0.001) || (opts.musicAudio && opts.musicVolume > 0.001)
   );
@@ -229,6 +239,10 @@ export async function exportHardwareMp4(opts: ExportOptions): Promise<ExportResu
   if (hasAnyAudio) {
     onProgress?.({ percent: 2, speedX: 0, message: "Đang trộn PCM 48kHz chống NaN..." });
     await ensureMediabunnyAacReady(Boolean(opts.forceFallbackAudio));
+    const inputMusicPeak =
+      opts.musicAudio && opts.musicVolume > 0.001
+        ? computeStereoPcmPeak(audioBufferToStereoPCM(opts.musicAudio))
+        : 0;
     const mixedPcm = await renderMixedAudioPCM({
       keepSegments,
       gameAudio: opts.gameAudio,
@@ -242,6 +256,11 @@ export async function exportHardwareMp4(opts: ExportOptions): Promise<ExportResu
       targetSampleRate: 48000,
     });
     if (signal?.aborted) throw new Error("Đã hủy xuất video.");
+    if (inputMusicPeak > 1e-4 && (!mixedPcm || computeStereoPcmPeak(mixedPcm) <= 1e-4)) {
+      throw new Error(
+        "Lỗi trộn âm thanh: tín hiệu nhạc đầu ra bị câm (0 dB). Vui lòng kiểm tra đoạn vào nhạc hoặc chọn lại file nhạc."
+      );
+    }
     if (mixedPcm && mixedPcm.left.length > 0) {
       onProgress?.({ percent: 4, speedX: 0, message: "Đang nén âm thanh AAC-LC (Safari/Android/PC)..." });
       aacOut = await encodePcmToAacLC(mixedPcm, signal, {
@@ -532,12 +551,18 @@ export async function exportDualPhotoVideo(opts: DualPhotoExportOptions): Promis
 
   const { config: vEncConfig, codecLabel } = await selectVideoEncoderConfig(outW, outH, targetFps, bitrate);
 
+  if (opts.expectMusicAudio && opts.musicVolume > 0.001 && !opts.musicAudio) {
+    throw new Error(
+      "Nhạc nền chưa giải mã xong hoặc bị lỗi. Vui lòng chọn lại file nhạc trước khi lưu video!"
+    );
+  }
   let aacOut: AacEncodeOutput | null = null;
   const hasMusicAudio = Boolean(opts.musicAudio && opts.musicVolume > 0.001);
   if (hasMusicAudio && opts.musicAudio) {
     onProgress?.({ percent: 3, speedX: 0, message: "Đang trộn nhạc nền 48kHz..." });
     await ensureMediabunnyAacReady(Boolean(opts.forceFallbackAudio));
     const musicPCM = audioBufferToStereoPCM(opts.musicAudio);
+    const inputMusicPeak = computeStereoPcmPeak(musicPCM);
     const mixed = mixStereoAudioPCM({
       keepSegments: [{ start: 0, end: durationSec, label: "clean" }],
       gamePCM: null,
@@ -552,6 +577,11 @@ export async function exportDualPhotoVideo(opts: DualPhotoExportOptions): Promis
       fadeOutSec: 0.50,
       targetSampleRate: 48000,
     });
+    if (inputMusicPeak > 1e-4 && (!mixed || computeStereoPcmPeak(mixed) <= 1e-4)) {
+      throw new Error(
+        "Lỗi trộn âm thanh: tín hiệu nhạc đầu ra bị câm (0 dB). Vui lòng kiểm tra đoạn vào nhạc hoặc chọn lại file nhạc."
+      );
+    }
     if (mixed && opts.studioProject && opts.studioProject.sfxBlocks.length > 0) {
       mixSfxCuesIntoStereoPcm(
         mixed,

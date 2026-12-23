@@ -27,6 +27,28 @@ function sampleLinear(arr: Float32Array, exactIdx: number): number {
   return s0 + (s1 - s0) * frac;
 }
 
+/** Compute max absolute sample across stereo channels (NaN/Infinity safe). */
+export function computeStereoPcmPeak(pcm: StereoPCM | MixedAudioPCM): number {
+  let peak = 0;
+  const l = pcm.left;
+  const r = pcm.right;
+  for (let i = 0; i < l.length; i++) {
+    const v = l[i];
+    if (Number.isFinite(v)) {
+      const a = Math.abs(v);
+      if (a > peak) peak = a;
+    }
+  }
+  for (let i = 0; i < r.length; i++) {
+    const v = r[i];
+    if (Number.isFinite(v)) {
+      const a = Math.abs(v);
+      if (a > peak) peak = a;
+    }
+  }
+  return peak;
+}
+
 export function audioBufferToStereoPCM(buf: AudioBuffer): StereoPCM {
   const len = buf.length;
   const left = new Float32Array(len);
@@ -482,13 +504,17 @@ export async function decodeAudioFromFile(file: File): Promise<AudioBuffer | nul
 
   const decodeWithCtx = (ctx: BaseAudioContext): Promise<AudioBuffer> =>
     new Promise<AudioBuffer>((resolve, reject) => {
-      const p = ctx.decodeAudioData(
-        freshCopy.slice(0),
-        (decoded) => resolve(decoded),
-        (err) => reject(err || new Error("Không giải mã được track âm thanh."))
-      );
-      if (p && typeof p.then === "function") {
-        p.then(resolve, reject);
+      try {
+        const p = ctx.decodeAudioData(
+          freshCopy.slice(0),
+          (decoded) => resolve(decoded),
+          (err) => reject(err || new Error("Không giải mã được track âm thanh."))
+        );
+        if (p && typeof p.then === "function") {
+          p.then(resolve, reject);
+        }
+      } catch (err) {
+        reject(err);
       }
     });
 
@@ -787,7 +813,7 @@ export async function extractAudioFromMediaFile(
       throw new Error(`Không tải được file WAV đã tách (${wavResp.status}).`);
     }
     const wavBuf = await wavResp.arrayBuffer();
-    const audioBuffer = await decodeAudioBufferFromArrayBuffer(wavBuf);
+    const audioBuffer = await decodeAudioBufferFromArrayBuffer(wavBuf.slice(0));
     const rawTracks = Array.isArray(data.audio_tracks) ? data.audio_tracks : [];
     const tracks: ExtractedAudioTrackMeta[] = rawTracks.map((t: Record<string, unknown>, idx: number) => ({
       index: Number(t.relative_index ?? t.index ?? idx),
@@ -825,9 +851,13 @@ export async function extractAudioFromMediaFile(
   let mbFailureReason = "";
   try {
     const mb = options?.mediabunnyLoader ? await options.mediabunnyLoader() : await import("mediabunny");
+    const mbFile = new File([file.slice(0, file.size, file.type)], file.name, {
+      type: file.type || "application/octet-stream",
+      lastModified: file.lastModified,
+    });
     const input = new mb.Input({
       formats: mb.ALL_FORMATS,
-      source: new mb.BlobSource(file),
+      source: new mb.BlobSource(mbFile),
     });
     try {
       const tracks = await input.getAudioTracks();
@@ -961,9 +991,13 @@ export async function extractAudioFromMediaFile(
 
   // Tier 3: Legacy Safari / missing AudioDecoder fallback
   try {
+    const freshFallbackFile = new File([file.slice(0, file.size, file.type)], file.name, {
+      type: file.type || "audio/mpeg",
+      lastModified: file.lastModified,
+    });
     const legacyBuf = options?.webAudioDecoder
-      ? await options.webAudioDecoder(file)
-      : await decodeAudioFromFile(file);
+      ? await options.webAudioDecoder(freshFallbackFile)
+      : await decodeAudioFromFile(freshFallbackFile);
     if (legacyBuf && legacyBuf.length > 0) {
       const pcm = audioBufferToStereoPCM(legacyBuf);
       const stereoBuf = stereoPcmToAudioBuffer(pcm);
@@ -1269,7 +1303,8 @@ export function mixStereoAudioPCM(opts: {
     const mLen = opts.musicPCM.left.length;
     const mDur = mLen / mSr;
 
-    let mStart = Math.max(0, Math.min(opts.musicStartSec, Math.max(0, mDur - 0.05)));
+    const maxSafeStart = mDur > 0.25 ? mDur - 0.25 : Math.max(0, mDur - 0.05);
+    let mStart = Math.max(0, Math.min(opts.musicStartSec, maxSafeStart));
     if (!opts.respectExactMusicStart && (mDur <= totalDur || mDur - mStart < totalDur)) {
       mStart = Math.max(0, mDur - totalDur);
     }
@@ -1294,7 +1329,7 @@ export function mixStereoAudioPCM(opts: {
       let framesSinceLoop = xfadeFrames; // no fade-in dip on initial pass
       for (let i = 0; i < totalFrames; i++) {
         if (posSec >= mDur) {
-          posSec -= mDur;
+          posSec = mDur > 0 ? posSec % mDur : 0;
           framesSinceLoop = 0;
         }
         let gain = mVol;

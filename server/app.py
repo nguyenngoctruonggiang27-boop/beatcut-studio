@@ -6,6 +6,7 @@ import asyncio
 import gc
 import importlib.util
 import json
+import math
 import mimetypes
 import os
 import re
@@ -438,6 +439,7 @@ class SaveROIReq(BaseModel):
 class ExportPreviewReq(BaseModel):
     resolution: str = Field(default="720p_fast", pattern="^(preview_480p|preview|480p|720p_fast|original|720p|1080p)$")
     mode: str = Field(default="hd", pattern="^(preview|hd)$")
+    audio_id: str | None = None
     game_audio_offset_ms: int | None = Field(default=None, ge=-600, le=600)
     game_volume: float | None = Field(default=None, ge=0.0, le=2.0)
     music_volume: float | None = Field(default=None, ge=0.0, le=2.0)
@@ -453,6 +455,7 @@ class ExportPreviewReq(BaseModel):
 
 class UpdateSegmentsReq(BaseModel):
     keep_segments: list[TimeInterval] = Field(min_length=1)
+    audio_id: str | None = None
     project_name: str = "BeatCut_AnNgay"
     game_volume: float = Field(default=0.35, ge=0.0, le=2.0)
     music_volume: float = Field(default=1.0, ge=0.0, le=2.0)
@@ -955,10 +958,18 @@ async def _finalize_audio_ingest(
     sess.audio_info = info
     scan = await asyncio.to_thread(scan_music_smart, audio_path)
     sess.music_scan = scan
+    if sess.timeline_spec is not None:
+        sess.timeline_spec.audio = info.model_copy(deep=True)
+        if sess.timeline_spec.music_start_mode != "manual":
+            sess.timeline_spec.audio_offset_sec = float(scan.hype_drop_start_sec)
     if sid == "default":
         state.audio_id = mid
         state.audio_info = info
         state.music_scan = scan
+        if state.timeline_spec is not None and state.timeline_spec is not sess.timeline_spec:
+            state.timeline_spec.audio = info.model_copy(deep=True)
+            if state.timeline_spec.music_start_mode != "manual":
+                state.timeline_spec.audio_offset_sec = float(scan.hype_drop_start_sec)
 
     track_label = "gộp (mix)" if selected_track == "mix" else f"Track {int(selected_track) + 1}"
     if extracted:
@@ -1567,6 +1578,31 @@ def _resolve_media_path(sess: SessionData, media_id: str) -> Path | None:
     return path
 
 
+def _resolve_audio_info_for_session(sess: SessionData, audio_id: str | None) -> MediaInfo | None:
+    if audio_id:
+        if audio_id == sess.audio_id and sess.audio_info and sess.audio_info.path and Path(sess.audio_info.path).is_file():
+            return sess.audio_info
+        path = _resolve_media_path(sess, audio_id)
+        if path is not None and path.is_file():
+            probe = probe_media(path)
+            if probe.has_audio:
+                return MediaInfo(
+                    path=str(path),
+                    duration_sec=probe.duration_sec,
+                    width=0,
+                    height=0,
+                    fps=0.0,
+                    is_vfr=False,
+                    has_audio=True,
+                    sample_rate=probe.sample_rate or 48000,
+                )
+    if sess.audio_info and sess.audio_info.path and Path(sess.audio_info.path).is_file():
+        return sess.audio_info
+    if sess.session_id == "default" and state.audio_info and state.audio_info.path and Path(state.audio_info.path).is_file():
+        return state.audio_info
+    return None
+
+
 @app.post("/api/instant/analyze")
 async def api_instant_analyze(req: InstantAnalyzeReq, request: Request) -> dict[str, Any]:
     """Linear 1.0x 'Ăn Ngay' pipeline: strip banners/black screens, keep chronological gameplay, zero speed-ramp."""
@@ -1772,32 +1808,55 @@ HIGHLIGHT_JOBS: dict[str, dict[str, Any]] = {}
 HIGHLIGHT_SESSION_ACTIVE_JOB: dict[str, str] = {}
 
 
-def _apply_highlight_overrides(spec: Any, req: ExportPreviewReq) -> None:
+def _apply_highlight_overrides(spec: Any, req: ExportPreviewReq, sess: SessionData | None = None) -> None:
+    audio_attached_or_changed = False
+    if sess is not None:
+        resolved_audio = _resolve_audio_info_for_session(sess, req.audio_id)
+        if resolved_audio is not None:
+            cur_path_str = spec.audio.path if spec.audio else ""
+            cur_valid = bool(cur_path_str and Path(cur_path_str).is_file())
+            if not cur_valid or Path(cur_path_str).resolve() != Path(resolved_audio.path).resolve():
+                spec.audio = resolved_audio.model_copy(deep=True)
+                audio_attached_or_changed = True
     if req.game_audio_offset_ms is not None:
         spec.game_audio_offset_ms = req.game_audio_offset_ms
-    if req.game_volume is not None:
-        spec.game_volume = req.game_volume
-    if req.music_volume is not None:
-        spec.music_volume = req.music_volume
+    if req.game_volume is not None and math.isfinite(float(req.game_volume)):
+        spec.game_volume = float(req.game_volume)
+    if req.music_volume is not None and math.isfinite(float(req.music_volume)):
+        spec.music_volume = float(req.music_volume)
     if req.aspect_mode is not None:
         spec.aspect_mode = req.aspect_mode
     if req.impact_mode is not None:
         spec.impact_mode = req.impact_mode
-    if req.pan_x is not None:
-        spec.pan_x = req.pan_x
+    if req.pan_x is not None and math.isfinite(float(req.pan_x)):
+        spec.pan_x = float(req.pan_x)
     if req.color_filter is not None:
         spec.color_filter = req.color_filter
-    if req.color_intensity is not None:
-        spec.color_intensity = req.color_intensity
+    if req.color_intensity is not None and math.isfinite(float(req.color_intensity)):
+        spec.color_intensity = float(req.color_intensity)
     # Manual Music Trim Lock: ALWAYS honor explicit music_start_sec without auto-detect overwrite
     if req.music_start_mode == "manual" or req.music_start_sec is not None:
-        if req.music_start_sec is not None:
+        if req.music_start_sec is not None and math.isfinite(float(req.music_start_sec)):
             raw_start = max(0.0, float(req.music_start_sec))
             audio_dur = float(spec.audio.duration_sec) if spec.audio and spec.audio.duration_sec else 0.0
             if audio_dur > 1.0:
                 raw_start = min(raw_start, max(0.0, audio_dur - 1.0))
             spec.audio_offset_sec = round(raw_start, 3)
         spec.music_start_mode = "manual"
+    elif sess is not None and audio_attached_or_changed:
+        scan = sess.music_scan if sess.session_id != "default" else (sess.music_scan or state.music_scan)
+        if scan is not None:
+            eff_mode = req.music_start_mode or spec.music_start_mode or "hype_drop"
+            if eff_mode == "hype_drop":
+                raw_start = float(scan.hype_drop_start_sec or 0.0)
+            else:
+                raw_start = float(scan.vocal_or_beat_in_sec or scan.silence_end_sec or 0.0)
+            audio_dur = float(spec.audio.duration_sec) if spec.audio and spec.audio.duration_sec else 0.0
+            if audio_dur > 1.0:
+                raw_start = min(max(0.0, raw_start), max(0.0, audio_dur - 1.0))
+            spec.audio_offset_sec = round(raw_start, 3)
+            if eff_mode in ("hype_drop", "skip_silence"):
+                spec.music_start_mode = eff_mode
 
 
 @app.post("/api/highlight/render")
@@ -1814,7 +1873,7 @@ async def api_highlight_render(req: ExportPreviewReq, request: Request) -> dict[
         )
 
     spec = base_spec.model_copy(deep=True)
-    _apply_highlight_overrides(spec, req)
+    _apply_highlight_overrides(spec, req, sess=sess)
 
     # Cancel any prior active highlight render for this session (0 zombie ffmpeg)
     with HIGHLIGHT_JOBS_LOCK:
@@ -1987,7 +2046,7 @@ async def api_export_preview(req: ExportPreviewReq, request: Request) -> dict[st
             status_code=400,
             detail="Không được dùng lại Preview MP4 đã áp bộ lọc làm nguồn xuất mới.",
         )
-    _apply_highlight_overrides(spec, req)
+    _apply_highlight_overrides(spec, req, sess=sess)
 
     out_dir = sess.exports_dir if sid != "default" else EXPORTS_DIR
     ensure_dir(out_dir)
@@ -2171,12 +2230,32 @@ async def api_instant_update_segments(req: UpdateSegmentsReq, request: Request) 
     if v_info is None:
         raise HTTPException(status_code=400, detail="Chưa nạp Video Game.")
     base_spec = sess.timeline_spec if sid != "default" else (sess.timeline_spec or state.timeline_spec)
-    audio_info = base_spec.audio if base_spec else (sess.audio_info if sid != "default" else state.audio_info)
-    audio_off = (
-        float(req.music_start_sec)
-        if req.music_start_sec is not None
-        else (base_spec.audio_offset_sec if base_spec else 0.0)
-    )
+    resolved_audio = _resolve_audio_info_for_session(sess, req.audio_id)
+    audio_attached_or_changed = False
+    if resolved_audio is not None:
+        cur_path_str = base_spec.audio.path if (base_spec and base_spec.audio) else ""
+        cur_valid = bool(cur_path_str and Path(cur_path_str).is_file())
+        if not cur_valid or Path(cur_path_str).resolve() != Path(resolved_audio.path).resolve():
+            audio_attached_or_changed = True
+        audio_info = resolved_audio.model_copy(deep=True)
+    else:
+        audio_info = base_spec.audio if base_spec else (sess.audio_info if sid != "default" else state.audio_info)
+    if req.music_start_sec is not None:
+        audio_off = max(0.0, float(req.music_start_sec))
+    elif audio_attached_or_changed and req.music_start_mode != "manual":
+        scan = sess.music_scan if sid != "default" else (sess.music_scan or state.music_scan)
+        if scan is not None:
+            audio_off = (
+                float(scan.hype_drop_start_sec or 0.0)
+                if req.music_start_mode == "hype_drop"
+                else float(scan.vocal_or_beat_in_sec or scan.silence_end_sec or 0.0)
+            )
+        else:
+            audio_off = base_spec.audio_offset_sec if base_spec else 0.0
+    else:
+        audio_off = base_spec.audio_offset_sec if base_spec else 0.0
+    if audio_info and audio_info.duration_sec and audio_info.duration_sec > 1.0:
+        audio_off = min(max(0.0, audio_off), max(0.0, audio_info.duration_sec - 1.0))
     try:
         spec = build_instant_clean_timeline(
             video_info=v_info,

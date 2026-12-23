@@ -294,6 +294,7 @@ export interface ExportOptions {
   panX?: number;
   gameAudio: AudioBuffer | null;
   musicAudio: AudioBuffer | null;
+  expectMusicAudio?: boolean;
   musicStartSec: number;
   musicStartMode?: "auto" | "manual";
   respectExactMusicStart?: boolean;
@@ -317,6 +318,7 @@ export interface DualPhotoExportOptions {
   topTransform: PhotoTransform;
   bottomTransform: PhotoTransform;
   musicAudio: AudioBuffer | null;
+  expectMusicAudio?: boolean;
   musicStartSec: number;
   musicStartMode?: "auto" | "manual";
   respectExactMusicStart?: boolean;
